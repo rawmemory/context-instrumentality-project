@@ -17,11 +17,16 @@ from __future__ import annotations
 import contextlib
 import inspect
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, StrictBool
 
+from context_hub.agent_memory_import import (
+    discover_agent_memories,
+    import_agent_memories,
+)
 from context_hub.knowledge_vault import KnowledgeVaultManager, _resolve_vault_root
 from context_hub.remote_mcp import (
     DEFAULT_REMOTE_MCP_PORT,
@@ -58,6 +63,7 @@ _CORE_SOURCE_LABELS: dict[str, str] = {
     "calendar": "日历日程",
     "notes": "本地笔记",
     "notes.manual": "手动记录",
+    "agent.memory": "外部 Agent 记忆",
 }
 
 _CONNECTOR_SOURCE_LABELS: dict[str, str] = {
@@ -182,6 +188,13 @@ class BriefExportIn(BaseModel):
     project: str | None = Field(default=None, max_length=160)
     target_agent: str = Field(default="instinct", max_length=64)
     format: Literal["markdown", "agents_md", "interoperable"] = "markdown"
+
+
+class AgentMemoryImportIn(BaseModel):
+    authorized: StrictBool = False
+    source_keys: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
+        default_factory=list, max_length=200
+    )
 
 
 def _call_compat(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -626,5 +639,40 @@ def build_connect_router(data_dir: Path, *, home_dir: Path | None = None) -> API
             target_agent=req.target_agent,
             format=req.format,
         )
+
+    @router.get("/api/v1/connect/agent-memories/discover")
+    def connect_agent_memories_discover() -> JSONResponse:
+        store = HubStore(root)
+        try:
+            payload = discover_agent_memories(store, home_dir=home_dir)
+        finally:
+            store.close()
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/api/v1/connect/agent-memories/import")
+    def connect_agent_memories_import(body: AgentMemoryImportIn) -> JSONResponse:
+        if not body.authorized:
+            raise HTTPException(
+                status_code=400,
+                detail="需要先获得你的明确授权（authorized=true）才能导入外部 Agent 记忆。",
+            )
+        if not body.source_keys:
+            raise HTTPException(
+                status_code=400,
+                detail="请至少选择一个已发现的 Agent 记忆来源。",
+            )
+        store = HubStore(root)
+        try:
+            payload = import_agent_memories(
+                store,
+                source_keys=body.source_keys,
+                authorized=body.authorized,
+                home_dir=home_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            store.close()
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     return router

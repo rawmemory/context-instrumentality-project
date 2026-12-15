@@ -609,7 +609,7 @@ def _has_prompt_injection(text: str) -> bool:
 def _is_external_untrusted_source(source: str, actor: str | None) -> bool:
     src = (source or "").casefold()
     act = (actor or "").casefold()
-    if src in {"browser", "email", "email.local"}:
+    if src in {"browser", "email", "email.local", "agent.memory"} or act == "external_agent":
         return True
     return bool((src == "wechat" or src.startswith("im.")) and act not in {"self", "owner", "me"})
 
@@ -2177,25 +2177,31 @@ class HubStore:
             )
             return explicit_ep
 
-        # Manual memory provenance notes (`notes.manual`) are already distilled by the user/Agent;
-        # isolate them into a curated standalone episode so they never inflate pending curation queues
-        # or attach onto unrelated background channel episodes.
-        if event["source"] == "notes.manual":
+        # Manual memory provenance notes (`notes.manual`) and imported external Agent memories
+        # (`agent.memory`) are already distilled; isolate them into a curated standalone episode
+        # so they never inflate pending curation queues or attach onto unrelated channel episodes.
+        if event["source"] in {"notes.manual", "agent.memory"}:
             new_id = new_ulid("ep_")
-            ep_title = title[:120] or "手动记录"
+            is_ext_agent = event["source"] == "agent.memory"
+            ep_title = title[:120] or ("外部 Agent 记忆" if is_ext_agent else "手动记录")
+            boundary_reason = "external_agent_memory" if is_ext_agent else "manual_memory"
+            curated_by = "agent-import" if is_ext_agent else "owner"
             conn.execute(
                 """INSERT INTO episodes
                    (id, title, summary, overview, project, primary_source, t_start, t_end,
                     status, boundary_reason, entities_json, privacy_tier, markdown_path,
                     curated_by, revision, created_at, updated_at)
-                   VALUES (?, ?, '', '', ?, 'notes.manual', ?, ?, 'curated', 'manual_memory', '[]', ?, NULL, 'owner', 1, ?, ?)""",
+                   VALUES (?, ?, '', '', ?, ?, ?, ?, 'curated', ?, '[]', ?, NULL, ?, 1, ?, ?)""",
                 (
                     new_id,
                     ep_title,
                     project,
+                    event["source"],
                     event["t_start"],
                     event["t_end"],
+                    boundary_reason,
                     tier,
+                    curated_by,
                     now,
                     now,
                 ),
@@ -2378,7 +2384,8 @@ class HubStore:
             if ep["boundary_reason"] == "evidence_withdrawn":
                 tier = "local_only"
         elif ep and ep["status"] == "curated" and (
-            not reopen_curated or all(r["source"] == "notes.manual" for r in rows)
+            not reopen_curated
+            or all(r["source"] in {"notes.manual", "agent.memory"} for r in rows)
         ):
             new_status = "curated"
         else:
@@ -9585,7 +9592,10 @@ class HubStore:
                         r
                         for r in raw_snippets
                         if r.get("id") not in covered_by_active
-                        and not (r.get("source") == "notes.manual" and r.get("id") in covered_by_memories)
+                        and not (
+                            r.get("source") in {"notes.manual", "agent.memory"}
+                            and r.get("id") in covered_by_memories
+                        )
                     ]
             if raw_snippets:
                 with self._tx(False) as conn:
@@ -9675,7 +9685,7 @@ class HubStore:
                     ep
                     for ep in episodes
                     if not (
-                        ep.get("primary_source") == "notes.manual"
+                        ep.get("primary_source") in {"notes.manual", "agent.memory"}
                         and any(eid in covered_manual_ev for eid in (ep.get("event_ids") or []))
                     )
                 ]
@@ -11781,6 +11791,7 @@ class HubStore:
             "window": "窗口焦点",
             "vault": "加密资料库",
             "notes.manual": "手动记录",
+            "agent.memory": "外部 Agent 记忆",
             "notes.obsidian": "本地笔记",
             "calendar.local": "日历日程",
             "dev.github": "代码仓库",
@@ -11979,7 +11990,7 @@ class HubStore:
         stale_sources: list[dict[str, Any]] = []
 
         for src in all_sources:
-            if not src or src in {"vault", "notes.manual"}:
+            if not src or src in {"vault", "notes.manual", "agent.memory"}:
                 continue
             pl = plugin_by_src.get(src)
             r_st = raw_stats.get(src, {})

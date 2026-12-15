@@ -879,7 +879,7 @@ def prepare_daily_dream_brief(
                 FROM episodes
                 WHERE status = 'pending_curation'
                   AND id NOT IN (SELECT value FROM json_each(?))
-                  AND primary_source NOT IN ('notes.manual', 'vault')
+                  AND primary_source NOT IN ('notes.manual', 'vault', 'agent.memory')
                   AND (
                       COALESCE(t_end, created_at) >= ?
                       OR (
