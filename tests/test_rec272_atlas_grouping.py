@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -26,6 +27,12 @@ from context_hub.store import HubStore
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CSS_PATH = _ASSETS_DIR / "workbench.css"
 _ATLAS_JS_PATH = _ASSETS_DIR / "memory_atlas.js"
+_CORE_JS_PATH = _ASSETS_DIR / "core.js"
+
+
+def _local_today_start_ms() -> int:
+    """Return local midnight epoch ms matching JS `new Date(y, m, d).getTime()`."""
+    return int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
 
 
 def _find_jsdom_node_modules() -> Path | None:
@@ -257,21 +264,35 @@ def test_rec272_css_webkit_narrow_and_m3_guards() -> None:
     title_body = _rule_body(r"\.mv2-rail-title,\s*\.mv2-rail-item\s+\.ma-leaf-title")
     assert "flex: 0 0 auto;" in title_body and "width: 100%;" in title_body
 
+    # Selected heat meta stays high-contrast & no dead duplicate .mv2-rail-toolbar in @media (max-width: 1020px)
+    sel_heat_meta = _rule_body(r"\.mv2-rail-item\.on\s+\.mv2-rail-meta\.is-heat")
+    assert "color: var(--fg);" in sel_heat_meta
+    mq_1020 = re.search(r"@media\s*\(max-width:\s*1020px\)\s*\{([\s\S]*?)\n  \}", css)
+    assert mq_1020 is not None
+    assert ".mv2-rail-toolbar" not in mq_1020.group(1)
+
+    # core.js scroll preservation tracks .mv2-rail and .mv2-sheet.ma-sheet
+    core_src = _CORE_JS_PATH.read_text(encoding="utf-8")
+    assert '".mv2-rail"' in core_src and '".mv2-sheet.ma-sheet"' in core_src
+
 
 def test_rec272_jsdom_three_axes_kind_buckets_sort_heat_ranking_and_shared_rail(tmp_path: Path) -> None:
-    """Verify all 3 grouping axes, 4 kind buckets, within-group sort toggle, heat ranking, profile strip, collapse persistence, shared rail, History cleanliness & narrow viewport."""
+    """Verify all 3 grouping axes, 4 kind buckets, within-group sort toggle, heat ranking, profile strip + XSS escape, collapse persistence, auto-uncollapse on nav/create, shared rail, History cleanliness & narrow viewport."""
     wb_html = _render_workbench_html()
     now = now_ms()
     day = 86_400_000
+    today_anchor = _local_today_start_ms() + 600_000  # 00:10 local today -> never crosses midnight!
+    xss_img = '<img src=x onerror="window.__xss=1">'
+    xss_script = '<script>window.__xss=2</script>'
 
     atlas_payload = {
         "user_profile": {
             "profile_key": "self",
-            "static_traits": ["后端能力层优先", "本地优先与严格隐私边界"],
+            "static_traits": [f"后端能力层优先 {xss_img}", "本地优先与严格隐私边界"],
             "dynamic_focus": [
-                {"project": "proj-alpha", "text": "交付 REC-272 记忆分组改版", "expires_at": now + 5 * day}
+                {"project": "proj-alpha", "text": f"交付 REC-272 记忆分组改版 {xss_script}", "expires_at": now + 5 * day}
             ],
-            "updated_at": now,
+            "updated_at": today_anchor,
         },
         "project_profiles": {
             "proj-alpha": {"project": "proj-alpha", "display_name": "Alpha 核心项目", "summary": "核心引擎"},
@@ -290,8 +311,8 @@ def test_rec272_jsdom_three_axes_kind_buckets_sort_heat_ranking_and_shared_rail(
                 "usage_count": 0,
                 "last_used_at": None,
                 "evidence_count": 1,
-                "created_at": now - 60_000,
-                "updated_at": now - 60_000,
+                "created_at": today_anchor + 180_000,
+                "updated_at": today_anchor + 180_000,
             },
             {
                 "id": "mem_g_today_proc",
@@ -303,10 +324,10 @@ def test_rec272_jsdom_three_axes_kind_buckets_sort_heat_ranking_and_shared_rail(
                 "privacy_tier": "shareable",
                 "procedural": True,
                 "usage_count": 6,
-                "last_used_at": now - 120_000,
+                "last_used_at": today_anchor + 120_000,
                 "evidence_count": 3,
                 "created_at": now - 2 * day,
-                "updated_at": now - 300_000,
+                "updated_at": today_anchor + 60_000,
             },
             {
                 "id": "mem_g_week_hot",
@@ -548,9 +569,29 @@ const dom = new JSDOM(data.html, {
     win.HTMLElement.prototype.scrollIntoView = function () {
       if (this.classList && this.classList.contains('mv2-detail-wrap')) win.__detailScrolls += 1;
     };
-    win.fetch = async (url) => {
+    win.fetch = async (url, init) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/timeline/memory/create') && init && init.method === 'POST') {
+        const body = JSON.parse(init.body || '{}');
+        const created = {
+          id: 'mem_created_new',
+          kind: body.target_type || 'preference',
+          title: body.title || '新建记忆',
+          body: body.body || '新建正文',
+          project: body.project || null,
+          scope: body.scope || 'global',
+          privacy_tier: body.privacy_tier || 'shareable',
+          procedural: body.target_type === 'procedure',
+          usage_count: 0,
+          last_used_at: null,
+          evidence_count: 0,
+          created_at: Date.now(),
+          updated_at: Date.now(),
+        };
+        data.atlas.memories.push(created);
+        return ok({ ok: true, id: created.id });
+      }
       if (u.startsWith('/api/memory/atlas')) return ok(data.atlas);
       if (u.startsWith('/api/memory/provenance/')) {
         return ok({ target_kind: 'memory', evidence_groups: [], shared_artifacts: [], supersession_chain: [] });
@@ -597,6 +638,9 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
   profToggle.click();
   await tick(30);
   const profExpandedCount = tab.querySelectorAll('.mv2-prof-strip-body .mv2-prof-item').length;
+  const profXssSafe = w.__xss === undefined
+    && tab.querySelectorAll('.mv2-prof-strip-body script').length === 0
+    && tab.querySelectorAll('.mv2-prof-strip-body img[onerror]').length === 0;
   // Click a profile trait -> right sheet shows profile card
   tab.querySelector('.mv2-prof-strip-body [data-ma-action="select-profile-item"]')?.click();
   await tick(30);
@@ -676,6 +720,7 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
   };
   const heatUnusedMeta = tab.querySelector('.mv2-rail-item[data-id="mem_p_fact"] .mv2-rail-meta')?.textContent?.trim() || '';
   const heatDecMeta = tab.querySelector('.mv2-rail-item[data-id="dec_p_arch"] .mv2-rail-meta')?.textContent?.trim() || '';
+  const heatRecalledNoCountMeta = tab.querySelector('.mv2-rail-item[data-id="mem_p_commit"] .mv2-rail-meta')?.textContent?.trim() || '';
 
   // Switch back to 关于我 + 按时间 -> verify collapse state persisted!
   tab.querySelector('[data-ma-action="set-lens"][data-value="about"]')?.click();
@@ -686,6 +731,47 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="about:time:older"]')?.getAttribute('aria-expanded') === 'false'
     && !tab.querySelector('.mv2-rail-group[data-group-bucket="about:time:older"] .mv2-rail-list')
   );
+
+  // 4b. navigateToMemoryItem auto-uncollapses target group & persists to localStorage in BOTH About Me & Active Projects!
+  w.navigateToMemoryItem('mem_g_older_proc', 'memory');
+  await tick(60);
+  const aboutNavUncollapsed = Boolean(
+    tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="about:time:older"]')?.getAttribute('aria-expanded') === 'true'
+    && tab.querySelector('.mv2-rail-item[data-id="mem_g_older_proc"]')
+  );
+  const aboutNavPersisted = !JSON.parse(w.localStorage.getItem('rm_atlas_collapsed_groups') || '{}')['about:time:older'];
+
+  // Collapse proj-alpha month bucket, then navigateToMemoryItem -> must auto-uncollapse & persist!
+  tab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
+  await tick(60);
+  tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="project:proj-alpha:time:month"]')?.click();
+  await tick(30);
+  const projMonthCollapsedBefore = Boolean(JSON.parse(w.localStorage.getItem('rm_atlas_collapsed_groups') || '{}')['project:proj-alpha:time:month']);
+  w.navigateToMemoryItem('dec_p_arch', 'decision');
+  await tick(60);
+  const projNavUncollapsed = Boolean(
+    tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="project:proj-alpha:time:month"]')?.getAttribute('aria-expanded') === 'true'
+    && tab.querySelector('.mv2-rail-item[data-id="dec_p_arch"]')
+  );
+  const projNavPersisted = !JSON.parse(w.localStorage.getItem('rm_atlas_collapsed_groups') || '{}')['project:proj-alpha:time:month'];
+
+  // 4c. Creating a new global item inside a collapsed "今天" bucket auto-uncollapses & persists to localStorage!
+  tab.querySelector('[data-ma-action="set-lens"][data-value="about"]')?.click();
+  await tick(60);
+  tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="about:time:today"]')?.click();
+  await tick(30);
+  const todayCollapsedBeforeCreate = Boolean(JSON.parse(w.localStorage.getItem('rm_atlas_collapsed_groups') || '{}')['about:time:today']);
+  tab.querySelector('[data-ma-action="toggle-compose"]')?.click();
+  await tick(30);
+  doc.getElementById('ma_new_title').value = '刚创建的新偏好';
+  doc.getElementById('ma_new_body').value = '用于验证新建后自动展开已折叠分组。';
+  tab.querySelector('[data-ma-action="create-submit"]')?.click();
+  await tick(120);
+  const createUncollapsed = Boolean(
+    tab.querySelector('[data-ma-action="toggle-group"][data-bucket-id="about:time:today"]')?.getAttribute('aria-expanded') === 'true'
+    && tab.querySelector('.mv2-rail-item[data-id="mem_created_new"]')
+  );
+  const createPersisted = !JSON.parse(w.localStorage.getItem('rm_atlas_collapsed_groups') || '{}')['about:time:today'];
 
   // 5. History view stays clean (no multi-axis rail toolbar or profile strip)
   tab.querySelector('[data-ma-action="set-lens"][data-value="history"]')?.click();
@@ -708,6 +794,7 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     noLegacyProfileStrip,
     profCollapsedDefault,
     profExpandedCount,
+    profXssSafe,
     profileSheetRendered,
     profReCollapsed,
     toolbarCount,
@@ -733,7 +820,16 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     heatBuckets,
     heatUnusedMeta,
     heatDecMeta,
+    heatRecalledNoCountMeta,
     olderStillCollapsedAfterRoundtrip,
+    aboutNavUncollapsed,
+    aboutNavPersisted,
+    projMonthCollapsedBefore,
+    projNavUncollapsed,
+    projNavPersisted,
+    todayCollapsedBeforeCreate,
+    createUncollapsed,
+    createPersisted,
     historyClean,
     narrowScrolled,
   }));
@@ -748,10 +844,11 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     assert out["rankFieldsPreserved"] is True
     assert out["rankTop4"] == ["mem_g_older_proc", "mem_g_today_proc", "mem_p_proc", "dec_p_arch"]
 
-    # 2. Compact collapsible profile strip in About Me
+    # 2. Compact collapsible profile strip in About Me + XSS safety
     assert out["noLegacyProfileStrip"] is True
     assert out["profCollapsedDefault"] is True
     assert out["profExpandedCount"] == 3  # 2 traits + 1 focus
+    assert out["profXssSafe"] is True
     assert out["profileSheetRendered"] is True
     assert out["profReCollapsed"] is True
 
@@ -792,9 +889,15 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     assert set(out["heatBuckets"]["unused"]) == {"mem_p_fact", "mem_p_epnote", "mem_p_unknown"}
     assert out["heatDecMeta"] == "用过 7 次"
     assert out["heatUnusedMeta"] == "0 次"
+    assert out["heatRecalledNoCountMeta"] == "近期召回"
 
-    # Collapse state persisted across lens + axis roundtrip
+    # Collapse state persisted across lens + axis roundtrip, and auto-uncollapse persists on nav & create
     assert out["olderStillCollapsedAfterRoundtrip"] is True
+    assert out["aboutNavUncollapsed"] is True and out["aboutNavPersisted"] is True
+    assert out["projMonthCollapsedBefore"] is True
+    assert out["projNavUncollapsed"] is True and out["projNavPersisted"] is True
+    assert out["todayCollapsedBeforeCreate"] is True
+    assert out["createUncollapsed"] is True and out["createPersisted"] is True
 
     # History clean & narrow viewport scroll intact
     assert out["historyClean"] is True
@@ -802,9 +905,9 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
 
 def test_rec272_jsdom_batched_pagination_shared_across_about_and_projects(tmp_path: Path) -> None:
-    """Both About Me and Active Projects enforce MA_GROUP_BATCH_SIZE (50) pagination inside grouped rails."""
+    """Both About Me and Active Projects enforce MA_GROUP_BATCH_SIZE (50), preserve rail scrollTop, reset limits on group/sort switch, and advance cleanly after deep explicit selection."""
     wb_html = _render_workbench_html()
-    now = now_ms()
+    today_anchor = _local_today_start_ms() + 600_000
 
     memories = []
     for i in range(65):
@@ -820,11 +923,11 @@ def test_rec272_jsdom_batched_pagination_shared_across_about_and_projects(tmp_pa
                 "procedural": False,
                 "usage_count": 0,
                 "evidence_count": 1,
-                "created_at": now - i * 1000,
-                "updated_at": now - i * 1000,
+                "created_at": today_anchor + 300_000 - i * 1000,
+                "updated_at": today_anchor + 300_000 - i * 1000,
             }
         )
-    for i in range(65):
+    for i in range(120):
         memories.append(
             {
                 "id": f"mem_proj_{i:03d}",
@@ -837,8 +940,8 @@ def test_rec272_jsdom_batched_pagination_shared_across_about_and_projects(tmp_pa
                 "procedural": False,
                 "usage_count": 0,
                 "evidence_count": 1,
-                "created_at": now - i * 1000,
-                "updated_at": now - i * 1000,
+                "created_at": today_anchor + 300_000 - i * 1000,
+                "updated_at": today_anchor + 300_000 - i * 1000,
             }
         )
 
@@ -847,7 +950,7 @@ def test_rec272_jsdom_batched_pagination_shared_across_about_and_projects(tmp_pa
         "project_profiles": {"proj-scale": {"project": "proj-scale", "display_name": "Scale Project"}},
         "memories": memories,
         "decisions": [],
-        "summary": {"active_memories": 130, "active_decisions": 0},
+        "summary": {"active_memories": 185, "active_decisions": 0},
     }
 
     script = r"""
@@ -867,6 +970,7 @@ const dom = new JSDOM(data.html, {
     win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
     win.cancelAnimationFrame = (id) => clearTimeout(id);
     win.navigator.clipboard = { writeText: async () => {} };
+    win.HTMLElement.prototype.scrollIntoView = function () {};
     win.fetch = async (url) => {
       const u = String(url);
       const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
@@ -890,12 +994,36 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
   const aboutInitialCount = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
   const aboutMoreBtn = tab.querySelector('[data-ma-action="show-more-group"]');
   const aboutMoreText = aboutMoreBtn?.textContent?.trim() || '';
+
+  // Verify .mv2-rail & .mv2-sheet.ma-sheet scrollTop preserved across show-more render!
+  const railBefore = tab.querySelector('.mv2-rail');
+  const sheetBefore = tab.querySelector('.mv2-sheet.ma-sheet');
+  railBefore.scrollTop = 420;
+  sheetBefore.scrollTop = 180;
   aboutMoreBtn?.click();
   await tick(40);
+  const railScrollAfter = tab.querySelector('.mv2-rail')?.scrollTop || 0;
+  const sheetScrollAfter = tab.querySelector('.mv2-sheet.ma-sheet')?.scrollTop || 0;
   const aboutExpandedCount = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
   const aboutMoreGone = !tab.querySelector('[data-ma-action="show-more-group"]');
 
-  // Collapse the 65-item group -> 0 leaves, re-expand -> 65 leaves preserved
+  // Switching sortBy or groupBy MUST reset STATE.maGroupVisibleLimits!
+  tab.querySelector('[data-ma-action="toggle-sort-by"]')?.click();
+  await tick(30);
+  const limitsResetOnSort = Object.keys(w.eval('STATE.maGroupVisibleLimits') || {}).length === 0
+    && tab.querySelectorAll('.mv2-rail-group .ma-leaf').length === 50;
+  tab.querySelector('[data-ma-action="show-more-group"]')?.click();
+  await tick(30);
+  tab.querySelector('[data-ma-action="set-group-by"][data-value="kind"]')?.click();
+  await tick(30);
+  const limitsResetOnGroup = Object.keys(w.eval('STATE.maGroupVisibleLimits') || {}).length === 0
+    && tab.querySelectorAll('.mv2-rail-group .ma-leaf').length === 50;
+  tab.querySelector('[data-ma-action="set-group-by"][data-value="time"]')?.click();
+  await tick(30);
+  tab.querySelector('[data-ma-action="toggle-sort-by"]')?.click();
+  await tick(30);
+
+  // Collapse the group -> 0 leaves, re-expand -> 50 leaves restored
   tab.querySelector('[data-ma-action="toggle-group"]')?.click();
   await tick(30);
   const aboutCollapsedLeaves = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
@@ -903,28 +1031,40 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
   await tick(30);
   const aboutReExpandedLeaves = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
 
-  // Switch to Active Projects -> exact same MA_GROUP_BATCH_SIZE (50) batching!
+  // Switch to Active Projects (120 items) -> 50 initial, then navigateToMemoryItem(item #105) auto-expands to 106,
+  // and ONE click on 显示更多 MUST advance to all 120 (not a no-op at 100)!
   tab.querySelector('[data-ma-action="set-lens"][data-value="projects"]')?.click();
   await tick(80);
   const projInitialCount = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
-  const projMoreBtn = tab.querySelector('[data-ma-action="show-more-group"]');
-  const projMoreText = projMoreBtn?.textContent?.trim() || '';
-  projMoreBtn?.click();
+  const projMoreText = tab.querySelector('[data-ma-action="show-more-group"]')?.textContent?.trim() || '';
+
+  w.navigateToMemoryItem('mem_proj_105', 'memory');
+  await tick(80);
+  const projAutoExpandedCount = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
+  const projMoreAfterAuto = tab.querySelector('[data-ma-action="show-more-group"]');
+  const projMoreAfterAutoText = projMoreAfterAuto?.textContent?.trim() || '';
+  projMoreAfterAuto?.click();
   await tick(40);
-  const projExpandedCount = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
+  const projCountAfterShowMore = tab.querySelectorAll('.mv2-rail-group .ma-leaf').length;
   const projMoreGone = !tab.querySelector('[data-ma-action="show-more-group"]');
 
   console.log(JSON.stringify({
     errs: w.__errs,
     aboutInitialCount,
     aboutMoreText,
+    railScrollAfter,
+    sheetScrollAfter,
     aboutExpandedCount,
     aboutMoreGone,
+    limitsResetOnSort,
+    limitsResetOnGroup,
     aboutCollapsedLeaves,
     aboutReExpandedLeaves,
     projInitialCount,
     projMoreText,
-    projExpandedCount,
+    projAutoExpandedCount,
+    projMoreAfterAutoText,
+    projCountAfterShowMore,
     projMoreGone,
   }));
   process.exit(0);
@@ -935,11 +1075,238 @@ const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
     assert out["aboutInitialCount"] == 50
     assert "显示更多 (剩余 15 条)" in out["aboutMoreText"]
+    assert out["railScrollAfter"] == 420
+    assert out["sheetScrollAfter"] == 180
     assert out["aboutExpandedCount"] == 65
     assert out["aboutMoreGone"] is True
+    assert out["limitsResetOnSort"] is True
+    assert out["limitsResetOnGroup"] is True
     assert out["aboutCollapsedLeaves"] == 0
-    assert out["aboutReExpandedLeaves"] == 65
+    assert out["aboutReExpandedLeaves"] == 50
     assert out["projInitialCount"] == 50
-    assert "显示更多 (剩余 15 条)" in out["projMoreText"]
-    assert out["projExpandedCount"] == 65
+    assert "显示更多 (剩余 70 条)" in out["projMoreText"]
+    assert out["projAutoExpandedCount"] == 106
+    assert "显示更多 (剩余 14 条)" in out["projMoreAfterAutoText"]
+    assert out["projCountAfterShowMore"] == 120
     assert out["projMoreGone"] is True
+
+
+def test_rec272_jsdom_edge_timestamps_and_resilient_storage(tmp_path: Path) -> None:
+    """Verify _maParseTsMs / comparators with null/undefined/invalid/ISO timestamps, corrupt/legacy localStorage, and throwing localStorage."""
+    wb_html = _render_workbench_html()
+    now = now_ms()
+    today_iso = datetime.now().replace(hour=0, minute=15, second=0, microsecond=0).astimezone().isoformat()
+    older_iso = "2024-01-15T10:00:00Z"
+
+    # Part A: Corrupt JSON + legacy "project" group in localStorage + ISO/null/bad timestamps
+    script_a = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    win.localStorage.setItem('rm_atlas_group_by', 'project');
+    win.localStorage.setItem('rm_atlas_sort_by', 'bogus_sort');
+    win.localStorage.setItem('rm_atlas_collapsed_groups', '{not-valid-json');
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/memory/atlas')) return ok({ memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} });
+      return ok({});
+    };
+  },
+});
+
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const w = dom.window;
+  await tick(180);
+
+  const fallbackGroupBy = w.eval('STATE.maGroupBy');
+  const fallbackSortBy = w.eval('STATE.maSortBy');
+  const fallbackCollapsed = w.eval('STATE.maCollapsedGroups');
+
+  const parsedSamples = {
+    nullVal: w._maParseTsMs(null),
+    undefVal: w._maParseTsMs(undefined),
+    emptyStr: w._maParseTsMs(''),
+    badStr: w._maParseTsMs('not-a-date'),
+    negNum: w._maParseTsMs(-50),
+    numStr: w._maParseTsMs('1765000000000'),
+    isoValid: w._maParseTsMs(data.todayIso),
+  };
+
+  const edgeAtlas = {
+    memories: [
+      { id: 'm_bad_ts', kind: 'fact', title: 'Bad TS', body: 'b', updated_at: 'not-a-date', created_at: null, last_used_at: 'bad-iso', usage_count: 0 },
+      { id: 'm_iso_today', kind: 'fact', title: 'ISO Today', body: 'b', updated_at: data.todayIso, created_at: data.todayIso, last_used_at: data.todayIso, usage_count: 0 },
+      { id: 'm_iso_older', kind: 'fact', title: 'ISO Older', body: 'b', updated_at: data.olderIso, created_at: data.olderIso, last_used_at: null, usage_count: 1 },
+      { id: 'm_kind_proc_raw', kind: 'procedure', title: 'Raw Procedure', body: 'b', procedural: false, updated_at: undefined, created_at: undefined, last_used_at: undefined, usage_count: 0 },
+    ],
+    decisions: [],
+  };
+
+  const normalized = w._maAllItemsFromAtlas(edgeAtlas);
+  const noNaNs = normalized.every((x) => (
+    Number.isFinite(x.created_at)
+    && Number.isFinite(x.updated_at)
+    && (x.last_used_at === null || Number.isFinite(x.last_used_at))
+  ));
+  const rawProcStillFirst = normalized[0] && normalized[0].id === 'm_kind_proc_raw';
+
+  // Direct comparator checks on unnormalized raw objects (incl. kind=procedure without procedural flag & ISO strings)
+  const cmpRawProc = w._maCompareByHeat(
+    { id: 'a', kind: 'procedure', procedural: false, usage_count: 0, updated_at: 'not-a-date' },
+    { id: 'b', kind: 'fact', procedural: false, usage_count: 99, updated_at: data.todayIso },
+    { includeLastUsed: true },
+  );
+  const cmpIsoRecent = w._maCompareByRecent(
+    { id: 'a', updated_at: data.todayIso },
+    { id: 'b', updated_at: data.olderIso },
+  );
+  const cmpBadTsFinite = Number.isFinite(w._maCompareByRecent(
+    { id: 'a', updated_at: 'not-a-date', created_at: null },
+    { id: 'b', updated_at: undefined, created_at: '' },
+  ));
+  const bucketIsoToday = w._maClassifyTimeBucket({ updated_at: data.todayIso }, data.nowMs);
+  const bucketBadTs = w._maClassifyTimeBucket({ updated_at: 'not-a-date' }, data.nowMs);
+  const heatRawProc = w._maClassifyHeatBucket({ kind: 'procedure', procedural: false, usage_count: 0 });
+  const heatIsoLastUsed = w._maClassifyHeatBucket({ kind: 'fact', procedural: false, usage_count: 0, last_used_at: data.todayIso });
+  const heatBadLastUsed = w._maClassifyHeatBucket({ kind: 'fact', procedural: false, usage_count: 0, last_used_at: 'not-a-date' });
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    fallbackGroupBy,
+    fallbackSortBy,
+    fallbackCollapsed,
+    parsedSamples,
+    noNaNs,
+    rawProcStillFirst,
+    cmpRawProc,
+    cmpIsoRecent,
+    cmpBadTsFinite,
+    bucketIsoToday,
+    bucketBadTs,
+    heatRawProc,
+    heatIsoLastUsed,
+    heatBadLastUsed,
+  }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+    out_a = _run_jsdom(
+        tmp_path,
+        "rec272_edge_a",
+        {"html": wb_html, "todayIso": today_iso, "olderIso": older_iso, "nowMs": now},
+        script_a,
+    )
+    assert out_a["errs"] == [], f"Unexpected JSDOM errors in edge test A: {out_a['errs']}"
+    assert out_a["fallbackGroupBy"] == "time"
+    assert out_a["fallbackSortBy"] == "recent"
+    assert out_a["fallbackCollapsed"] == {}
+    assert out_a["parsedSamples"]["nullVal"] == 0
+    assert out_a["parsedSamples"]["undefVal"] == 0
+    assert out_a["parsedSamples"]["emptyStr"] == 0
+    assert out_a["parsedSamples"]["badStr"] == 0
+    assert out_a["parsedSamples"]["negNum"] == 0
+    assert out_a["parsedSamples"]["numStr"] == 1_765_000_000_000
+    assert out_a["parsedSamples"]["isoValid"] > 0
+    assert out_a["noNaNs"] is True
+    assert out_a["rawProcStillFirst"] is True
+    assert out_a["cmpRawProc"] < 0  # kind=procedure ranks ahead of non-procedural
+    assert out_a["cmpIsoRecent"] < 0  # todayIso ranks ahead of olderIso
+    assert out_a["cmpBadTsFinite"] is True
+    assert out_a["bucketIsoToday"] == "today"
+    assert out_a["bucketBadTs"] == "older"
+    assert out_a["heatRawProc"] == "hot"
+    assert out_a["heatIsoLastUsed"] == "recalled"
+    assert out_a["heatBadLastUsed"] == "unused"
+
+    # Part B: Throwing localStorage (SecurityError / QuotaExceededError) never crashes boot or toggles
+    script_b = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#memory',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.navigator.clipboard = { writeText: async () => {} };
+    Object.defineProperty(win, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new Error('SecurityError: storage disabled');
+      },
+    });
+    win.fetch = async (url) => {
+      const u = String(url);
+      const ok = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (u.startsWith('/api/memory/atlas')) {
+        return ok({
+          user_profile: {},
+          project_profiles: {},
+          memories: [
+            { id: 'm1', kind: 'preference', title: 'Safe pref', body: 'Works without storage', scope: 'global', privacy_tier: 'shareable', updated_at: data.todayTs },
+          ],
+          decisions: [],
+          summary: { active_memories: 1, active_decisions: 0 },
+        });
+      }
+      return ok({});
+    };
+  },
+});
+
+const tick = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+(async () => {
+  const w = dom.window;
+  await tick(200);
+  const tab = w.document.getElementById('tab-memory');
+  tab.querySelector('[data-ma-action="set-group-by"][data-value="kind"]')?.click();
+  await tick(30);
+  tab.querySelector('[data-ma-action="toggle-sort-by"]')?.click();
+  await tick(30);
+  tab.querySelector('[data-ma-action="toggle-group"]')?.click();
+  await tick(30);
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    groupBy: w.eval('STATE.maGroupBy'),
+    sortBy: w.eval('STATE.maSortBy'),
+    collapsedCount: Object.keys(w.eval('STATE.maCollapsedGroups') || {}).length,
+  }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+    out_b = _run_jsdom(
+        tmp_path,
+        "rec272_edge_b",
+        {"html": wb_html, "todayTs": _local_today_start_ms() + 600_000},
+        script_b,
+    )
+    assert out_b["errs"] == [], f"Unexpected JSDOM errors with throwing localStorage: {out_b['errs']}"
+    assert out_b["groupBy"] == "kind"
+    assert out_b["sortBy"] == "heat"
+    assert out_b["collapsedCount"] == 1

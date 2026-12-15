@@ -7334,7 +7334,11 @@
     color: var(--fg-2);
     font-weight: 540;
   }
-  .mv2-rail-meta.is-heat.is-zero {
+  .mv2-rail-item.on .mv2-rail-meta.is-heat {
+    color: var(--fg);
+  }
+  .mv2-rail-meta.is-heat.is-zero,
+  .mv2-rail-item.on .mv2-rail-meta.is-heat.is-zero {
     color: var(--faint);
     font-weight: 450;
   }
@@ -7877,9 +7881,6 @@
     }
     .mv2-sheet.ma-sheet {
       padding: 22px 22px 24px;
-    }
-    .mv2-rail-toolbar {
-      padding-bottom: 8px;
     }
   }
 

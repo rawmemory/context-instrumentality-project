@@ -370,6 +370,17 @@ function _maIsDuplicateTitleBody(title, body) {
   return prefix.length >= 12 && nb.startsWith(prefix);
 }
 
+function _maParseTsMs(v) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return 0;
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : 0;
+  const s = String(v).trim();
+  if (!s) return 0;
+  const num = Number(s);
+  if (Number.isFinite(num)) return num > 0 ? num : 0;
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
 function _maNormalizeArtifact(raw, artifactType) {
   const isDec = artifactType === "decision" || raw.artifact_type === "decision" || raw.target_kind === "decision";
   const type = isDec ? "decision" : "memory";
@@ -411,9 +422,9 @@ function _maNormalizeArtifact(raw, artifactType) {
   const rawTitle = String(isDec ? (raw.topic || raw.title || "决策记录") : (raw.title || "记忆条目"));
   const bodyStr = String(isDec ? (raw.statement || raw.body || "") : (raw.body || ""));
 
-  const createdAt = Number(raw.created_at || raw.valid_at || raw.t_ms || raw.updated_at || 0);
-  const updatedAt = Number(raw.updated_at || raw.created_at || raw.valid_at || raw.t_ms || 0);
-  const lastUsedAt = raw.last_used_at ? Number(raw.last_used_at) : null;
+  const createdAt = _maParseTsMs(raw.created_at) || _maParseTsMs(raw.valid_at) || _maParseTsMs(raw.t_ms) || _maParseTsMs(raw.updated_at);
+  const updatedAt = _maParseTsMs(raw.updated_at) || _maParseTsMs(raw.created_at) || _maParseTsMs(raw.valid_at) || _maParseTsMs(raw.t_ms);
+  const lastUsedAt = _maParseTsMs(raw.last_used_at) || null;
   const isProcedural = Boolean(raw.procedural || kind === "procedure");
   const refTs = Math.max(lastUsedAt || 0, updatedAt || 0, createdAt || 0);
   const fallbackDaysUnused = refTs > 0 ? Math.max(0, Math.floor((Date.now() - refTs) / 86400000)) : 0;
@@ -508,29 +519,33 @@ function _maPersistRailPrefs() {
 }
 
 function _maCompareByHeat(a, b, opts) {
-  const procDiff = (b && b.procedural ? 1 : 0) - (a && a.procedural ? 1 : 0);
-  if (procDiff !== 0) return procDiff;
-  const useDiff = (Number(b && b.usage_count) || 0) - (Number(a && a.usage_count) || 0);
-  if (useDiff !== 0) return useDiff;
+  const aProc = Boolean(a && (a.procedural || a.kind === "procedure")) ? 1 : 0;
+  const bProc = Boolean(b && (b.procedural || b.kind === "procedure")) ? 1 : 0;
+  if (bProc !== aProc) return bProc - aProc;
+  const aUse = Math.max(0, Number(a && a.usage_count) || 0);
+  const bUse = Math.max(0, Number(b && b.usage_count) || 0);
+  if (bUse !== aUse) return bUse - aUse;
   if (opts && opts.includeLastUsed) {
-    const luDiff = (Number(b && b.last_used_at) || 0) - (Number(a && a.last_used_at) || 0);
+    const luDiff = _maParseTsMs(b && b.last_used_at) - _maParseTsMs(a && a.last_used_at);
     if (luDiff !== 0) return luDiff;
   }
-  const updDiff = Number((b && (b.updated_at || b.created_at)) || 0) - Number((a && (a.updated_at || a.created_at)) || 0);
-  if (updDiff !== 0) return updDiff;
+  const aUpd = _maParseTsMs(a && a.updated_at) || _maParseTsMs(a && a.created_at);
+  const bUpd = _maParseTsMs(b && b.updated_at) || _maParseTsMs(b && b.created_at);
+  if (bUpd !== aUpd) return bUpd - aUpd;
   return String((a && a.id) || "").localeCompare(String((b && b.id) || ""));
 }
 
 function _maCompareByRecent(a, b) {
-  const updDiff = Number((b && (b.updated_at || b.created_at)) || 0) - Number((a && (a.updated_at || a.created_at)) || 0);
-  if (updDiff !== 0) return updDiff;
+  const aUpd = _maParseTsMs(a && a.updated_at) || _maParseTsMs(a && a.created_at);
+  const bUpd = _maParseTsMs(b && b.updated_at) || _maParseTsMs(b && b.created_at);
+  if (bUpd !== aUpd) return bUpd - aUpd;
   return _maCompareByHeat(a, b, { includeLastUsed: false });
 }
 
 function _maClassifyTimeBucket(item, nowMs) {
-  const ts = Number((item && (item.updated_at || item.created_at || item.valid_at)) || 0);
+  const ts = _maParseTsMs(item && item.updated_at) || _maParseTsMs(item && item.created_at) || _maParseTsMs(item && item.valid_at);
   if (!ts) return "older";
-  const refNow = Number(nowMs || Date.now());
+  const refNow = _maParseTsMs(nowMs) || Date.now();
   const dNow = new Date(refNow);
   const todayStart = new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate()).getTime();
   if (ts >= todayStart) return "today";
@@ -549,12 +564,30 @@ function _maClassifyKindBucket(item) {
 }
 
 function _maClassifyHeatBucket(item) {
-  const isProc = Boolean(item && item.procedural);
+  const isProc = Boolean(item && (item.procedural || item.kind === "procedure"));
   const usage = Math.max(0, Number((item && item.usage_count) || 0) || 0);
-  const lastUsed = Number((item && item.last_used_at) || 0) || 0;
+  const lastUsed = _maParseTsMs(item && item.last_used_at);
   if (isProc || usage >= MA_HIGH_HEAT_USAGE_THRESHOLD) return "hot";
   if (usage >= 1 || lastUsed > 0) return "recalled";
   return "unused";
+}
+
+function _maUncollapseBucketForItem(item) {
+  if (!item || item.inactive || item.is_dormant) return false;
+  const scopeKey = item.project ? `project:${item.project}` : "about";
+  const gb = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
+  const bk = gb === "kind"
+    ? _maClassifyKindBucket(item)
+    : (gb === "heat" ? _maClassifyHeatBucket(item) : _maClassifyTimeBucket(item));
+  const bid = `${scopeKey}:${gb}:${bk}`;
+  if (STATE.maCollapsedGroups && STATE.maCollapsedGroups[bid]) {
+    const nextCollapsed = { ...STATE.maCollapsedGroups };
+    delete nextCollapsed[bid];
+    STATE.maCollapsedGroups = nextCollapsed;
+    _maPersistRailPrefs();
+    return true;
+  }
+  return false;
 }
 
 function _maBuildRailGroups(items, scopeKey, opts) {
@@ -1280,25 +1313,11 @@ function _maApplySelectedTargetFromAtlas(target) {
     STATE.maLens = "projects";
     STATE.maLensExplicit = true;
     STATE.maActiveProject = found.project;
-    const gb = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
-    const bk = gb === "kind"
-      ? _maClassifyKindBucket(found)
-      : (gb === "heat" ? _maClassifyHeatBucket(found) : _maClassifyTimeBucket(found));
-    const bid = `project:${found.project}:${gb}:${bk}`;
-    if (STATE.maCollapsedGroups && STATE.maCollapsedGroups[bid]) {
-      delete STATE.maCollapsedGroups[bid];
-    }
+    _maUncollapseBucketForItem(found);
   } else {
     STATE.maLens = "about";
     STATE.maLensExplicit = true;
-    const gb = ["time", "kind", "heat"].includes(STATE.maGroupBy) ? STATE.maGroupBy : "time";
-    const bk = gb === "kind"
-      ? _maClassifyKindBucket(found)
-      : (gb === "heat" ? _maClassifyHeatBucket(found) : _maClassifyTimeBucket(found));
-    const bid = `about:${gb}:${bk}`;
-    if (STATE.maCollapsedGroups && STATE.maCollapsedGroups[bid]) {
-      delete STATE.maCollapsedGroups[bid];
-    }
+    _maUncollapseBucketForItem(found);
   }
 
   if (target.expandEvidence) {
@@ -1903,6 +1922,7 @@ function _maRenderRailRow(it, isSelected, opts) {
   const preview = _maRailPreview(it);
   const needsRev = Boolean(it.needs_review);
   const usageCnt = Math.max(0, Number(it.usage_count || 0) || 0);
+  const isHeatZero = Boolean(showHeatMeta && usageCnt === 0 && !(_maParseTsMs(it.last_used_at) > 0));
 
   return `
     <button
@@ -1927,7 +1947,7 @@ function _maRenderRailRow(it, isSelected, opts) {
           ${isPrivate ? `<span class="ma-ev-priv-amber">仅本机</span>` : ""}
           ${needsRev ? `<span class="mv2-rail-review">待核对</span>` : ""}
         </span>
-        ${rightMeta ? `<span class="mv2-rail-meta${showHeatMeta ? " is-heat" : ""}${showHeatMeta && usageCnt === 0 ? " is-zero" : ""} tnum">${esc(rightMeta)}</span>` : ""}
+        ${rightMeta ? `<span class="mv2-rail-meta${showHeatMeta ? " is-heat" : ""}${isHeatZero ? " is-zero" : ""} tnum">${esc(rightMeta)}</span>` : ""}
       </span>
     </button>
   `;
@@ -1961,6 +1981,7 @@ function _maRenderBatchedRailList(bucketId, items, selectedKey, opts) {
           class="md-btn md-btn--outlined md-btn--compact ma-show-more-btn"
           data-ma-action="show-more-group"
           data-bucket-id="${esc(bucketId)}"
+          data-rendered-count="${slice.length}"
           data-total="${list.length}"
         >显示更多 (剩余 ${fmtNum(remaining)} 条)</button>
       ` : ""}
@@ -2110,7 +2131,9 @@ function _maRenderGroupedRail(groups, selectedKey, opts) {
           getMeta: (it) => {
             if (isHeatDisplay) {
               const cnt = Math.max(0, Number(it.usage_count || 0) || 0);
-              return cnt > 0 ? `用过 ${fmtNum(cnt)} 次` : "0 次";
+              if (cnt > 0) return `用过 ${fmtNum(cnt)} 次`;
+              if (_maParseTsMs(it.last_used_at) > 0) return "近期召回";
+              return "0 次";
             }
             if (it.scope === "ephemeral" || it.expires_at) {
               const exp = _maExpiryLabel(it.expires_at);
@@ -3759,10 +3782,11 @@ async function _maCreateStudioItem() {
     STATE.maComposeDraft = null;
     STATE.maSelectedProfileKey = null;
     STATE.maProvenanceCache = {};
-    if (scope !== "global" && project) {
+    const createdProj = (scope !== "global" && project) ? project : "";
+    if (createdProj) {
       STATE.maLens = "projects";
       STATE.maLensExplicit = true;
-      STATE.maActiveProject = project;
+      STATE.maActiveProject = createdProj;
     } else {
       STATE.maLens = "about";
       STATE.maLensExplicit = true;
@@ -3772,9 +3796,24 @@ async function _maCreateStudioItem() {
       STATE.maSelectedKey = `${createdKind}:${d.id}`;
       STATE.memSelectedId = d.id;
       STATE.maExplicitSelection = true;
+      const nowCreate = Date.now();
+      _maUncollapseBucketForItem({
+        artifact_type: createdKind,
+        kind: targetType,
+        project: createdProj,
+        procedural: targetType === "procedure",
+        usage_count: 0,
+        last_used_at: null,
+        created_at: nowCreate,
+        updated_at: nowCreate,
+      });
     }
     showToast("已记住并即时生效");
     await loadMemoryLibrary({ silent: true });
+    if (d.id && STATE.memAtlas) {
+      const createdLoaded = _maAllItemsFromAtlas(STATE.memAtlas).find((x) => x.id === String(d.id));
+      if (createdLoaded) _maUncollapseBucketForItem(createdLoaded);
+    }
     _maSyncTodayAfterMutation();
   } finally {
     STATE.maBusyAction = "";
@@ -4545,9 +4584,13 @@ function _maBindEvents(host) {
       const bid = btn.dataset.bucketId || "";
       if (bid) {
         const curLim = Number((STATE.maGroupVisibleLimits || {})[bid] || MA_GROUP_BATCH_SIZE);
+        const renderedAttr = Number(btn.dataset.renderedCount || 0);
+        const listEl = btn.closest ? btn.closest(".mv2-rail-list") : null;
+        const renderedDom = listEl ? listEl.querySelectorAll(".mv2-rail-item").length : 0;
+        const baseCount = Math.max(curLim, renderedAttr, renderedDom, MA_GROUP_BATCH_SIZE);
         STATE.maGroupVisibleLimits = {
           ...(STATE.maGroupVisibleLimits || {}),
-          [bid]: curLim + MA_GROUP_BATCH_SIZE,
+          [bid]: baseCount + MA_GROUP_BATCH_SIZE,
         };
         renderMemory();
       }

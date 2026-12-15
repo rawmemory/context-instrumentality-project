@@ -263,7 +263,13 @@ const STATE = {
   lastQuery: null,
   queryDraft: "",
   nativeStatus: null,
-  theme: localStorage.getItem("rm_theme") || "system",
+  theme: (() => {
+    try {
+      return localStorage.getItem("rm_theme") || "system";
+    } catch (_) {
+      return "system";
+    }
+  })(),
 };
 
 function applyTheme() {
@@ -974,6 +980,8 @@ function patchInnerHtmlPreservingState(el, html) {
     ".sb-scroll",
     ".conn-scroll",
     ".ma-tree-scroll",
+    ".mv2-rail",
+    ".mv2-sheet.ma-sheet",
     ".kn-rail-scroll",
     ".kn-main-scroll",
     ".kn-svg-viewport",
