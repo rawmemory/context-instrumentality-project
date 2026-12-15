@@ -1371,6 +1371,8 @@ class KnowledgeVaultManager:
                         real_fp = fp.resolve()
                         if not real_fp.is_relative_to(root_res):
                             continue
+                        if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
+                            continue
                         st = real_fp.stat()
                     except OSError:
                         continue
@@ -1407,6 +1409,8 @@ class KnowledgeVaultManager:
                 try:
                     real_fp = fp.resolve()
                     if not real_fp.is_relative_to(root_res):
+                        continue
+                    if any(p.startswith(".") for p in real_fp.relative_to(root_res).parts):
                         continue
                     st = real_fp.stat()
                 except OSError:
@@ -1501,6 +1505,8 @@ class KnowledgeVaultManager:
                     try:
                         real_fp = fp.resolve()
                         if not real_fp.is_relative_to(base_res):
+                            continue
+                        if any(p.startswith(".") for p in real_fp.relative_to(base_res).parts):
                             continue
                         st = real_fp.stat()
                     except OSError:
