@@ -2545,6 +2545,7 @@ function _collectUnifiedConnectors() {
           builtin_official: Boolean(mod.builtin_official || mod.category === "builtin_official"),
           toggleable: Boolean(mod.toggleable),
           unified_into: mod.unified_into || null,
+          ui_views: Array.isArray(mod.ui_views) && mod.ui_views.length ? mod.ui_views : ["raw_stream"],
           reconciled_legacy_plugin: Boolean(mod.reconciled_legacy_plugin),
           legacy_plugin_id: mod.legacy_plugin_id || null,
           legacy_sync_action_id: mod.legacy_sync_action_id || null,
@@ -2591,6 +2592,7 @@ function _collectUnifiedConnectors() {
           builtin_official: Boolean(ch.builtin_official || ch.category === "builtin_official"),
           toggleable: Boolean(ch.toggleable),
           unified_into: ch.unified_into || null,
+          ui_views: Array.isArray(ch.ui_views) && ch.ui_views.length ? ch.ui_views : ["raw_stream"],
           name: channelDisplayName(ch),
           version: "内置",
           author: "Raw Memory 官方",
@@ -3363,10 +3365,13 @@ function renderPlugins() {
                 ` : ""}
                 ${detailItem.enabled ? (detailItem.unified_into === "knowledge" ? `
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
+                ` : (detailItem.unified_into === "connectors" || (Array.isArray(detailItem.ui_views) && detailItem.ui_views.length > 0 && detailItem.ui_views.every(v => v === "status_only")) ? `
+                  <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">连接状态与配置 →</button>
                 ` : `
                   <button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>
                   <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>
-                  ${(() => {
+                `)) : `<span class="chip">已关闭 · 零后台开销</span>`}
+                ${detailItem.enabled && detailItem.unified_into !== "knowledge" ? (() => {
                     const useNativeCal = detailItem.source_namespace === "calendar.local" && typeof hasNativeActionBridge === "function" && hasNativeActionBridge();
                     if (useNativeCal) {
                       return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-cal-native" data-plugin-id="${esc(detailItem.legacy_plugin_id || "")}">原生同步</button>`;
@@ -3378,8 +3383,7 @@ function renderPlugins() {
                       return `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="sync-first-party" data-collector="${esc(detailItem.collector_name)}" data-namespace="${esc(detailItem.source_namespace)}">立即同步</button>`;
                     }
                     return "";
-                  })()}
-                `) : `<span class="chip">已关闭 · 零后台开销</span>`}
+                  })() : ""}
               ` : (detailItem.installed ? `
                 <label class="md-switch-wrap" title="启用或停用该连接器">
                   <span>${detailItem.enabled ? "已启用" : "已停用"}</span>
@@ -3390,8 +3394,9 @@ function renderPlugins() {
                   <button type="button" class="md-switch ${detailShareable ? "on" : ""}" role="switch" aria-checked="${detailShareable ? "true" : "false"}" data-pl-action="toggle-privacy" data-plugin-id="${esc(detailItem.id)}" data-next-tier="${detailShareable ? "local_only" : "shareable"}"></button>
                 </label>
                 ${detailItem.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(detailItem.download_url || detailItem.repository || "")}" data-sha256="${esc(detailItem.market_sha256 || "")}">升级至 v${esc(detailItem.latest_version)} ↑</button>` : ""}
-                ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button>` : ""}
-                ${detailItem.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>` : ""}
+                ${detailItem.enabled ? ((Array.isArray(detailItem.ui_views) && detailItem.ui_views.length > 0 && detailItem.ui_views.every(v => v === "status_only"))
+                  ? `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">连接状态与配置 →</button>`
+                  : `<button type="button" class="md-btn md-btn--filled md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}">打开视图 →</button><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(detailItem.source_namespace)}" data-open-config="1">设置</button>`) : ""}
                 ${detailItem.enabled && syncAct ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="plugin-action" data-plugin-id="${esc(detailItem.id)}" data-action-id="${esc(syncAct.id)}" data-label="${esc(syncAct.label)}">立即同步</button>` : ""}
                 ${ds.configured ? (ds.running
                   ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="toggle-daemon" data-plugin-id="${esc(detailItem.id)}" data-start="0">停止进程</button>`
@@ -3499,7 +3504,7 @@ function renderPlugins() {
                     </div>
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted);margin-top:4px;" title="${esc(item.source_namespace || "")}">
-                    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${!isOff && ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}${isOff && item.unified_into === "knowledge" ? " · 统一至「知识」" : ""}</span>
+                    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(item.author)} · ${esc(catLbl)}${item.installed && item.counts_total ? ` · ${fmtNum(item.counts_total)} 条` : ""}${!isOff && ds.configured ? (ds.running ? ` · 运行中` : ` · 进程已停`) : ""}${isOff && item.unified_into === "knowledge" ? " · 统一至「知识」" : ""}${(item.unified_into === "connectors" || (Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only"))) ? " · 工具连接器" : ""}</span>
                     <span class="pl-detail-cue" style="flex:none;color:var(--muted);white-space:nowrap;">详情 →</span>
                   </div>
                   <div class="pl-card-desc">${esc(_cleanPluginDesc(item.description || ""))}</div>
@@ -3516,12 +3521,16 @@ function renderPlugins() {
                   <div style="display:flex;gap:6px;align-items:center;">
                     ${isOff ? (item.enabled ? (item.unified_into === "knowledge" ? `
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-knowledge">前往知识库 →</button>
+                    ` : (item.unified_into === "connectors" || (Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only")) ? `
+                      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">状态与配置 →</button>
                     ` : `
                       <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button>
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>
-                    `) : `<span class="chip">已关闭 · 零后台开销</span>`) : (item.installed ? `
+                    `)) : `<span class="chip">已关闭 · 零后台开销</span>`) : (item.installed ? `
                       ${item.has_update ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">升级 ↑</button>` : ""}
-                      ${item.enabled ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>` : `<span class="chip">已停用</span>`}
+                      ${item.enabled ? ((Array.isArray(item.ui_views) && item.ui_views.length > 0 && item.ui_views.every(v => v === "status_only"))
+                        ? `<button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">状态与配置 →</button>`
+                        : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}" data-open-config="1">设置</button><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="open-channel" data-namespace="${esc(item.source_namespace)}">打开 →</button>`) : `<span class="chip">已停用</span>`}
                     ` : `
                       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-pl-action="install-plugin-url" data-url="${esc(item.download_url || item.repository || "")}" data-sha256="${esc(item.market_sha256 || "")}">一键安装</button>
                     `)}

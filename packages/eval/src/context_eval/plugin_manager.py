@@ -193,7 +193,7 @@ class ConnectorManifest(BaseModel):
     max_body_chars: int = Field(default=32768, ge=512, le=262144)
     rate_cap_per_sync: int = Field(default=500, ge=10, le=10000)
     ui_views: list[
-        Literal["im_threads", "social_feed", "article_reader", "other_feeds", "raw_stream"]
+        Literal["im_threads", "social_feed", "article_reader", "other_feeds", "raw_stream", "status_only"]
     ] = Field(default_factory=lambda: ["raw_stream"])
     surface_labels: dict[str, str] = Field(default_factory=dict)
     capabilities: list[str] = Field(default_factory=list)

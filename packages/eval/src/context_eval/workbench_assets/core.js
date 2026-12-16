@@ -124,7 +124,12 @@ const STATE = {
   showAiDetailMore: false,
   showRawFilterMenu: false,
   showCalPrivacyMenu: false,
+  showClipTypeMenu: false,
+  showClipBoardMenu: false,
+  showClipDetailMore: false,
   openCalRowMenuId: null,
+  clipboardTab: "auto",
+  clipboardBoard: "all",
   editingImProjectSessionId: null,
   imProjectDraft: "",
   sessionFilter: "all",
@@ -765,6 +770,9 @@ document.addEventListener("click", (ev) => {
       STATE.showChatConfig = false;
       STATE.showVoiceMoreMenu = false;
       STATE.showRawFilterMenu = false;
+      STATE.showClipTypeMenu = false;
+      STATE.showClipBoardMenu = false;
+      STATE.showClipDetailMore = false;
       STATE.openCalRowMenuId = null;
       if (typeof renderChannels === "function") renderChannels();
     }
@@ -1311,6 +1319,9 @@ function switchTab(name, channelSource) {
     STATE.showAiDetailMore = false;
     STATE.showRawFilterMenu = false;
     STATE.showCalPrivacyMenu = false;
+    STATE.showClipTypeMenu = false;
+    STATE.showClipBoardMenu = false;
+    STATE.showClipDetailMore = false;
     STATE.openCalRowMenuId = null;
     STATE.editingImProjectSessionId = null;
     STATE.imProjectDraft = "";
@@ -1511,7 +1522,8 @@ async function reloadAll(announce) {
       if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
       if (STATE.tab === "channels") {
         safeRender(renderChannels, "tab-channels");
-        const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
+        const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel)
+          || (ch.builtin_modules || []).find(m => m.source === STATE.selectedChannel);
         if (selCh) {
           const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
           const isRes = selCh.category === "reserved" || selCh.category === "planned";
@@ -1674,11 +1686,17 @@ function renderSidebar() {
   const chData = STATE.channels || {};
   const all = chData.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
-  // REC-280 & REC-275: Hide Obsidian (unified into Knowledge tab), vault (primary nav), disabled built-ins, and reserved slots from sidebar Channels.
+  // REC-280, REC-275 & REC-279: Hide Obsidian (unified into Knowledge), tool-type status_only connectors
+  // (unified into Connectors), vault (primary nav), disabled built-ins, and reserved slots from sidebar Channels.
+  const isStatusOnlyTool = c => (
+    c.unified_into === "connectors"
+    || (Array.isArray(c.ui_views) && c.ui_views.length > 0 && c.ui_views.every(v => v === "status_only"))
+  );
   const isHiddenFromChannelsSidebar = c => (
     c.source === "vault"
     || c.source === "notes.obsidian"
     || c.unified_into === "knowledge"
+    || isStatusOnlyTool(c)
     || c.enabled === false
     || isReserved(c)
   );

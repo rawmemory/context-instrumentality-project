@@ -13494,3 +13494,128 @@
       pointer-events: none;
     }
   }
+
+  /* ============================================================================
+     REC-274 Clipboard Saved/History & REC-279 Tool-Type Connector Status Page
+     ============================================================================ */
+  .ch-clip-star {
+    color: var(--amber);
+    font-size: 11px;
+  }
+  .ch-clip-row-r {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .ch-clip-board-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--md-sys-shape-corner-full);
+    background: var(--md-sys-color-accent-container);
+    color: var(--md-sys-color-accent);
+    font-size: 10.5px;
+    font-weight: 560;
+    white-space: nowrap;
+  }
+  .ch-tool-inner {
+    max-width: 780px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .ch-tool-status-card {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .ch-tool-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13.5px;
+  }
+  .ch-tool-cfg-copy {
+    font-size: 12.5px;
+    color: var(--fg-2);
+    line-height: 1.65;
+  }
+  .ch-tool-cfg-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ch-tool-cfg-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ch-tool-recent-list {
+    display: flex;
+    flex-direction: column;
+  }
+  .ch-tool-recent-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+    border-top: 1px solid var(--line-2);
+  }
+  .ch-tool-recent-row:first-child {
+    border-top: 0;
+    padding-top: 2px;
+  }
+  .ch-tool-recent-row:last-child {
+    padding-bottom: 2px;
+  }
+  .ch-tool-recent-row.is-jump-focus {
+    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    border-radius: 8px;
+    padding: 10px 10px;
+    margin: 0 -10px;
+  }
+  .ch-tool-recent-main {
+    min-width: 0;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ch-tool-recent-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .ch-tool-repo {
+    font-size: 11px;
+    color: var(--muted);
+    flex: none;
+  }
+  .ch-tool-recent-title {
+    font-size: 13px;
+    font-weight: 560;
+    color: var(--fg);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ch-tool-recent-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .ch-tool-recent-acts {
+    flex: none;
+  }

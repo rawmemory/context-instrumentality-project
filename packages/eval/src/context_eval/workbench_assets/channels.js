@@ -128,6 +128,13 @@ const _CH_SVG = {
 };
 
 // REC-276 shared channel design-system helpers
+function _isStatusOnlyConnector(ch) {
+  if (!ch) return false;
+  if (ch.unified_into === "connectors") return true;
+  const views = Array.isArray(ch.ui_views) ? ch.ui_views : [];
+  return views.length > 0 && views.every(v => v === "status_only");
+}
+
 function _closeAllChannelPopovers() {
   const hadOpen = Boolean(
     STATE.showChatImportMenu
@@ -139,6 +146,9 @@ function _closeAllChannelPopovers() {
     || STATE.showAiDetailMore
     || STATE.showRawFilterMenu
     || STATE.showCalPrivacyMenu
+    || STATE.showClipTypeMenu
+    || STATE.showClipBoardMenu
+    || STATE.showClipDetailMore
     || STATE.openCalRowMenuId
   );
   STATE.showChatImportMenu = false;
@@ -150,6 +160,9 @@ function _closeAllChannelPopovers() {
   STATE.showAiDetailMore = false;
   STATE.showRawFilterMenu = false;
   STATE.showCalPrivacyMenu = false;
+  STATE.showClipTypeMenu = false;
+  STATE.showClipBoardMenu = false;
+  STATE.showClipDetailMore = false;
   STATE.openCalRowMenuId = null;
   return hadOpen;
 }
@@ -859,6 +872,39 @@ function _bindChannelsEvents(host) {
       _closeAllChannelPopovers();
       STATE.openCalRowMenuId = next;
       renderChannels();
+    } else if (act === "set-clip-tab") {
+      setClipboardTab(btn.dataset.tab || "saved");
+    } else if (act === "set-clip-board") {
+      setClipboardBoard(btn.dataset.board || "all");
+    } else if (act === "toggle-clip-type-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showClipTypeMenu;
+      _closeAllChannelPopovers();
+      STATE.showClipTypeMenu = next;
+      renderChannels();
+    } else if (act === "toggle-clip-board-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showClipBoardMenu;
+      _closeAllChannelPopovers();
+      STATE.showClipBoardMenu = next;
+      renderChannels();
+    } else if (act === "toggle-clip-detail-more") {
+      ev.stopPropagation();
+      const next = !STATE.showClipDetailMore;
+      _closeAllChannelPopovers();
+      STATE.showClipDetailMore = next;
+      renderChannels();
+    } else if (act === "close-clip-detail-more") {
+      if (STATE.showClipDetailMore) {
+        setTimeout(() => {
+          if (STATE.showClipDetailMore) {
+            STATE.showClipDetailMore = false;
+            renderChannels();
+          }
+        }, 0);
+      }
+    } else if (act === "toggle-clip-star") {
+      toggleClipboardStar(btn.dataset.eventId || "", btn.dataset.saved === "1");
     } else if (act === "set-raw-sub") {
       setRawStreamSub(btn.dataset.source || "", btn.dataset.sub || "all");
     } else if (act === "toggle-raw-expanded") {
@@ -1205,6 +1251,23 @@ function renderChannels() {
       patchInnerHtmlPreservingState(el, renderObsidianKnowledgeBridge(obsCh));
       return;
     }
+  }
+
+  // REC-279: Tool-type status_only connectors (e.g. dev.github) render a lightweight single-column
+  // status + sync configuration + recent 5 links page, even when accessed via direct #channels/<source> link or when disabled.
+  const exactCh = all.find(c => c.source === STATE.selectedChannel) || null;
+  const builtinMatch = (data.builtin_modules || []).find(m => m.source === STATE.selectedChannel) || null;
+  const pluginMatch = (data.plugins || []).find(p => p.source_namespace === STATE.selectedChannel) || null;
+  const statusToolCh = _isStatusOnlyConnector(exactCh)
+    ? exactCh
+    : (_isStatusOnlyConnector(builtinMatch)
+        ? builtinMatch
+        : (_isStatusOnlyConnector(pluginMatch)
+            ? { ...pluginMatch, source: pluginMatch.source_namespace, plugin_id: pluginMatch.id, product_name: pluginMatch.name, is_plugin: true }
+            : null));
+  if (statusToolCh) {
+    patchInnerHtmlPreservingState(el, renderToolConnectorStatusPage(statusToolCh));
+    return;
   }
 
   // Generic Manifest-Driven Workspace for ANY installed Community Connector Plugin!
@@ -2512,6 +2575,10 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
     STATE.rawStreamDays = (source === "window" || source === "browser") ? 7 : 0;
+    if (source === "clipboard") {
+      STATE.clipboardTab = "auto";
+      STATE.clipboardBoard = "all";
+    }
     STATE.rawStreamExpandedIds = {};
     STATE.rawStreamData = null;
     STATE.rawStreamError = "";
@@ -2523,6 +2590,10 @@ async function loadSourceRawStream(source) {
     STATE.rawStreamDomain = "";
     STATE.rawStreamPrivacy = "all";
     STATE.rawStreamQuery = "";
+    if (source === "clipboard") {
+      STATE.clipboardTab = "auto";
+      STATE.clipboardBoard = "all";
+    }
   }
   const reqSeq = ++_rawStreamReqSeq;
   const hadError = Boolean(STATE.rawStreamError);
@@ -2535,6 +2606,11 @@ async function loadSourceRawStream(source) {
     if (STATE.rawStreamSub && STATE.rawStreamSub !== "all") params.set("sub", STATE.rawStreamSub);
     if (STATE.rawStreamDomain) params.set("domain", STATE.rawStreamDomain);
     if (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all") params.set("privacy", STATE.rawStreamPrivacy);
+    if (source === "clipboard") {
+      const clipTab = STATE.clipboardTab || "auto";
+      if (clipTab && clipTab !== "all") params.set("saved", clipTab);
+      if (STATE.clipboardBoard && STATE.clipboardBoard !== "all") params.set("board", STATE.clipboardBoard);
+    }
     if (STATE.rawStreamQuery && STATE.rawStreamQuery.trim()) params.set("q", STATE.rawStreamQuery.trim());
     if (STATE.rawStreamDays && Number(STATE.rawStreamDays) > 0) params.set("days", String(STATE.rawStreamDays));
     if (STATE.project) params.set("project", STATE.project);
@@ -2555,6 +2631,14 @@ async function loadSourceRawStream(source) {
         STATE.rawStreamError = "";
         const items = Array.isArray(res.items) ? res.items : [];
         STATE.rawStreamData = Array.isArray(res.items) ? res : { ...res, items };
+        if (source === "clipboard" && (STATE.clipboardTab === "auto" || STATE.clipboardTab === "all")) {
+          const st = res.stats || {};
+          if (st.resolved_tab === "saved" || st.resolved_tab === "history") {
+            if (STATE.clipboardTab === "auto") STATE.clipboardTab = st.resolved_tab;
+          } else if (STATE.clipboardTab === "auto") {
+            STATE.clipboardTab = Number(st.saved_count || 0) > 0 ? "saved" : "history";
+          }
+        }
         if (isJump && jumpEvId && items.some(x => x.id === jumpEvId)) {
           STATE.rawStreamSelectedId = jumpEvId;
           STATE.rawJumpFocusEventId = jumpEvId;
@@ -2626,14 +2710,48 @@ function setRawStreamDomain(dom) {
   loadSourceRawStream("browser");
 }
 
+function setClipboardTab(tab) {
+  const next = tab === "saved" || tab === "history" ? tab : "history";
+  const closed = _closeAllChannelPopovers();
+  STATE.clipboardTab = next;
+  if (next === "history") STATE.clipboardBoard = "all";
+  STATE.rawJumpFocusEventId = null;
+  if (closed) renderChannels();
+  loadSourceRawStream("clipboard");
+}
+
+function setClipboardBoard(board) {
+  const closed = _closeAllChannelPopovers();
+  STATE.clipboardBoard = String(board || "all");
+  STATE.rawJumpFocusEventId = null;
+  if (closed) renderChannels();
+  loadSourceRawStream("clipboard");
+}
+
+async function toggleClipboardStar(eventId, saved) {
+  if (!eventId) return;
+  if (_closeAllChannelPopovers()) renderChannels();
+  const r = await fetch("/api/channels/clipboard/star", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ event_id: eventId, saved: Boolean(saved) }),
+  });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast(res.detail || "更新收藏状态失败"); return; }
+  showToast(saved ? "已加入收藏资料" : "已从收藏资料移除");
+  await loadSourceRawStream("clipboard");
+}
+
 function clearRawStreamFilters(source) {
   const src = source || STATE.rawStreamSource || STATE.selectedChannel;
+  _closeAllChannelPopovers();
   clearTimeout(_rawQTimer);
   STATE.rawStreamKind = "all";
   STATE.rawStreamSub = "all";
   STATE.rawStreamDomain = "";
   STATE.rawStreamPrivacy = "all";
   STATE.rawStreamQuery = "";
+  if (src === "clipboard") STATE.clipboardBoard = "all";
   STATE.rawJumpFocusEventId = null;
   if (src === "window" || src === "browser") STATE.rawStreamDays = 0;
   if (src) loadSourceRawStream(src);
@@ -2904,8 +3022,9 @@ async function copyRawStreamEventForAgent(eventId) {
 }
 
 async function copyRawStreamBodyOnly(eventId) {
-  if (STATE.showVoiceMoreMenu) {
+  if (STATE.showVoiceMoreMenu || STATE.showClipDetailMore) {
     STATE.showVoiceMoreMenu = false;
+    STATE.showClipDetailMore = false;
     renderChannels();
   }
   const items = ((STATE.rawStreamData || {}).items || []);
@@ -4279,17 +4398,434 @@ function _buildStructuredContextCards(cur) {
     if (ctx.due) pairs.push(["截止时间", ctx.due]);
   }
   if (!pairs.length) return "";
-  if (cur.source === "voice") {
+  if (cur.source === "voice" || cur.source === "clipboard") {
     return _renderChannelMetaStrip(pairs);
   }
   return `<div class="ctx-kv-grid">${pairs.map(([k, v, tip]) => `<div class="ctx-kv"><div class="ctx-kv-k">${esc(k)}</div><div class="ctx-kv-v" title="${esc(String(tip || v))}">${esc(String(v))}</div></div>`).join("")}</div>`;
 }
 
+function renderClipboardWorkspace(ch) {
+  const sameSource = STATE.rawStreamSource === "clipboard";
+  const rawErr = sameSource ? STATE.rawStreamError : "";
+  const data = sameSource && STATE.rawStreamData
+    ? STATE.rawStreamData
+    : {
+        total: (ch.counts || {}).total || 0,
+        shareable: (ch.counts || {}).shareable || 0,
+        local_only: (ch.counts || {}).local_only || 0,
+        by_sub: {},
+        stats: {},
+        items: [],
+      };
+  const items = data.items || [];
+  const stats = data.stats || {};
+  const bySub = data.by_sub || {};
+  const subEntries = Object.entries(bySub);
+  const boardsMap = (stats.boards && typeof stats.boards === "object") ? stats.boards : {};
+  const boardEntries = Object.entries(boardsMap);
+  const savedCount = Number(stats.saved_count || 0);
+  const historyCount = stats.history_count !== undefined
+    ? Number(stats.history_count || 0)
+    : Math.max(0, Number(data.total || 0) - savedCount);
+  const activeTab = STATE.clipboardTab === "saved" || STATE.clipboardTab === "history"
+    ? STATE.clipboardTab
+    : (stats.resolved_tab === "saved" || stats.resolved_tab === "history"
+        ? stats.resolved_tab
+        : (savedCount > 0 ? "saved" : "history"));
+  const cur = items.find(x => x.id === STATE.rawStreamSelectedId) || items[0] || null;
+  const syncBtnHtml = _buildSyncButtonHtml(ch);
+
+  let rightHtml = "";
+  if (STATE.showChatConfig) {
+    rightHtml = renderFirstPartySettingsDrawer(ch);
+  } else if (cur) {
+    const isAllow = cur.privacy_tier !== "local_only";
+    const nextTier = isAllow ? "local_only" : "shareable";
+    const isSaved = Boolean(cur.is_saved);
+    const curBoards = Array.isArray(cur.shelf_boards) ? cur.shelf_boards : [];
+    const fullCache = STATE.rawFullTextCache || {};
+    const fullLoading = STATE.rawFullTextLoading || {};
+    const displayBody = fullCache[cur.id] !== undefined ? fullCache[cur.id] : (cur.body_text || "");
+    const needsFullBody = Boolean(cur.body_truncated && fullCache[cur.id] === undefined);
+    const isCodeClip = cur.clip_type === "code";
+    const isImageClip = cur.clip_type === "image_meta" || cur.has_image;
+    const useMarkdown = Boolean(displayBody && /(^|\n)(#{1,3}\s|```|\s*[-*]\s)/m.test(displayBody));
+    const safeUrl = safeExternalUrl(cur.url);
+    const curTitle = _cleanInlineDisplayText(cur.title);
+    const metaStripHtml = _buildStructuredContextCards(cur);
+    const detailDerivedHtml = _renderDerivedMemoryBadge(cur, { compact: true });
+    const bodyChars = Number(cur.body_char_len || displayBody.length || 0);
+    const footParts = [
+      "剪贴板",
+      cur.app_bundle ? _shortBundle(cur.app_bundle) : "",
+      bodyChars ? `${fmtNum(bodyChars)} 字符` : "",
+      cur.t_start ? `复制于 ${fmtTimeShort(cur.t_start)}` : "",
+    ].filter(Boolean);
+
+    let bodySurfaceHtml = "";
+    if (isCodeClip) {
+      bodySurfaceHtml = `<pre class="code-pre" style="max-height:560px;font-size:12px;">${esc(displayBody || "（空代码片段）")}</pre>`;
+    } else if (isImageClip && (!displayBody || displayBody.length < 180)) {
+      bodySurfaceHtml = `<section class="ch-reading-card"><div style="font-size:12px;font-weight:600;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（本地无损归档元信息）</div><div>${esc(displayBody || curTitle)}</div></section>`;
+    } else if (useMarkdown) {
+      bodySurfaceHtml = `<div class="md-prose carded">${renderSafeMarkdown(displayBody)}</div>`;
+    } else {
+      bodySurfaceHtml = `<section class="ch-reading-card">${esc(displayBody || "（暂无正文内容）")}</section>`;
+    }
+
+    rightHtml = `
+      <div class="detail-head ch-dhead">
+        <div class="ch-dhead-l">
+          <div class="ch-dhead-title">
+            <span class="raw-detail-title ch-dhead-title-txt" title="${esc(curTitle)}">${esc(curTitle)}</span>
+            <span class="chip ch-chip-muted">${esc(_subFacetLabel(cur.clip_type) || "文本")}</span>
+            ${curBoards.map(b => `<span class="ch-clip-board-chip">${esc(b)}</span>`).join("")}
+          </div>
+          <div class="ch-dhead-sub">
+            ${cur.app_bundle ? `<span>${esc(_shortBundle(cur.app_bundle))}</span><span>·</span>` : ""}
+            ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
+            <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
+            ${detailDerivedHtml}
+          </div>
+        </div>
+        <div class="ch-dhead-r">
+          <button type="button" class="md-btn ${isSaved ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-clip-star" data-event-id="${esc(cur.id)}" data-saved="${isSaved ? "0" : "1"}" aria-pressed="${isSaved ? "true" : "false"}">${isSaved ? "★ 已收藏" : "☆ 收藏"}</button>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="clipboard">存为记忆</button>
+          <label class="md-switch-wrap">
+            <span>${isAllow ? "已放行" : "仅本机"}</span>
+            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="clipboard"></button>
+          </label>
+          <div class="pop-wrap">
+            <button type="button" class="ch-icon-btn ${STATE.showClipDetailMore ? "is-active" : ""}" data-ch-action="toggle-clip-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showClipDetailMore ? "true" : "false"}" aria-label="剪贴板条目更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
+            <div class="pop-menu ${STATE.showClipDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:156px;">
+              <button type="button" role="menuitem" class="pop-item" data-action="copy-raw-body" data-event-id="${esc(cur.id)}"><span>复制原文</span></button>
+              ${safeUrl ? `<a role="menuitem" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="pop-item" data-ch-action="close-clip-detail-more" style="text-decoration:none;"><span>打开链接 ↗</span></a>` : ""}
+              <div class="pop-sep"></div>
+              <button type="button" role="menuitem" class="pop-item md-btn--danger" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="clipboard"><span>删除</span></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="detail-scroll">
+        <div style="max-width:820px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:12px;">
+          ${metaStripHtml}
+          ${cur.url ? `
+            <div class="url-strip">
+              <span class="mono" style="font-size:11.5px;color:var(--fg-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(cur.url)}</span>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-action="copy-url" data-url="${esc(cur.url)}">复制链接</button>
+            </div>
+          ` : ""}
+          ${needsFullBody ? `
+            <div class="hint-banner">
+              <span>当前显示前段预览（原文共 ${fmtNum(bodyChars)} 字符，已归档于本地全文库）。</span>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
+            </div>
+          ` : ""}
+          ${bodySurfaceHtml}
+        </div>
+      </div>
+      <div class="detail-foot">
+        <span class="ch-foot-meta" title="记录编号：${esc(cur.id)}">${esc(footParts.join(" · "))}</span>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
+      </div>
+    `;
+  } else {
+    const hasFilters = Boolean(
+      (STATE.rawStreamQuery || "").trim()
+      || (STATE.rawStreamSub && STATE.rawStreamSub !== "all")
+      || (STATE.rawStreamPrivacy && STATE.rawStreamPrivacy !== "all")
+      || (STATE.clipboardBoard && STATE.clipboardBoard !== "all")
+    );
+    const readiness = _channelReadinessInfo(ch);
+    rightHtml = rawErr
+      ? `<div class="detail-scroll">${_renderRawStreamErrorHtml("clipboard", rawErr, { card: true })}</div>`
+      : (hasFilters
+          ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>当前筛选暂无匹配记录</strong>尝试清空搜索词或切换分类条件。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="clear-raw-filters" data-source="clipboard">清空筛选条件</button></div></div></div>`
+          : (activeTab === "saved" && historyCount > 0
+              ? `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>暂无收藏资料</strong>在 Clip for Agent 中置顶/收入看板，或在「剪贴历史」点击「☆ 收藏」即可沉淀为高价值资料。<div style="margin-top:12px;"><button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="set-clip-tab" data-tab="history">查看剪贴历史 (${fmtCompact(historyCount)})</button></div></div></div>`
+              : `<div class="detail-scroll"><section class="md-surface-card ch-empty-card"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:15.5px;">剪贴板 ${esc(readiness.statusLabel)}</strong><span class="chip ok">默认可放行</span></div><div style="font-size:12.5px;color:var(--fg-2);line-height:1.65;">${esc(CHANNEL_DESCRIPTIONS_ZH.clipboard)}</div>${readiness.hint ? `<div style="font-size:12px;color:var(--muted);line-height:1.6;">${esc(readiness.hint)}</div>` : ""}<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">${_buildSyncButtonHtml(ch, undefined, readiness.ready ? "tonal" : "outlined")}<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-config">打开设置与接入指南</button></div></section></div>`));
+  }
+
+  const clipPrivacyPopHtml = _renderChannelPrivacyFilterPopover({
+    filter: STATE.rawStreamPrivacy || "all",
+    counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
+    showCounts: true,
+    isOpen: Boolean(STATE.showRawFilterMenu),
+    toggleAction: "toggle-raw-filter-menu",
+    selectAction: "set-raw-privacy",
+    source: "clipboard",
+  });
+  const showBoardDropdown = activeTab === "saved" && boardEntries.length > 0;
+  const showTypeDropdown = !showBoardDropdown && subEntries.length > 1;
+  const activeBoardLbl = STATE.clipboardBoard && STATE.clipboardBoard !== "all" ? STATE.clipboardBoard : "全部看板";
+  const activeTypeLbl = STATE.rawStreamSub && STATE.rawStreamSub !== "all" ? _subFacetLabel(STATE.rawStreamSub) : "全部类型";
+  const leftFacetPopHtml = showBoardDropdown
+    ? `
+      <div class="pop-wrap">
+        <button type="button" class="ch-filter-btn ${STATE.clipboardBoard && STATE.clipboardBoard !== "all" ? "is-filtered" : ""}" data-ch-action="toggle-clip-board-menu" aria-haspopup="menu" aria-expanded="${STATE.showClipBoardMenu ? "true" : "false"}" aria-label="按收藏看板筛选：${esc(activeBoardLbl)}"><span>${esc(activeBoardLbl)}</span>${_CH_SVG.chevDown}</button>
+        ${STATE.showClipBoardMenu ? `
+          <div class="pop-menu ch-filter-pop ch-filter-pop--left" role="menu">
+            <button type="button" role="menuitemradio" aria-checked="${STATE.clipboardBoard === "all" ? "true" : "false"}" class="pop-item ${STATE.clipboardBoard === "all" ? "is-selected" : ""}" data-ch-action="set-clip-board" data-board="all"><span>全部看板</span><span class="pop-item-sub mono">${fmtCompact(savedCount)}</span></button>
+            ${boardEntries.map(([b, cnt]) => `<button type="button" role="menuitemradio" aria-checked="${STATE.clipboardBoard === b ? "true" : "false"}" class="pop-item ${STATE.clipboardBoard === b ? "is-selected" : ""}" data-ch-action="set-clip-board" data-board="${esc(b)}"><span>${esc(b)}</span><span class="pop-item-sub mono">${fmtCompact(cnt)}</span></button>`).join("")}
+          </div>` : ""}
+      </div>`
+    : (showTypeDropdown
+        ? `
+          <div class="pop-wrap">
+            <button type="button" class="ch-filter-btn ${STATE.rawStreamSub && STATE.rawStreamSub !== "all" ? "is-filtered" : ""}" data-ch-action="toggle-clip-type-menu" aria-haspopup="menu" aria-expanded="${STATE.showClipTypeMenu ? "true" : "false"}" aria-label="按剪贴类型筛选：${esc(activeTypeLbl)}"><span>${esc(activeTypeLbl)}</span>${_CH_SVG.chevDown}</button>
+            ${STATE.showClipTypeMenu ? `
+              <div class="pop-menu ch-filter-pop ch-filter-pop--left" role="menu">
+                <button type="button" role="menuitemradio" aria-checked="${STATE.rawStreamSub === "all" ? "true" : "false"}" class="pop-item ${STATE.rawStreamSub === "all" ? "is-selected" : ""}" data-action="filter-sub" data-source="clipboard" data-sub="all"><span>全部类型</span><span class="pop-item-sub mono">${fmtCompact(data.total || 0)}</span></button>
+                ${subEntries.map(([k, cnt]) => `<button type="button" role="menuitemradio" aria-checked="${STATE.rawStreamSub === k ? "true" : "false"}" class="pop-item ${STATE.rawStreamSub === k ? "is-selected" : ""}" data-action="filter-sub" data-source="clipboard" data-sub="${esc(k)}"><span>${esc(_subFacetLabel(k))}</span><span class="pop-item-sub mono">${fmtCompact(cnt)}</span></button>`).join("")}
+              </div>` : ""}
+          </div>`
+        : "");
+
+  const listHtml = STATE.rawStreamLoading && !items.length
+    ? `<div class="empty" style="padding:36px 16px;">加载剪贴板记录中…</div>`
+    : (items.length
+        ? items.map(it => {
+            const on = cur && cur.id === it.id && !STATE.showChatConfig;
+            const isAllow = it.privacy_tier !== "local_only";
+            const ctx = it.context || {};
+            const rowTitle = _cleanInlineDisplayText(it.title);
+            const rowBoards = Array.isArray(it.shelf_boards) ? it.shelf_boards : [];
+            const leftSubParts = [
+              _subFacetLabel(it.clip_type) || "文本",
+              it.app_bundle ? _shortBundle(it.app_bundle) : "",
+              ctx.number_of_copies > 1 ? `×${ctx.number_of_copies}` : "",
+              rowBoards.length ? rowBoards[0] : "",
+            ].filter(Boolean);
+            const rowDerivedHtml = _renderDerivedMemoryBadge(it, { compact: true });
+            const isJumpFocus = Boolean(STATE.rawJumpFocusEventId && STATE.rawJumpFocusEventId === it.id);
+            return `
+              <div class="mid-item ch-mid-row ch-hover-row ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" data-action="select-raw-item" data-event-id="${esc(it.id)}">
+                <div class="ch-mid-row-top">
+                  <span class="ch-mid-title" title="${esc(rowTitle)}">${it.is_saved ? `<span class="ch-clip-star" aria-hidden="true">★</span> ` : ""}${esc(rowTitle)}</span>
+                  <div class="ch-clip-row-r">
+                    <span class="ch-hover-acts">
+                      <button type="button" class="ch-ghost-btn" data-action="copy-raw-body" data-event-id="${esc(it.id)}">复制</button>
+                    </span>
+                    <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
+                  </div>
+                </div>
+                <div class="ch-mid-preview">${esc(_cleanInlineDisplayText((it.body_text || it.url || "").slice(0, 120)))}</div>
+                ${rowDerivedHtml ? `<div class="ch-mid-badges">${rowDerivedHtml}</div>` : ""}
+                <div class="ch-mid-foot">
+                  <span class="ch-mid-foot-l">${esc(leftSubParts.join(" · "))}</span>
+                  <span class="mono" style="flex:none;">${esc(fmtTimeShort(it.t_start))}</span>
+                </div>
+              </div>`;
+          }).join("")
+        : (rawErr
+            ? _renderRawStreamErrorHtml("clipboard", rawErr, { compact: true })
+            : `<div class="empty" style="padding:36px 16px;"><strong>${activeTab === "saved" ? "暂无收藏资料" : "暂无匹配剪贴历史"}</strong>${activeTab === "saved" ? "可切换到「剪贴历史」收藏条目，或在 Clip for Agent 置顶/收入看板。" : "点击上方「同步」拉取或清空筛选条件。"}</div>`));
+
+  return `
+    <div class="split-pane">
+      <div class="mid-col">
+        <div class="mid-head mid-head--compact ch-rail-head">
+          <div class="ch-rail-top">
+            <div class="ch-rail-title">
+              <span class="mid-title">剪贴板</span>
+              <span class="ch-rail-cnt mono">${fmtCompact(data.total || 0)}</span>
+            </div>
+            <div class="ch-rail-acts">
+              <button type="button" class="ch-icon-btn ${STATE.showChatConfig ? "is-active" : ""}" data-ch-action="toggle-config" aria-label="剪贴板设置" title="剪贴板设置">${_CH_SVG.gear}</button>
+              ${syncBtnHtml}
+            </div>
+          </div>
+          <div class="md-seg" role="tablist" aria-label="剪贴板分区" style="width:100%;display:grid;grid-template-columns:repeat(2,1fr);">
+            <button type="button" role="tab" aria-selected="${activeTab === "saved" ? "true" : "false"}" class="md-seg-btn ${activeTab === "saved" ? "on" : ""}" data-ch-action="set-clip-tab" data-tab="saved">★ 收藏资料 ${fmtCompact(savedCount)}</button>
+            <button type="button" role="tab" aria-selected="${activeTab === "history" ? "true" : "false"}" class="md-seg-btn ${activeTab === "history" ? "on" : ""}" data-ch-action="set-clip-tab" data-tab="history">剪贴历史 ${fmtCompact(historyCount)}</button>
+          </div>
+          ${leftFacetPopHtml
+            ? `
+              <div class="ch-search-row">
+                <input id="rawStreamSearchInput" data-source="clipboard" type="text" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、链接或应用…" />
+              </div>
+              <div class="ch-filter-row">
+                ${leftFacetPopHtml}
+                ${clipPrivacyPopHtml}
+              </div>`
+            : `
+              <div class="ch-search-row">
+                <input id="rawStreamSearchInput" data-source="clipboard" type="text" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、链接或应用…" />
+                ${clipPrivacyPopHtml}
+              </div>`}
+        </div>
+        <div class="mid-scroll">${listHtml}</div>
+      </div>
+      <div class="detail-col">${rightHtml}</div>
+    </div>
+  `;
+}
+
+function renderToolConnectorStatusPage(ch) {
+  const src = String(ch.source || "");
+  const isEnabled = ch.enabled !== false;
+  const isPlugin = Boolean(ch.is_plugin);
+  const isOfficial = !isPlugin || Boolean(ch.builtin_official);
+  const sameSource = STATE.rawStreamSource === src;
+  const data = sameSource && STATE.rawStreamData
+    ? STATE.rawStreamData
+    : {
+        total: (ch.counts || {}).total || 0,
+        shareable: (ch.counts || {}).shareable || 0,
+        local_only: (ch.counts || {}).local_only || 0,
+        items: [],
+      };
+  const recentItems = (data.items || []).slice(0, 5);
+  const totalCount = Number(data.total || (ch.counts || {}).total || 0);
+  const shareCount = Number(data.shareable || (ch.counts || {}).shareable || 0);
+  const lastTs = (recentItems[0] && recentItems[0].t_start) || ((ch.counts || {}).last_t_start || 0);
+  const isAllow = (ch.effective_privacy || ch.default_privacy || "shareable") !== "local_only";
+  const schema = Array.isArray(ch.settings_schema) ? ch.settings_schema : [];
+  const syncBtnHtml = isEnabled ? _buildSyncButtonHtml(ch, "立即同步", "filled") : "";
+
+  const statusMetaHtml = _renderChannelMetaStrip([
+    ["连接状态", isEnabled ? "已启用" : "已关闭"],
+    ["已索引记录", `${fmtNum(totalCount)} 条`],
+    ["AI 可见", `${fmtNum(shareCount)} 条 · ${isAllow ? "允许 AI 读取" : "默认仅本机"}`],
+    lastTs ? ["最近活动", fmtTimeShort(lastTs)] : null,
+  ]);
+
+  const configSectionHtml = schema.length && ch.plugin_id
+    ? `
+      <section class="md-surface-card ch-tool-status-card">
+        <div class="ch-tool-sec-head">
+          <strong>同步配置</strong>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="save-plugin-cfg" data-plugin-id="${esc(ch.plugin_id)}">保存配置</button>
+        </div>
+        <div id="pluginDynCfgForm" class="ch-tool-cfg-form">
+          ${schema.map(f => {
+            const cfg = ch.config || {};
+            const fid = `plcfg_${safeDomId(f.key)}`;
+            const curVal = cfg[f.key] !== undefined ? cfg[f.key] : f.default;
+            const fLabel = _humanizePluginConfigText(f.label || f.key);
+            const fDesc = f.description ? _humanizePluginConfigText(f.description) : "";
+            if (f.type === "boolean") {
+              const isOn = Boolean(curVal);
+              return `<div class="cfg-row"><div><div style="font-size:13px;font-weight:560;">${esc(fLabel)}</div>${fDesc ? `<div style="font-size:11.5px;color:var(--muted);margin-top:2px;">${esc(fDesc)}</div>` : ""}</div><button type="button" id="${fid}" class="md-switch ${isOn ? "on" : ""}" role="switch" aria-checked="${isOn ? "true" : "false"}" aria-label="${esc(fLabel)}" data-ch-action="toggle-plugin-bool" data-plkey="${esc(f.key)}" data-pltype="boolean"></button></div>`;
+            }
+            if (f.type === "select") {
+              const opts = Array.isArray(f.options) ? f.options : [];
+              const curStr = String(curVal ?? "");
+              const optsHtml = opts.map(opt => {
+                const val = (opt && typeof opt === "object") ? String(opt.value ?? "") : String(opt ?? "");
+                const lbl = _humanizePluginConfigText((opt && typeof opt === "object") ? String(opt.label ?? opt.value ?? "") : String(opt ?? ""));
+                return `<option value="${esc(val)}"${val === curStr ? " selected" : ""}>${esc(lbl)}</option>`;
+              }).join("");
+              return `<div class="ch-tool-cfg-field"><label for="${fid}" style="font-size:12px;font-weight:580;">${esc(fLabel)}</label>${fDesc ? `<div style="font-size:11px;color:var(--muted);">${esc(fDesc)}</div>` : ""}<select id="${fid}" class="pl-cfg-select" data-plkey="${esc(f.key)}" data-pltype="select">${optsHtml}</select></div>`;
+            }
+            if (f.type === "text") {
+              const isListDefault = Array.isArray(f.default);
+              const txt = Array.isArray(curVal) ? curVal.join("\n") : String(curVal ?? "");
+              return `<div class="ch-tool-cfg-field"><label for="${fid}" style="font-size:12px;font-weight:580;">${esc(fLabel)}</label>${fDesc ? `<div style="font-size:11px;color:var(--muted);">${esc(fDesc)}</div>` : ""}<textarea id="${fid}" data-plkey="${esc(f.key)}" data-pltype="text"${isListDefault ? ' data-pl-array="1"' : ""} rows="2" style="width:100%;">${esc(txt)}</textarea></div>`;
+            }
+            const txt = Array.isArray(curVal) ? curVal.join(", ") : String(curVal ?? "");
+            return `<div class="ch-tool-cfg-field"><label for="${fid}" style="font-size:12px;font-weight:580;">${esc(fLabel)}</label>${fDesc ? `<div style="font-size:11px;color:var(--muted);">${esc(fDesc)}</div>` : ""}<input id="${fid}" data-plkey="${esc(f.key)}" data-pltype="${esc(f.type || "string")}" type="text" value="${esc(txt)}" /></div>`;
+          }).join("")}
+        </div>
+      </section>`
+    : `
+      <section class="md-surface-card ch-tool-status-card">
+        <div class="ch-tool-sec-head">
+          <strong>同步方式与授权</strong>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-plugins-market">在连接器中管理开关</button>
+        </div>
+        <div class="ch-tool-cfg-copy">
+          ${src === "dev.github"
+            ? "通过开放标准 GitHub API 或本机 <code>gh</code> CLI 只读拉取你的 PR、Issue 与代码提交元数据，供 Agent 在跨项目记忆与代码上下文检索中引用；完整 Diff 与评论请直接跳往 GitHub 原页阅读。"
+            : esc(ch.description || "该连接器为工具型数据源，只读同步元数据供 Agent 检索使用。")}
+        </div>
+        ${src === "dev.github" ? `
+          <div class="url-strip">
+            <span class="mono" style="font-size:11.5px;color:var(--fg-2);">gh auth status</span>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="copy-text" data-text="gh auth status" data-toast="已复制检测命令">复制检测命令</button>
+          </div>` : ""}
+      </section>`;
+
+  const rawErr = sameSource ? STATE.rawStreamError : "";
+  const recentSectionHtml = `
+    <section class="md-surface-card ch-tool-status-card" data-tool-recent="1">
+      <div class="ch-tool-sec-head">
+        <strong>最近活动外链索引</strong>
+        <span class="mono" style="font-size:11px;color:var(--muted);">${recentItems.length ? `最新 ${recentItems.length} / 共 ${fmtNum(totalCount)} 条` : (STATE.rawStreamLoading && sameSource ? "加载中…" : "暂无同步记录")}</span>
+      </div>
+      ${rawErr
+        ? _renderRawStreamErrorHtml(src, rawErr, { compact: true })
+        : (STATE.rawStreamLoading && sameSource && !recentItems.length
+            ? `<div class="empty" style="padding:22px 12px;">加载最近活动索引中…</div>`
+            : (recentItems.length
+                ? `<div class="ch-tool-recent-list">
+                    ${recentItems.map(it => {
+                      const ctx = it.context || {};
+                      const safeUrl = safeExternalUrl(it.url);
+                      const isFocus = Boolean(STATE.rawJumpFocusEventId && STATE.rawJumpFocusEventId === it.id);
+                      const titleTxt = _cleanInlineDisplayText(it.title);
+                      return `
+                        <div class="ch-tool-recent-row ${isFocus ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
+                          <div class="ch-tool-recent-main">
+                            <div class="ch-tool-recent-top">
+                              <span class="chip ch-chip-muted">${esc(_rawKindLabel(it.kind))}</span>
+                              ${ctx.repo ? `<span class="mono ch-tool-repo">${esc(ctx.repo)}</span>` : ""}
+                              <span class="ch-tool-recent-title" title="${esc(titleTxt)}">${esc(titleTxt)}</span>
+                            </div>
+                            <div class="ch-tool-recent-sub">
+                              <span>${esc(fmtTimeShort(it.t_start))}</span>
+                              <span>·</span>
+                              <span>${it.privacy_tier === "local_only" ? "仅本机" : "AI 可读"}</span>
+                              ${_renderDerivedMemoryBadge(it, { compact: true })}
+                            </div>
+                          </div>
+                          <div class="ch-tool-recent-acts">
+                            ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-btn md-btn--outlined md-btn--compact" style="text-decoration:none;">${src === "dev.github" ? "在 GitHub 打开 ↗" : "打开原页 ↗"}</a>` : ""}
+                          </div>
+                        </div>`;
+                    }).join("")}
+                  </div>`
+                : `<div class="empty" style="padding:22px 12px;"><strong>暂无最近活动索引</strong>${isEnabled ? "点击右上角「立即同步」后，将在此展示最近 5 条开发活动外链。" : "在「连接器」中开启该模块后即可同步最近活动外链。"}</div>`))}
+    </section>`;
+
+  return `
+    <div class="conn-page" data-tool-status-page="${esc(src)}">
+      <div class="conn-head">
+        <div style="display:flex;align-items:center;gap:9px;min-width:0;flex-wrap:wrap;">
+          <span class="sb-ic">${channelIconSvg(ch.icon || src || "plug")}</span>
+          <span class="mid-title">${esc(channelDisplayName(ch))}</span>
+          <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${isOfficial ? "官方" : "社区"}</span>
+          <span class="chip ${isEnabled ? "ok" : "ch-chip-muted"}">${isEnabled ? "工具连接器 · 已开启" : "已关闭"}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="open-plugins-market">← 返回连接器</button>
+          ${syncBtnHtml}
+        </div>
+      </div>
+      <div class="conn-scroll">
+        <div class="conn-inner ch-tool-inner">
+          <section class="md-surface-card ch-tool-status-card">
+            <div class="ch-tool-sec-head">
+              <strong>连接状态与索引概览</strong>
+              <span class="chip mono">${esc(src)}</span>
+            </div>
+            ${statusMetaHtml}
+          </section>
+          ${configSectionHtml}
+          ${recentSectionHtml}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderRawStreamPluginWorkspace(ch) {
+  if (_isStatusOnlyConnector(ch)) return renderToolConnectorStatusPage(ch);
   if (ch.source === "window") return renderWindowFocusWorkspace(ch);
   if (ch.source === "browser") return renderBrowserWorkspace(ch);
   if (ch.source === "ai_chat") return renderAIChatWorkspace(ch);
   if (ch.source === "calendar.local") return renderCalendarWorkspace(ch);
+  if (ch.source === "clipboard") return renderClipboardWorkspace(ch);
 
   const isPlugin = Boolean(ch.is_plugin);
   const ds = ch.daemon_status || {};

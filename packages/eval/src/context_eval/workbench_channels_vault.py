@@ -246,6 +246,11 @@ class SourceEventPrivacyIn(BaseModel):
     tier: Literal["local_only", "redacted", "shareable"] = "shareable"
 
 
+class ClipboardStarIn(BaseModel):
+    event_id: str = Field(..., min_length=1, max_length=256)
+    saved: bool = True
+
+
 class SourceEventPromoteIn(BaseModel):
     event_id: str = Field(..., min_length=1, max_length=256)
     target_type: Literal[
@@ -4369,7 +4374,11 @@ def build_channels_and_vault_router(
                     "collector_name": spec_meta.get("collector_name"),
                     "description": pl.get("description", ""),
                     "disclaimer": pl.get("disclaimer", ""),
-                    "ui_views": pl.get("ui_views", ["raw_stream"]),
+                    "ui_views": (
+                        list(spec_meta.get("ui_views") or ["status_only"])
+                        if spec_meta.get("unified_into") == "connectors"
+                        else pl.get("ui_views", ["raw_stream"])
+                    ),
                     "surface_labels": pl.get("surface_labels", {}),
                     "capabilities": pl.get("capabilities", []),
                     "settings_schema": pl.get("settings_schema", []),
@@ -9382,6 +9391,41 @@ def build_channels_and_vault_router(
             _safe_sync_markdown(p)
         return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
 
+    @router.post("/api/channels/clipboard/star")
+    def clipboard_toggle_star(body: ClipboardStarIn) -> dict[str, Any]:
+        """Toggle local saved/starred status on a clipboard event (REC-274)."""
+        now = now_ms()
+        with store._tx(True) as conn:
+            row = conn.execute(
+                "SELECT id, event_json FROM raw_events WHERE id=? AND source='clipboard' AND deleted=0",
+                (body.event_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Clipboard event not found")
+            payload = json.loads(row["event_json"] or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+            ctx = payload.setdefault("context", {})
+            if not isinstance(ctx, dict):
+                ctx = {}
+                payload["context"] = ctx
+            ctx["user_starred"] = bool(body.saved)
+            ctx["is_saved"] = bool(body.saved)
+            conn.execute(
+                "UPDATE raw_events SET event_json=?, revision=revision+1, updated_at=? WHERE id=?",
+                (
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    now,
+                    body.event_id,
+                ),
+            )
+        return {
+            "ok": True,
+            "event_id": body.event_id,
+            "is_saved": bool(body.saved),
+            "user_starred": bool(body.saved),
+        }
+
     @router.get("/api/channels/source/{source}/events")
     def source_raw_events(
         source: str,
@@ -9391,6 +9435,8 @@ def build_channels_and_vault_router(
         project: str | None = None,
         q: str = "",
         privacy: str = "all",
+        saved: str | None = None,
+        board: str | None = None,
         days: int | None = None,
         limit: int = 80,
         focus_event_id: str | None = None,
@@ -9584,9 +9630,81 @@ def build_channels_and_vault_router(
                     "verified_count": ver_cnt,
                     "asr_count": max(0, rec_cnt - ver_cnt),
                 }
+            elif source == "clipboard":
+                boards_json_expr = (
+                    "CASE WHEN json_type(event_json, '$.context.shelf_boards') = 'array' "
+                    "THEN json_extract(event_json, '$.context.shelf_boards') ELSE '[]' END"
+                )
+                saved_sql_expr = f"""(
+                    CASE
+                        WHEN json_extract(event_json, '$.context.user_starred') IS NOT NULL
+                            THEN CASE WHEN json_extract(event_json, '$.context.user_starred') IN (1, 'true', 'True') THEN 1 ELSE 0 END
+                        WHEN json_extract(event_json, '$.context.is_saved') IN (1, 'true', 'True')
+                            OR json_extract(event_json, '$.context.pinned') IN (1, 'true', 'True')
+                            OR COALESCE(json_array_length({boards_json_expr}), 0) > 0
+                            THEN 1
+                        ELSE 0
+                    END
+                )"""
+                clip_cnt_row = conn.execute(
+                    f"""SELECT COUNT(*) AS total_cnt,
+                               SUM({saved_sql_expr}) AS saved_cnt
+                        FROM raw_events WHERE {base_sql}""",
+                    base_params,
+                ).fetchone()
+                clip_total = int((clip_cnt_row["total_cnt"] if clip_cnt_row else 0) or 0)
+                clip_saved = int((clip_cnt_row["saved_cnt"] if clip_cnt_row else 0) or 0)
+                clip_boards: dict[str, int] = {}
+                for br in conn.execute(
+                    f"""SELECT je.value AS board_name, COUNT(*) AS cnt
+                        FROM raw_events, json_each({boards_json_expr}) AS je
+                        WHERE {base_sql} AND {saved_sql_expr} = 1
+                          AND je.value IS NOT NULL AND TRIM(CAST(je.value AS TEXT)) != ''
+                        GROUP BY board_name
+                        ORDER BY cnt DESC
+                        LIMIT 20""",
+                    base_params,
+                ).fetchall():
+                    bname = str(br["board_name"] or "").strip()
+                    if bname:
+                        clip_boards[bname] = int(br["cnt"])
+                raw_saved_mode = str(saved or "").strip().lower()
+                focus_saved_override: str | None = None
+                clean_focus_check = (focus_event_id or "").strip()
+                if clean_focus_check and raw_saved_mode in {"", "auto"}:
+                    focus_state_row = conn.execute(
+                        f"SELECT {saved_sql_expr} AS is_sv FROM raw_events WHERE id=? AND source='clipboard' AND deleted=0 LIMIT 1",
+                        (clean_focus_check,),
+                    ).fetchone()
+                    if focus_state_row is not None:
+                        focus_saved_override = "saved" if int(focus_state_row["is_sv"] or 0) == 1 else "history"
+                resolved_tab = (
+                    raw_saved_mode
+                    if raw_saved_mode in {"saved", "history"}
+                    else (focus_saved_override or ("saved" if clip_saved > 0 else "history"))
+                )
+                stats = {
+                    "saved_count": clip_saved,
+                    "history_count": max(0, clip_total - clip_saved),
+                    "boards": clip_boards,
+                    "resolved_tab": resolved_tab,
+                }
 
             clauses = list(base_where)
             params: list[Any] = list(base_params)
+            if source == "clipboard":
+                req_saved = str(saved or "").strip().lower()
+                eff_saved = stats.get("resolved_tab") if req_saved == "auto" else req_saved
+                if eff_saved == "saved":
+                    clauses.append(f"{saved_sql_expr} = 1")
+                elif eff_saved == "history":
+                    clauses.append(f"{saved_sql_expr} = 0")
+                clean_board = (board or "").strip()
+                if clean_board and clean_board != "all":
+                    clauses.append(
+                        f"EXISTS (SELECT 1 FROM json_each({boards_json_expr}) WHERE value = ?)"
+                    )
+                    params.append(clean_board)
             if kind and kind != "all":
                 clauses.append("kind = ?")
                 params.append(kind)
@@ -9696,6 +9814,19 @@ def build_channels_and_vault_router(
                 "derived_memory_count": dc["derived_memory_count"] if dc else 0,
                 "derived_decision_count": dc["derived_decision_count"] if dc else 0,
             }
+            if str(r["source"]) == "clipboard":
+                raw_boards = ctx.get("shelf_boards") if isinstance(ctx.get("shelf_boards"), list) else []
+                clean_boards = [str(b).strip() for b in raw_boards if str(b or "").strip()]
+                user_starred = ctx.get("user_starred")
+                is_pinned = bool(ctx.get("pinned"))
+                if user_starred is not None:
+                    is_saved_item = bool(user_starred)
+                else:
+                    is_saved_item = bool(ctx.get("is_saved") or is_pinned or clean_boards)
+                item_out["is_saved"] = is_saved_item
+                item_out["pinned"] = is_pinned
+                item_out["user_starred"] = bool(user_starred) if user_starred is not None else None
+                item_out["shelf_boards"] = clean_boards
             if tv is not None:
                 item_out["transcript_status"] = tv["status"]
                 item_out["transcript_status_label"] = tv["label"]
