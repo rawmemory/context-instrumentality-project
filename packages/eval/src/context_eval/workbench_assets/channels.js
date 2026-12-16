@@ -4165,7 +4165,7 @@ function renderCalendarWorkspace(ch) {
       <div class="conn-head">
         <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;">
           <span class="mid-title" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
-          <span class="origin-badge ${ch.is_plugin ? "community" : "first-party"}">${ch.is_plugin ? "社区" : "官方"}</span>
+          <span class="origin-badge ${ch.is_plugin && !ch.builtin_official ? "community" : "first-party"}">${ch.is_plugin && !ch.builtin_official ? "社区" : "官方"}</span>
           ${nativeBadgeHtml}
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -4368,8 +4368,6 @@ function _buildStructuredContextCards(cur) {
       if (low === "manual_import") return "手动导入";
       return s;
     };
-    const vm = _voiceVerificationMeta(cur);
-    pairs.push(["校对状态", vm.pillText]);
     if (cur.duration_seconds) pairs.push(["时长", _fmtDurationSec(cur.duration_seconds)]);
     const localeLbl = ctx.locale ? _formatLocaleLabel(ctx.locale) : "";
     if (cur.asr_engine) {
