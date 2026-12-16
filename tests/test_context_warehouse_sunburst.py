@@ -144,6 +144,11 @@ def test_warehouse_index_and_effective_context_api(tmp_path: Path) -> None:
     assert by_src["ai_chat"]["effective"] == 1
     assert by_src["ai_chat"]["filtered_short"] == 1
     assert len(by_src["ai_chat"]["days_30"]) == 30
+    assert len(by_src["ai_chat"]["heartbeats"]["24h"]) == 24
+    assert len(by_src["ai_chat"]["heartbeats"]["7d"]) == 28
+    assert len(by_src["ai_chat"]["heartbeats"]["30d"]) == 30
+    # With only ~2 recent days of data, adaptive window MUST zoom into 24h/7d rather than sparse 30d
+    assert payload["recommended_window"] in ("24h", "7d")
 
     assert by_src["clipboard"]["total"] == 2
     assert by_src["clipboard"]["effective"] == 1
@@ -326,6 +331,11 @@ const dom = new JSDOM(data.html, {
   const hbBars = doc.querySelectorAll('#tab-warehouse .wh-bar').length;
   const whText = doc.getElementById('tab-warehouse')?.textContent || '';
 
+  // Switch adaptive heartbeat window (24h / 7d / 30d)
+  doc.querySelector('#tab-warehouse [data-wh-action="set-win"][data-win="24h"]')?.click();
+  const winAfter24h = st.warehouseWindow;
+  doc.querySelector('#tab-warehouse [data-wh-action="set-win"][data-win="30d"]')?.click();
+
   // Hover focus & whitespace reset
   const firstPetal = doc.querySelector('#whSunburstSvg .wh-petal');
   firstPetal.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }));
@@ -384,6 +394,7 @@ const dom = new JSDOM(data.html, {
     petals,
     hbTiles,
     hbBars,
+    winAfter24h,
     dimmedOnHover,
     dimmedAfterEmptyMove,
     whHasNoRawLink: !whText.includes('查看原文') && !whText.includes('检验 L0'),
@@ -426,6 +437,7 @@ const dom = new JSDOM(data.html, {
     assert out["petals"] >= 4
     assert out["hbTiles"] == 2
     assert out["hbBars"] == 60
+    assert out["winAfter24h"] == "24h"
     assert out["dimmedOnHover"] >= 1
     assert out["dimmedAfterEmptyMove"] == 0
     assert out["whHasNoRawLink"] is True

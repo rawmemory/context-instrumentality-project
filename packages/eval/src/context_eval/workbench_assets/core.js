@@ -117,6 +117,7 @@ const STATE = {
   warehouseLoading: false,
   warehouseError: "",
   warehouseScaleMode: "balanced",
+  warehouseWindow: "auto",
   warehouseConfigSource: null,
   warehouseImSearch: "",
   settingsModalOpen: false,

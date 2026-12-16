@@ -5387,6 +5387,10 @@ function _bindWarehouseEvents(host) {
       if (act === "set-scale") {
         STATE.warehouseScaleMode = actEl.dataset.scale === "linear" ? "linear" : "balanced";
         renderWarehouse();
+      } else if (act === "set-win") {
+        const w = actEl.dataset.win || "auto";
+        STATE.warehouseWindow = (w === "24h" || w === "7d" || w === "30d") ? w : "auto";
+        renderWarehouse();
       } else if (act === "open-plugins") {
         STATE.pluginsSub = "market";
         switchTab("plugins");
@@ -5423,17 +5427,18 @@ function _bindWarehouseEvents(host) {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target || !host.contains(target)) return;
     const tipEl = host.querySelector("#whHbTip");
+    const defaultTip = (tipEl && tipEl.dataset.defaultLabel) || "活跃心跳";
     const barEl = target.closest(".wh-bar");
     if (barEl && host.contains(barEl) && tipEl) {
       const srcName = barEl.dataset.sname || "";
-      const dStr = String(barEl.dataset.date || "").slice(5);
+      const slotLbl = barEl.dataset.label || "";
       const cnt = Number(barEl.dataset.cnt || 0);
       const lvl = Number(barEl.dataset.lvl || 0);
-      const msg = lvl === 3 ? "待处理 / 同步预警" : (cnt > 0 ? `新增 ${cnt.toLocaleString()} 条` : "无新入库");
-      tipEl.textContent = `${srcName} · ${dStr} · ${msg}`;
+      const msg = lvl === 3 ? "待处理 / 同步预警" : (cnt > 0 ? `+${cnt.toLocaleString()} 条` : "静默");
+      tipEl.textContent = `${srcName} · ${slotLbl} · ${msg}`;
       tipEl.classList.add("is-live");
     } else if (tipEl) {
-      tipEl.textContent = "近 30 天心跳";
+      tipEl.textContent = defaultTip;
       tipEl.classList.remove("is-live");
     }
     const petal = target.closest(".wh-petal");
@@ -5455,7 +5460,7 @@ function _bindWarehouseEvents(host) {
     _applyWarehouseFocus(host, null, null);
     const tipEl = host.querySelector("#whHbTip");
     if (tipEl) {
-      tipEl.textContent = "近 30 天心跳";
+      tipEl.textContent = tipEl.dataset.defaultLabel || "活跃心跳";
       tipEl.classList.remove("is-live");
     }
   });
@@ -5678,15 +5683,44 @@ function renderWarehouse() {
     </div>
   ` : "";
 
+  const activeWin = (STATE.warehouseWindow === "24h" || STATE.warehouseWindow === "7d" || STATE.warehouseWindow === "30d")
+    ? STATE.warehouseWindow
+    : (wh.recommended_window === "24h" || wh.recommended_window === "7d" || wh.recommended_window === "30d"
+        ? wh.recommended_window
+        : "30d");
+  const winLabelMap = { "24h": "近 24 小时脉搏", "7d": "近 7 天脉搏", "30d": "近 30 天脉搏" };
+  const winLabel = winLabelMap[activeWin] || "活跃脉搏";
+
   const unifiedRowsHtml = sources.map((s, idx) => {
     const col = cols[idx % cols.length];
     const rate = s.total > 0 ? Math.round(Number(s.effective_rate || 0) * 100) : 0;
     const sLabel = _whSourceLabel(s);
-    const barsHtml = (s.days_30 || []).map(d => {
-      const bg = d.level === 3 ? warnCol : (d.level >= 1 ? col : "");
-      const op = d.level === 1 ? "0.40" : "0.92";
-      const st = bg ? `background:${bg};opacity:${op};` : "";
-      return `<span class="wh-bar" data-sname="${esc(sLabel)}" data-date="${esc(d.date)}" data-cnt="${Number(d.count || 0)}" data-lvl="${Number(d.level || 0)}" style="${st}"></span>`;
+    const slots = (s.heartbeats && Array.isArray(s.heartbeats[activeWin]) && s.heartbeats[activeWin].length)
+      ? s.heartbeats[activeWin]
+      : (s.days_30 || []).map(d => ({ key: d.date, label: String(d.date || "").slice(5), count: d.count, level: d.level }));
+    const maxSlotCnt = Math.max(1, ...slots.map(d => Number(d.count || 0)));
+    const barsHtml = slots.map(d => {
+      const cnt = Number(d.count || 0);
+      const lvl = Number(d.level || 0);
+      let hPx = 3;
+      let bg = "";
+      let op = "";
+      let pillCls = "wh-bar-pill is-idle";
+      if (lvl === 3) {
+        hPx = 10;
+        bg = warnCol;
+        op = "0.95";
+        pillCls = "wh-bar-pill is-warn";
+      } else if (cnt > 0) {
+        const norm = maxSlotCnt <= 1 ? 0.68 : (Math.log1p(cnt) / Math.log1p(maxSlotCnt));
+        hPx = Math.round(6 + norm * 16);
+        bg = col;
+        op = (0.48 + norm * 0.50).toFixed(2);
+        pillCls = "wh-bar-pill is-active";
+      }
+      const st = `height:${hPx}px;${bg ? `background:${bg};opacity:${op};` : ""}`;
+      const sLbl = d.label || d.key || "";
+      return `<span class="wh-bar" data-sname="${esc(sLabel)}" data-label="${esc(sLbl)}" data-cnt="${cnt}" data-lvl="${lvl}"><span class="${pillCls}" style="${st}"></span></span>`;
     }).join("");
     const stCls = s.health_state === "warn" ? "wh-row-st warn" : (s.health_state === "paused" ? "wh-row-st paused" : "wh-row-st");
     const rateCls = rate < 30 ? "wh-row-rate low" : "wh-row-rate";
@@ -5700,7 +5734,7 @@ function renderWarehouse() {
             <div class="${stCls}">${esc(s.health_label || "就绪")}${esc(metaExtra)}</div>
           </div>
         </div>
-        <div class="wh-bars" aria-label="${esc(sLabel)} 近 30 天心跳">${barsHtml}</div>
+        <div class="wh-bars" aria-label="${esc(sLabel)} ${esc(winLabel)}">${barsHtml}</div>
         <div class="wh-row-nums">
           <span class="wh-rn-eff">${esc(_whFmtCount(s.effective))}</span>
           <span class="wh-rn-sep">/</span>
@@ -5755,7 +5789,14 @@ function renderWarehouse() {
           <div class="wh-sun-right">
             <div class="wh-list-hd">
               <span>数据源</span>
-              <span class="wh-hb-tip" id="whHbTip">近 30 天心跳</span>
+              <div class="wh-hb-hd">
+                <span class="wh-hb-tip" id="whHbTip" data-default-label="${esc(winLabel)}">${esc(winLabel)}</span>
+                <div class="wh-win-tabs" role="tablist" aria-label="心跳时段">
+                  <button type="button" class="wh-win-btn ${activeWin === "24h" ? "on" : ""}" data-wh-action="set-win" data-win="24h">24h</button>
+                  <button type="button" class="wh-win-btn ${activeWin === "7d" ? "on" : ""}" data-wh-action="set-win" data-win="7d">7天</button>
+                  <button type="button" class="wh-win-btn ${activeWin === "30d" ? "on" : ""}" data-wh-action="set-win" data-win="30d">30天</button>
+                </div>
+              </div>
               <span style="text-align:right;">有效 / 总计</span>
               <span style="text-align:right;">有效率</span>
             </div>

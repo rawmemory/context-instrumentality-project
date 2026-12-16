@@ -864,18 +864,53 @@ def _warehouse_metrics_snapshot(
     conn: sqlite3.Connection | None = None,
     now_ms: int | None = None,
 ) -> dict[str, Any]:
-    """Compute fast index-backed Context Warehouse stats (total, effective context, 30-day heartbeats, streak)."""
+    """Compute fast index-backed Context Warehouse stats (total, effective context, adaptive 24h/7d/30d heartbeats, streak)."""
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    today_dt = datetime.fromtimestamp(now / 1000.0).date()
+    now_dt = datetime.fromtimestamp(now / 1000.0)
+    today_dt = now_dt.date()
     today_str = today_dt.isoformat()
+    yesterday_dt = today_dt - timedelta(days=1)
+
+    # Build slot specs (key, human_label) for all 3 adaptive heartbeat windows:
+    # - 24h: 24 rolling 1-hour slots ending at current hour
+    # - 7d:  28 rolling 6-hour slots (凌晨/上午/下午/晚间) ending at current 6-hour block
+    # - 30d: 30 daily slots ending today
+    cur_hour_dt = now_dt.replace(minute=0, second=0, microsecond=0)
+    slots_24h_specs: list[tuple[str, str]] = []
+    for i in range(24):
+        hdt = cur_hour_dt - timedelta(hours=23 - i)
+        hkey = hdt.strftime("%Y-%m-%d %H")
+        if hdt.date() == today_dt:
+            hlbl = f"今天 {hdt.strftime('%H:00')}"
+        elif hdt.date() == yesterday_dt:
+            hlbl = f"昨天 {hdt.strftime('%H:00')}"
+        else:
+            hlbl = hdt.strftime("%m-%d %H:00")
+        slots_24h_specs.append((hkey, hlbl))
+
+    period_names = ("凌晨", "上午", "下午", "晚间")
+    cur_block_dt = now_dt.replace(hour=(now_dt.hour // 6) * 6, minute=0, second=0, microsecond=0)
+    slots_7d_specs: list[tuple[str, str]] = []
+    for i in range(28):
+        bdt = cur_block_dt - timedelta(hours=6 * (27 - i))
+        b_idx = bdt.hour // 6
+        bkey = f"{bdt.date().isoformat()}-{b_idx}"
+        blbl = f"{bdt.strftime('%m-%d')} {period_names[b_idx]}"
+        slots_7d_specs.append((bkey, blbl))
+
     days_30_keys = [(today_dt - timedelta(days=29 - i)).isoformat() for i in range(30)]
     week_cutoff_str = (today_dt - timedelta(days=6)).isoformat()
     cutoff_90_ms = int((datetime.combine(today_dt - timedelta(days=89), datetime.min.time())).timestamp() * 1000)
+    cutoff_7d_ms = int((cur_block_dt - timedelta(hours=6 * 27)).timestamp() * 1000)
 
     out: dict[str, Any] = {
         "by_source": {},
         "daily_by_source": {},
+        "hourly_by_source": {},
+        "sixh_by_source": {},
         "days_30_keys": days_30_keys,
+        "slots_24h_specs": slots_24h_specs,
+        "slots_7d_specs": slots_7d_specs,
         "streak_days": 0,
         "week_new_events": 0,
         "distilled_memories": 0,
@@ -965,6 +1000,36 @@ def _warehouse_metrics_snapshot(
                 daily_map.setdefault(src, {})[day_str] = cnt
         out["daily_by_source"] = daily_map
         out["week_new_events"] = week_new
+
+        # 2b. Fast 7-day covering-index hourly scan for 24h (24x1h) and 7d (28x6h) adaptive heartbeat windows
+        hour_rows = active_conn.execute(
+            """SELECT source,
+                      strftime('%Y-%m-%d %H', t_start / 1000, 'unixepoch', 'localtime') AS hour_str,
+                      COUNT(*) AS cnt
+               FROM raw_events
+               WHERE deleted = 0 AND t_start >= ? AND t_start <= ?
+               GROUP BY source, hour_str""",
+            (cutoff_7d_ms, now),
+        ).fetchall()
+        hourly_map: dict[str, dict[str, int]] = {}
+        sixh_map: dict[str, dict[str, int]] = {}
+        for r in hour_rows:
+            src = str(r["source"] or "")
+            hstr = str(r["hour_str"] or "")
+            cnt = int(r["cnt"] or 0)
+            if not src or not hstr or src == "vault" or cnt <= 0 or len(hstr) < 13:
+                continue
+            hourly_map.setdefault(src, {})[hstr] = cnt
+            day_part = hstr[:10]
+            try:
+                hr_int = int(hstr[11:13])
+            except ValueError:
+                continue
+            bkey = f"{day_part}-{hr_int // 6}"
+            src_sixh = sixh_map.setdefault(src, {})
+            src_sixh[bkey] = src_sixh.get(bkey, 0) + cnt
+        out["hourly_by_source"] = hourly_map
+        out["sixh_by_source"] = sixh_map
 
         # Compute consecutive precipitation streak ending today (or yesterday if today hasn't synced yet)
         streak = 0
@@ -4595,7 +4660,12 @@ def build_channels_and_vault_router(
 
         by_src = snap.get("by_source") or {}
         daily_by_src = snap.get("daily_by_source") or {}
+        hourly_by_src = snap.get("hourly_by_source") or {}
+        sixh_by_src = snap.get("sixh_by_source") or {}
         days_30_keys: list[str] = list(snap.get("days_30_keys") or [])
+        slots_24h_specs: list[tuple[str, str]] = list(snap.get("slots_24h_specs") or [])
+        slots_7d_specs: list[tuple[str, str]] = list(snap.get("slots_7d_specs") or [])
+        slots_30d_specs: list[tuple[str, str]] = [(d, d) for d in days_30_keys]
         collector_health = snap.get("collector_health") or {}
         im_sessions_all = status_payload.get("im_sessions") or []
         doctors = status_payload.get("doctors") or {}
@@ -4649,6 +4719,30 @@ def build_channels_and_vault_router(
             "degraded": "部分异常",
         }
 
+        def _build_hb_slots(
+            specs: list[tuple[str, str]],
+            cmap: dict[str, int],
+            *,
+            is_warn: bool,
+            warn_tail: int,
+        ) -> list[dict[str, Any]]:
+            nz = sorted(int(cmap.get(k) or 0) for k, _ in specs if int(cmap.get(k) or 0) > 0)
+            slot_med = nz[len(nz) // 2] if nz else 1
+            total_len = len(specs)
+            built: list[dict[str, Any]] = []
+            for idx_s, (skey, slbl) in enumerate(specs):
+                sc = int(cmap.get(skey) or 0)
+                if is_warn and idx_s >= total_len - warn_tail and sc == 0:
+                    slvl = 3
+                elif sc <= 0:
+                    slvl = 0
+                elif sc >= slot_med:
+                    slvl = 2
+                else:
+                    slvl = 1
+                built.append({"key": skey, "label": slbl, "count": sc, "level": slvl})
+            return built
+
         sources_out: list[dict[str, Any]] = []
         seen_src: set[str] = set()
         total_events = 0
@@ -4674,10 +4768,7 @@ def build_channels_and_vault_router(
             last_t = int((ch.get("counts") or {}).get("last_t_start") or 0)
             enabled = ch.get("enabled") is not False
 
-            # Build 30-day heartbeat levels (0=idle, 1=light, 2=active, 3=warn)
             day_counts = daily_by_src.get(src) or {}
-            nonzero_vals = sorted(v for v in day_counts.values() if v > 0)
-            med = nonzero_vals[len(nonzero_vals) // 2] if nonzero_vals else 1
             c_health = collector_health.get(src) or collector_health.get(str(ch.get("collector_name") or "")) or {}
             c_status = str(c_health.get("status") or "").lower()
             c_msg = str(c_health.get("message") or "").strip()
@@ -4731,18 +4822,11 @@ def build_channels_and_vault_router(
                     health_state = "ok"
                     health_label = "等待采集"
 
-            days_30: list[dict[str, Any]] = []
-            for idx_d, dkey in enumerate(days_30_keys):
-                dc = int(day_counts.get(dkey) or 0)
-                if health_state == "warn" and idx_d >= 27 and dc == 0:
-                    lvl = 3
-                elif dc <= 0:
-                    lvl = 0
-                elif dc >= med:
-                    lvl = 2
-                else:
-                    lvl = 1
-                days_30.append({"date": dkey, "count": dc, "level": lvl})
+            is_warn = health_state == "warn"
+            hb_24h = _build_hb_slots(slots_24h_specs, hourly_by_src.get(src) or {}, is_warn=is_warn, warn_tail=2)
+            hb_7d = _build_hb_slots(slots_7d_specs, sixh_by_src.get(src) or {}, is_warn=is_warn, warn_tail=2)
+            hb_30d = _build_hb_slots(slots_30d_specs, day_counts, is_warn=is_warn, warn_tail=2)
+            days_30 = [{"date": s["key"], "count": s["count"], "level": s["level"]} for s in hb_30d]
 
             ui_views = list(ch.get("ui_views") or [])
             im_summary = None
@@ -4793,12 +4877,42 @@ def build_channels_and_vault_router(
                     "health_message": health_message,
                     "active_days_30": sum(1 for d in days_30 if d["count"] > 0),
                     "days_30": days_30,
+                    "heartbeats": {
+                        "24h": hb_24h,
+                        "7d": hb_7d,
+                        "30d": hb_30d,
+                    },
                     "im_summary": im_summary,
                 }
             )
 
         sources_out.sort(key=lambda item: (-item["total"], -item["total_chars"], item["source"]))
         overall_rate = round(effective_events / total_events, 4) if total_events > 0 else 0.0
+
+        # Auto-select the densest recent heartbeat window so new & veteran users alike see a full, rhythmic pulse
+        active_src_list = [s for s in sources_out if s["total"] > 0]
+        if active_src_list:
+            fill_24h = sum(sum(1 for b in s["heartbeats"]["24h"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 24.0)
+            fill_7d = sum(sum(1 for b in s["heartbeats"]["7d"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 28.0)
+            fill_30d = sum(sum(1 for b in s["heartbeats"]["30d"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 30.0)
+            distinct_days_30 = len({
+                b["key"] for s in active_src_list for b in s["heartbeats"]["30d"] if b["count"] > 0
+            })
+            if distinct_days_30 >= 14 and fill_30d >= fill_7d * 0.92 and fill_30d >= fill_24h:
+                recommended_window = "30d"
+            elif fill_7d > 0 or fill_24h > 0:
+                if distinct_days_30 >= 10 and fill_30d > max(fill_7d, fill_24h):
+                    recommended_window = "30d"
+                elif fill_7d >= fill_24h and fill_7d > 0:
+                    recommended_window = "7d"
+                else:
+                    recommended_window = "24h"
+            elif fill_30d > 0:
+                recommended_window = "30d"
+            else:
+                recommended_window = "24h"
+        else:
+            recommended_window = "24h"
 
         return {
             "total_events": total_events,
@@ -4811,6 +4925,7 @@ def build_channels_and_vault_router(
             "week_new_events": int(snap.get("week_new_events") or 0),
             "distilled_memories": int(snap.get("distilled_memories") or 0),
             "effective_rule": "shareable_and_substantive_ge_15_chars",
+            "recommended_window": recommended_window,
             "sources": sources_out,
         }
 

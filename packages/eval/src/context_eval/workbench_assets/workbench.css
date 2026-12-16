@@ -13793,6 +13793,13 @@
     font-size: 11px;
     color: var(--faint);
   }
+  .wh-hb-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
   .wh-hb-tip {
     font-size: 11px;
     color: var(--faint);
@@ -13801,10 +13808,39 @@
     overflow: hidden;
     text-overflow: ellipsis;
     transition: color 0.14s ease;
+    min-width: 0;
   }
   .wh-hb-tip.is-live {
     color: var(--fg);
-    font-weight: 550;
+    font-weight: 560;
+  }
+  .wh-win-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+  .wh-win-btn {
+    border: 0;
+    background: transparent;
+    color: var(--faint);
+    font-family: inherit;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    line-height: 1.3;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .wh-win-btn:hover {
+    color: var(--fg-2);
+    background: var(--card-2);
+  }
+  .wh-win-btn.on {
+    color: var(--fg);
+    background: var(--md-sys-color-surface-container-high);
+    font-weight: 600;
   }
   .wh-rows {
     display: flex;
@@ -13874,18 +13910,36 @@
   }
   .wh-bars {
     display: flex;
-    gap: 2px;
-    height: 18px;
-    align-items: stretch;
+    gap: 3px;
+    height: 24px;
+    align-items: flex-end;
+    padding: 1px 0;
   }
   .wh-bar {
     flex: 1;
-    border-radius: 2px;
-    background: var(--md-sys-color-surface-container-high);
-    transition: transform 0.12s ease;
+    height: 24px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    cursor: pointer;
   }
-  .wh-bar:hover {
-    transform: scaleY(1.22);
+  .wh-bar-pill {
+    width: 100%;
+    border-radius: 999px;
+    transition: transform 0.14s ease, filter 0.14s ease, opacity 0.14s ease;
+    transform-origin: bottom center;
+  }
+  .wh-bar-pill.is-idle {
+    background: color-mix(in srgb, var(--fg) 11%, transparent);
+    opacity: 1;
+  }
+  .wh-bar:hover .wh-bar-pill.is-active,
+  .wh-bar:hover .wh-bar-pill.is-warn {
+    transform: scaleY(1.14);
+    filter: brightness(1.16);
+  }
+  .wh-bar:hover .wh-bar-pill.is-idle {
+    background: color-mix(in srgb, var(--fg) 26%, transparent);
   }
   .wh-row-nums {
     display: inline-flex;
