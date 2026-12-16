@@ -78,6 +78,7 @@ def test_archives_repeatable_without_generated_user_configuration(tmp_path, buil
         assert record["max_metadata_tokens_estimate"] <= 100
         assert plugins.sha(out / record["file"]) == record["sha256"]
         assert record["name"] in (root / "README.md").read_text()
+        assert plugins.landing_url(record["channel_id"]) in (root / "README.md").read_text()
         with zipfile.ZipFile(out / record["file"]) as f:
             assert f.testzip() is None
             assert all(
@@ -242,18 +243,21 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     assert oa["interface"]["privacyPolicyURL"] == f"{plugins.SITE}/privacy"
     assert oa["interface"]["termsOfServiceURL"] == plugins.OPENAI_TERMS_URL
     assert oa["interface"]["logo"] == "./assets/icon.png"
-    assert root_manifest["homepage"] == f"{plugins.HOMEPAGE}#codex-plugin"
+    assert root_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert root_manifest["repository"] == plugins.REPO_URL
     assert root_manifest["license"] == "MIT"
     assert root_manifest["author"]["url"] == plugins.SITE
+    assert codex_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert codex_manifest["requires_local_executor"] is True
     assert codex_manifest["interface"]["shortDescription"] == oa["interface"]["shortDescription"]
     assert codex_manifest["skills"] == "./skills/"
 
     with zipfile.ZipFile(out / "review/claude-plugin.zip") as zf:
         claude_manifest = json.loads(zf.read(".claude-plugin/plugin.json"))
+        claude_readme = zf.read("README.md").decode("utf-8")
     assert claude_manifest["displayName"] == "Raw Memory"
-    assert claude_manifest["homepage"] == f"{plugins.HOMEPAGE}#claude-plugin"
+    assert claude_manifest["homepage"] == plugins.landing_url("claude-plugin")
+    assert plugins.landing_url("claude-plugin") in claude_readme
     assert claude_manifest["repository"] == plugins.REPO_URL
     assert claude_manifest["license"] == "MIT"
     assert claude_manifest["keywords"] == plugins.KEYWORDS
@@ -264,7 +268,7 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     assert agy_manifest["$schema"] == plugins.AGY
     assert agy_manifest["displayName"] == "Raw Memory"
     assert agy_manifest["logo"] == "assets/icon.svg"
-    assert agy_manifest["homepage"] == f"{plugins.HOMEPAGE}#antigravity-plugin"
+    assert agy_manifest["homepage"] == plugins.landing_url("antigravity-plugin")
     assert agy_manifest["repository"] == plugins.REPO_URL
     assert agy_manifest["license"] == "MIT"
     assert agy_manifest["keywords"] == plugins.KEYWORDS
@@ -273,7 +277,7 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     with zipfile.ZipFile(out / "review/cursor.zip") as zf:
         cursor_manifest = json.loads(zf.read(".cursor-plugin/plugin.json"))
     assert cursor_manifest["logo"] == "assets/icon.svg"
-    assert cursor_manifest["homepage"] == f"{plugins.HOMEPAGE}#cursor"
+    assert cursor_manifest["homepage"] == plugins.landing_url("cursor")
     assert cursor_manifest["repository"] == plugins.REPO_URL
     assert cursor_manifest["license"] == "MIT"
     assert cursor_manifest["keywords"] == plugins.KEYWORDS
@@ -311,13 +315,26 @@ def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
         "skills/raw-memory/scripts/bridge.py",
     } == set(res_a["files"].keys())
 
-    assert "/plugin install raw-memory --marketplace rawmemory/raw-memory-plugins" in (
-        first / "README.md"
-    ).read_text(encoding="utf-8")
+    exported_readme = (first / "README.md").read_text(encoding="utf-8")
+    assert "/plugin install raw-memory --marketplace rawmemory/raw-memory-plugins" in exported_readme
+    assert f"{plugins.HOMEPAGE}#" not in exported_readme
+    for cid in plugins.LANDING_SLUGS:
+        assert plugins.landing_url(cid) in exported_readme
     root_manifest = json.loads((first / "plugin.json").read_text(encoding="utf-8"))
+    assert root_manifest["homepage"] == plugins.HOMEPAGE
     assert root_manifest["extensions"]["com.openai"]["requires_local_executor"] is True
+    assert root_manifest["extensions"]["com.openai"]["interface"]["websiteURL"] == plugins.SITE
     assert root_manifest["logo"] == "assets/icon.svg"
+    claude_manifest = json.loads((first / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert claude_manifest["homepage"] == plugins.landing_url("claude-plugin")
+    claude_market = json.loads(
+        (first / ".claude-plugin/marketplace.json").read_text(encoding="utf-8")
+    )
+    assert claude_market["plugins"][0]["homepage"] == plugins.landing_url("claude-plugin")
+    cursor_manifest = json.loads((first / ".cursor-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert cursor_manifest["homepage"] == plugins.landing_url("cursor")
     codex_manifest = json.loads((first / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert codex_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert codex_manifest["requires_local_executor"] is True
 
     with pytest.raises(ValueError, match="new output"):
