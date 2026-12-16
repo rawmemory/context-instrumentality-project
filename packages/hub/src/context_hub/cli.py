@@ -1148,7 +1148,250 @@ def main(argv: list[str] | None = None) -> int:
     mob_bridge.add_argument("--max-tasks", type=int, default=10, help="Maximum inbox tasks per run")
     mob_bridge.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
 
+    upg_cmd = sub.add_parser(
+        "upgrade",
+        help="Check or apply a SHA-256-verified Raw Memory upgrade (runtime wheel, MV3 extension, and macOS app)",
+    )
+    upg_cmd.add_argument(
+        "--data-dir",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Local Hub data directory (default: ~/.local/share/context-hub-v2)",
+    )
+    upg_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="Only check if a newer release is available without downloading or modifying files",
+    )
+    upg_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview verified release assets and upgrade steps without modifying files",
+    )
+    upg_cmd.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt and apply the upgrade",
+    )
+    upg_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Reinstall even if current version is already up to date",
+    )
+    upg_cmd.add_argument(
+        "--skip-app",
+        action="store_true",
+        help="Upgrade only Python runtime and MV3 extension without replacing Raw Memory.app",
+    )
+    upg_cmd.add_argument(
+        "--no-launch",
+        action="store_true",
+        help="Do not relaunch Raw Memory.app after upgrading",
+    )
+    upg_cmd.add_argument(
+        "--apps-dir",
+        type=Path,
+        default=None,
+        help="Custom Applications directory (default: /Applications)",
+    )
+    upg_cmd.add_argument(
+        "--bin-dir",
+        type=Path,
+        default=None,
+        help="Custom CLI symlink directory (default: ~/.local/bin)",
+    )
+    upg_cmd.add_argument(
+        "--local-dir",
+        type=Path,
+        default=None,
+        help="Offline upgrade from a local directory containing RELEASE_MANIFEST.json and verified assets",
+    )
+    upg_cmd.add_argument(
+        "--manifest-url",
+        default=None,
+        help="Override release manifest URL (official HTTPS hosts or loopback test server only)",
+    )
+    upg_cmd.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
+
     args = parser.parse_args(argv)
+    rc = _dispatch_cli_args(args)
+    if rc == 0:
+        _maybe_notify_cli_update(args)
+    return rc
+
+
+_SILENT_UPDATE_NOTICE_COMMANDS = frozenset(
+    {
+        "mcp",
+        "hook-context",
+        "serve",
+        "upgrade",
+        "curate-prompt",
+        "dream-prompt",
+        "mobile-bridge",
+    }
+)
+
+
+def _stream_is_tty(stream: Any) -> bool:
+    if stream is None:
+        return False
+    try:
+        return bool(getattr(stream, "isatty", lambda: False)())
+    except Exception:
+        return False
+
+
+def _maybe_notify_cli_update(args: argparse.Namespace) -> None:
+    """Fast-path zero-import guard before invoking the cache-only `stderr` update notifier."""
+    if getattr(args, "command", None) in _SILENT_UPDATE_NOTICE_COMMANDS:
+        return
+    if bool(getattr(args, "as_json", False)):
+        return
+    if (
+        os.environ.get("RAWMEMORY_UPDATE_CHECK_DISABLED") == "1"
+        or os.environ.get("RAWMEMORY_NO_UPDATE_NOTIFIER") == "1"
+        or bool(os.environ.get("CI"))
+    ):
+        return
+    if not _stream_is_tty(sys.stderr):
+        return
+    with contextlib.suppress(Exception):
+        from .upgrade import maybe_emit_cli_update_notice
+
+        maybe_emit_cli_update_notice(
+            args.command,
+            args.data_dir,
+            as_json=False,
+        )
+
+
+def _dispatch_cli_args(args: argparse.Namespace) -> int:
+    if args.command == "upgrade":
+        from .upgrade import UpgradeError, fetch_release_manifest, run_cli_upgrade
+
+        try:
+            manifest = fetch_release_manifest(
+                manifest_url=args.manifest_url,
+                local_dir=args.local_dir,
+            )
+            plan = run_cli_upgrade(
+                args.data_dir,
+                check_only=bool(args.check),
+                dry_run=not bool(args.check),
+                force=bool(args.force),
+                skip_app=bool(args.skip_app),
+                no_launch=bool(args.no_launch),
+                apps_dir=args.apps_dir,
+                bin_dir=args.bin_dir,
+                local_dir=args.local_dir,
+                manifest_url=args.manifest_url,
+                prefetched_manifest=manifest,
+            )
+            if args.check or args.dry_run or plan.get("action") == "up_to_date":
+                if args.as_json:
+                    print(json.dumps(plan, ensure_ascii=False, indent=2))
+                else:
+                    cur = plan["current_version"]
+                    lat = plan["latest_version"]
+                    if plan["update_available"] or (args.dry_run and args.force):
+                        label = "Dry-run upgrade plan" if args.dry_run else "Update available"
+                        print(f"{label}: {cur} -> {lat}")
+                        if plan.get("release_notes"):
+                            print(f"Notes: {plan['release_notes']}")
+                        for asset in plan.get("planned_assets") or []:
+                            print(
+                                f"  - {asset['kind']}: {asset['filename']} "
+                                f"(sha256: {asset['sha256'][:12]}…)"
+                            )
+                        if args.check:
+                            print("Run: raw-memory upgrade")
+                    else:
+                        print(f"Raw Memory is up to date ({cur}; latest: {lat}).")
+                return 0
+
+            if not args.yes:
+                if args.as_json or not _stream_is_tty(sys.stdin):
+                    msg = (
+                        "Confirmation required before modifying installed files. "
+                        "Pass --yes to apply non-interactively, or --check / --dry-run to preview."
+                    )
+                    if args.as_json:
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": "CONFIRMATION_REQUIRED",
+                                    "message": msg,
+                                    "current_version": plan["current_version"],
+                                    "latest_version": plan["latest_version"],
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                        )
+                    else:
+                        print(f"Error [CONFIRMATION_REQUIRED]: {msg}", file=sys.stderr)
+                    return 2
+
+                print(f"Upgrade Raw Memory: {plan['current_version']} -> {plan['latest_version']}")
+                if plan.get("release_notes"):
+                    print(f"Notes: {plan['release_notes']}")
+                for asset in plan.get("planned_assets") or []:
+                    print(
+                        f"  - {asset['kind']}: {asset['filename']} "
+                        f"(sha256: {asset['sha256'][:12]}…)"
+                    )
+                try:
+                    answer = input("Proceed with upgrade? [y/N]: ").strip().lower()
+                except EOFError:
+                    answer = ""
+                if answer not in ("y", "yes"):
+                    print("Upgrade cancelled.")
+                    return 0
+
+            result = run_cli_upgrade(
+                args.data_dir,
+                check_only=False,
+                dry_run=False,
+                force=bool(args.force),
+                skip_app=bool(args.skip_app),
+                no_launch=bool(args.no_launch),
+                apps_dir=args.apps_dir,
+                bin_dir=args.bin_dir,
+                local_dir=args.local_dir,
+                manifest_url=args.manifest_url,
+                prefetched_manifest=manifest,
+            )
+            if args.as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"Upgraded Raw Memory: {result['current_version']} -> {result['latest_version']}"
+                )
+                if result.get("backup_path"):
+                    print(f"SQLite backup: {result['backup_path']}")
+                comps = result.get("components") or {}
+                if comps.get("wheel"):
+                    print(f"Runtime updated via {comps['wheel'].get('installer', 'pip')}.")
+                if comps.get("browser_extension"):
+                    print(f"MV3 extension updated: {comps['browser_extension'].get('path')}")
+                if comps.get("macos_app") and not comps["macos_app"].get("skipped"):
+                    print(f"Desktop app updated: {comps['macos_app'].get('app_path')}")
+            return 0
+        except UpgradeError as exc:
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {"ok": False, "error": exc.code, "message": exc.message},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Error [{exc.code}]: {exc.message}", file=sys.stderr)
+            return 1
 
     if args.command == "serve":
         # SessionStart hooks also enter main. Only the server needs the HTTP stack.
