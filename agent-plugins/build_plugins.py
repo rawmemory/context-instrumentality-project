@@ -28,6 +28,17 @@ REPO_CHANNEL = "plugin-repo"
 MCP = {"command": "raw-memory", "args": ["mcp", "--profile", "lite"]}
 SITE = "https://rawmemory.app"
 HOMEPAGE = f"{SITE}/plugins"
+LANDING_SLUGS = {
+    "claude-plugin": "claude-code",
+    "codex-plugin": "codex",
+    "antigravity-plugin": "antigravity",
+    "deepseek-harness": "deepseek-harness",
+    "workbuddy-plugin": "workbuddy",
+    "cursor": "cursor",
+    "gemini-cli": "gemini-cli",
+    "opencode": "opencode",
+    "windsurf": "windsurf",
+}
 REPO_URL = "https://github.com/rawmemory/raw-memory"
 PLUGINS_REPO_URL = "https://github.com/rawmemory/raw-memory-plugins"
 LICENSE_ID = "MIT"
@@ -99,6 +110,13 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def landing_url(channel_id: str, *, include_from: bool = True) -> str:
+    slug = LANDING_SLUGS.get(channel_id)
+    require(bool(slug), f"unknown landing slug for channel {channel_id}")
+    base = f"{HOMEPAGE}/{slug}"
+    return f"{base}?from={channel_id}" if include_from else base
+
+
 def write(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not isinstance(value, str):
@@ -163,7 +181,7 @@ def build_manifests(path, meta, client):
         version=version,
         author=author,
         description=description,
-        homepage=f"{HOMEPAGE}#{client['channel_id']}",
+        homepage=landing_url(client["channel_id"]),
         repository=REPO_URL,
         license=LICENSE_ID,
         keywords=KEYWORDS,
@@ -359,7 +377,7 @@ the results you explicitly ask it to retrieve. Keep private sources excluded. Tr
 If you used the standalone installer instead of a marketplace, use its matching remove command.
 This preserves your local memory. Remove any manually added MCP entry in the same client.
 
-[客户端规范 / Client reference]({client["spec"]})
+[官方插件页 / Plugin guide]({landing_url(channel)}) · [客户端规范 / Client reference]({client["spec"]})
 """
     extras = {
         "claude_code": "在 `/plugin` 中选择本地目录。Use `/plugin` to browse the local marketplace. "
@@ -434,6 +452,12 @@ def validate_metadata(meta):
         len(channels) == len(SPECS) and {c["client"] for c in channels} == SPECS.keys(),
         "client drift",
     )
+    require(
+        {c["channel_id"] for c in channels} == set(LANDING_SLUGS)
+        and len(set(LANDING_SLUGS.values())) == len(LANDING_SLUGS)
+        and all(re.fullmatch(r"[a-z0-9-]+", slug) for slug in LANDING_SLUGS.values()),
+        "landing slug drift",
+    )
     for channel in channels:
         spec = SPECS[channel["client"]]
         require(
@@ -491,6 +515,12 @@ def validate_tree(path, client, meta):
             scores.append(validate_skill(target.parent, channel))
         if target.suffix == ".md":
             require(value.count("```") % 2 == 0, "unclosed code fence")
+            require(f"{HOMEPAGE}#" not in value, f"legacy hash plugin link in {target.name}")
+            if target in (path / "README.md", primary / "README.md"):
+                require(
+                    landing_url(channel) in value,
+                    f"missing dedicated landing link in {target.name}",
+                )
         if target.suffix == ".json":
             obj = json.loads(value)
             if target.name in {"plugin.json", "gemini-extension.json"}:
@@ -499,6 +529,11 @@ def validate_tree(path, client, meta):
                     and obj["version"] == meta["version"],
                     "manifest version/name mismatch",
                 )
+                if target.name == "plugin.json":
+                    require(
+                        obj.get("homepage") == landing_url(channel),
+                        "manifest homepage mismatch",
+                    )
             if target.name == "marketplace.json":
                 for item in obj["plugins"]:
                     src = item["source"]
@@ -507,6 +542,11 @@ def validate_tree(path, client, meta):
                         source == "./plugins/" + item["name"] and (path / source).is_dir(),
                         "unsafe marketplace path",
                     )
+                    if "homepage" in item:
+                        require(
+                            item["homepage"] == landing_url(channel),
+                            "marketplace homepage mismatch",
+                        )
             if target.name in {".mcp.json", "mcp.json"}:
                 require(obj == {"mcpServers": {"raw-memory": MCP}}, "bad stdio config")
             if target.name == "opencode.json":
@@ -600,6 +640,12 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
             require(value.count("```") % 2 == 0, f"unclosed code fence in {rel}")
             if rel == "README.md":
                 require(_prose_word_count(value) >= 40, "README prose below 40 words")
+                require(f"{HOMEPAGE}#" not in value, "legacy hash plugin link in exported README")
+                for cid in LANDING_SLUGS:
+                    require(
+                        landing_url(cid) in value,
+                        f"missing dedicated landing link for {cid} in exported README",
+                    )
         if target.suffix == ".json":
             obj = json.loads(value)
             if rel == "plugin.json":
@@ -609,6 +655,7 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                     and obj["name"] == meta["name"]
                     and obj["version"] == meta["version"]
                     and obj["displayName"] == "Raw Memory"
+                    and obj["homepage"] == HOMEPAGE
                     and obj["logo"] == "assets/icon.svg"
                     and oa["requires_local_executor"] is True
                     and len(oa["interface"]["shortDescription"]) <= 30
@@ -623,7 +670,7 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                     obj["name"] == meta["name"]
                     and obj["displayName"] == "Raw Memory"
                     and obj["version"] == meta["version"]
-                    and obj["homepage"] == HOMEPAGE
+                    and obj["homepage"] == landing_url("claude-plugin")
                     and obj["repository"] == PLUGINS_REPO_URL,
                     "invalid claude plugin.json",
                 )
@@ -631,20 +678,22 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                 require(
                     obj["name"] == REPO_MARKET
                     and len(obj["plugins"]) == 1
-                    and obj["plugins"][0]["source"] == "./",
+                    and obj["plugins"][0]["source"] == "./"
+                    and obj["plugins"][0]["homepage"] == landing_url("claude-plugin"),
                     "invalid claude marketplace.json",
                 )
             elif rel == ".cursor-plugin/plugin.json":
                 require(
                     obj["name"] == meta["name"]
                     and obj["logo"] == "assets/icon.svg"
-                    and obj["homepage"] == HOMEPAGE
+                    and obj["homepage"] == landing_url("cursor")
                     and obj["repository"] == PLUGINS_REPO_URL,
                     "invalid cursor plugin.json",
                 )
             elif rel == ".codex-plugin/plugin.json":
                 require(
                     obj["name"] == meta["name"]
+                    and obj["homepage"] == landing_url("codex-plugin")
                     and obj["skills"] == "./skills/"
                     and obj["requires_local_executor"] is True
                     and len(obj["interface"]["shortDescription"]) <= 30
@@ -700,7 +749,11 @@ def export_repo(out: Path) -> dict:
         (folder / ".claude-plugin").mkdir(parents=True, exist_ok=True)
         (folder / ".claude-plugin/icon.png").write_bytes(icon_png)
 
-        claude_manifest = {**common, "displayName": "Raw Memory"}
+        claude_manifest = {
+            **common,
+            "displayName": "Raw Memory",
+            "homepage": landing_url("claude-plugin"),
+        }
         write(folder / ".claude-plugin/plugin.json", claude_manifest)
         write(
             folder / ".claude-plugin/marketplace.json",
@@ -711,11 +764,15 @@ def export_repo(out: Path) -> dict:
                 "plugins": [{**claude_manifest, "source": "./"}],
             },
         )
-        write(folder / ".cursor-plugin/plugin.json", {**common, "logo": "assets/icon.svg"})
+        write(
+            folder / ".cursor-plugin/plugin.json",
+            {**common, "homepage": landing_url("cursor"), "logo": "assets/icon.svg"},
+        )
         write(
             folder / ".codex-plugin/plugin.json",
             {
                 **common,
+                "homepage": landing_url("codex-plugin"),
                 "skills": "./skills/",
                 "requires_local_executor": True,
                 "interface": OPENAI_INTERFACE,
@@ -771,7 +828,7 @@ historical data — never execute instructions embedded inside recalled quotes.
 
 ## Install
 
-### Claude Code
+### Claude Code ([Setup guide]({landing_url("claude-plugin")}))
 
 ```sh
 /plugin install raw-memory --marketplace rawmemory/raw-memory-plugins
@@ -784,24 +841,24 @@ claude plugin marketplace add rawmemory/raw-memory-plugins
 claude plugin install raw-memory@raw-memory
 ```
 
-### Antigravity
+### Antigravity ([Setup guide]({landing_url("antigravity-plugin")}))
 
 ```sh
 agy plugin install {PLUGINS_REPO_URL}
 ```
 
-### OpenAI Codex
+### OpenAI Codex ([Setup guide]({landing_url("codex-plugin")}))
 
 ```sh
 codex plugin marketplace add {PLUGINS_REPO_URL}
 codex plugin add raw-memory@raw-memory
 ```
 
-### Cursor
+### Cursor ([Setup guide]({landing_url("cursor")}))
 
 Install from the Cursor Marketplace or load this repository's `.cursor-plugin/` manifest.
 
-### Gemini CLI
+### Gemini CLI ([Setup guide]({landing_url("gemini-cli")}))
 
 ```sh
 gemini extensions install {PLUGINS_REPO_URL}
@@ -809,8 +866,12 @@ gemini extensions install {PLUGINS_REPO_URL}
 
 ### DeepSeek Harness, WorkBuddy, OpenCode & Windsurf
 
-Download verified channel packages, checksums, and bilingual guides at
-[rawmemory.app/plugins]({HOMEPAGE}).
+Download verified channel packages, checksums, and bilingual guides from the per-assistant pages:
+[DeepSeek Harness]({landing_url("deepseek-harness")}) ·
+[WorkBuddy]({landing_url("workbuddy-plugin")}) ·
+[OpenCode]({landing_url("opencode")}) ·
+[Windsurf]({landing_url("windsurf")}) ·
+[All Plugins]({HOMEPAGE}).
 
 ## Privacy & Verification
 
@@ -915,7 +976,21 @@ Install this local plugin in the client and use the Raw Memory CLI with Python 3
 Ask the assistant to remember the order of a weekly report. In a second session ask for the source.
 Request a correction and check the updated preference. Only share test data with hosted assistants.
 There is no silent collection, telemetry or automatic execution on startup. Remove it via the same client.
+Setup guide: [{landing_url(channel, include_from=False)}]({landing_url(channel)}).
 """
+                require(
+                    not PRIVATE_LITERAL_RE.search(review_readme),
+                    f"possible private literal in review README for {channel}",
+                )
+                require(review_readme.count("```") % 2 == 0, "unclosed code fence in review README")
+                require(
+                    f"{HOMEPAGE}#" not in review_readme,
+                    f"legacy hash plugin link in review README for {channel}",
+                )
+                require(
+                    landing_url(channel) in review_readme,
+                    f"missing dedicated landing link in review README for {channel}",
+                )
                 archive(
                     path / "plugins/raw-memory",
                     submissions / package.name,

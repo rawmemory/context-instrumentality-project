@@ -69,7 +69,10 @@ def test_archives_repeatable_without_generated_user_configuration(tmp_path, buil
             assert not {"install.py", ".mcp.json", "optional/mcp.json"} & names
             if package.stem in ("codex-plugin", "antigravity-plugin"):
                 assert "plugin.json" in names
-            assert b"install.py" not in zf.read("README.md")
+            review_readme = zf.read("README.md").decode("utf-8")
+            assert "install.py" not in review_readme
+            assert plugins.landing_url(package.stem) in review_readme
+            assert f"{plugins.HOMEPAGE}#" not in review_readme
     assert plugins.build(other)["channels"] == records
     assert (other / "SHA256SUMS").read_text() == (out / "SHA256SUMS").read_text()
     assert (other / "review/SHA256SUMS").read_bytes() == (out / "review/SHA256SUMS").read_bytes()
@@ -78,6 +81,7 @@ def test_archives_repeatable_without_generated_user_configuration(tmp_path, buil
         assert record["max_metadata_tokens_estimate"] <= 100
         assert plugins.sha(out / record["file"]) == record["sha256"]
         assert record["name"] in (root / "README.md").read_text()
+        assert plugins.landing_url(record["channel_id"]) in (root / "README.md").read_text()
         with zipfile.ZipFile(out / record["file"]) as f:
             assert f.testzip() is None
             assert all(
@@ -173,6 +177,63 @@ def test_budget_and_leakage_gates(tmp_path, built):
     skill.write_text(original + "\n/Users/synthetic-fixture-home")
     with pytest.raises(ValueError, match="private literal"):
         plugins.validate_tree(pkg, channel, meta)
+    skill.write_text(original)
+
+    assert plugins.LANDING_SLUGS == {
+        "claude-plugin": "claude-code",
+        "codex-plugin": "codex",
+        "antigravity-plugin": "antigravity",
+        "deepseek-harness": "deepseek-harness",
+        "workbuddy-plugin": "workbuddy",
+        "cursor": "cursor",
+        "gemini-cli": "gemini-cli",
+        "opencode": "opencode",
+        "windsurf": "windsurf",
+    }
+    assert (
+        plugins.landing_url("claude-plugin")
+        == "https://rawmemory.app/plugins/claude-code?from=claude-plugin"
+    )
+    assert (
+        plugins.landing_url("claude-plugin", include_from=False)
+        == "https://rawmemory.app/plugins/claude-code"
+    )
+    with pytest.raises(ValueError, match="unknown landing slug"):
+        plugins.landing_url("unknown-channel")
+
+    readme = pkg / "README.md"
+    orig_readme = readme.read_text()
+    readme.write_text(orig_readme + f"\nLegacy: {plugins.HOMEPAGE}#claude-plugin\n")
+    with pytest.raises(ValueError, match="legacy hash plugin link"):
+        plugins.validate_tree(pkg, channel, meta)
+    readme.write_text(orig_readme.replace(plugins.landing_url(channel["channel_id"]), plugins.HOMEPAGE))
+    with pytest.raises(ValueError, match="missing dedicated landing link"):
+        plugins.validate_tree(pkg, channel, meta)
+    readme.write_text(orig_readme)
+
+    manifest_path = pkg / "plugins/raw-memory/.claude-plugin/plugin.json"
+    orig_manifest = manifest_path.read_text()
+    bad_manifest = json.loads(orig_manifest)
+    bad_manifest["homepage"] = f"{plugins.HOMEPAGE}#claude-plugin"
+    manifest_path.write_text(json.dumps(bad_manifest))
+    with pytest.raises(ValueError, match="manifest homepage mismatch"):
+        plugins.validate_tree(pkg, channel, meta)
+    manifest_path.write_text(orig_manifest)
+
+    market_pkg = pkg / ".claude-plugin/marketplace.json"
+    orig_market_pkg = market_pkg.read_text()
+    bad_market_pkg = json.loads(orig_market_pkg)
+    bad_market_pkg["plugins"][0]["homepage"] = plugins.HOMEPAGE
+    market_pkg.write_text(json.dumps(bad_market_pkg))
+    with pytest.raises(ValueError, match="marketplace homepage mismatch"):
+        plugins.validate_tree(pkg, channel, meta)
+    market_pkg.write_text(orig_market_pkg)
+
+    meta_drift = json.loads((plugins.HERE / "catalog.json").read_text())
+    meta_drift["channels"][0]["channel_id"] = "other-plugin"
+    with pytest.raises(ValueError, match="landing slug drift"):
+        plugins.validate_metadata(meta_drift)
+
     meta["channels"][0]["channel_id"] = "../unsafe"
     with pytest.raises(plugins.jsonschema.ValidationError):
         plugins.validate_metadata(meta)
@@ -242,18 +303,21 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     assert oa["interface"]["privacyPolicyURL"] == f"{plugins.SITE}/privacy"
     assert oa["interface"]["termsOfServiceURL"] == plugins.OPENAI_TERMS_URL
     assert oa["interface"]["logo"] == "./assets/icon.png"
-    assert root_manifest["homepage"] == f"{plugins.HOMEPAGE}#codex-plugin"
+    assert root_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert root_manifest["repository"] == plugins.REPO_URL
     assert root_manifest["license"] == "MIT"
     assert root_manifest["author"]["url"] == plugins.SITE
+    assert codex_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert codex_manifest["requires_local_executor"] is True
     assert codex_manifest["interface"]["shortDescription"] == oa["interface"]["shortDescription"]
     assert codex_manifest["skills"] == "./skills/"
 
     with zipfile.ZipFile(out / "review/claude-plugin.zip") as zf:
         claude_manifest = json.loads(zf.read(".claude-plugin/plugin.json"))
+        claude_readme = zf.read("README.md").decode("utf-8")
     assert claude_manifest["displayName"] == "Raw Memory"
-    assert claude_manifest["homepage"] == f"{plugins.HOMEPAGE}#claude-plugin"
+    assert claude_manifest["homepage"] == plugins.landing_url("claude-plugin")
+    assert plugins.landing_url("claude-plugin") in claude_readme
     assert claude_manifest["repository"] == plugins.REPO_URL
     assert claude_manifest["license"] == "MIT"
     assert claude_manifest["keywords"] == plugins.KEYWORDS
@@ -264,7 +328,7 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     assert agy_manifest["$schema"] == plugins.AGY
     assert agy_manifest["displayName"] == "Raw Memory"
     assert agy_manifest["logo"] == "assets/icon.svg"
-    assert agy_manifest["homepage"] == f"{plugins.HOMEPAGE}#antigravity-plugin"
+    assert agy_manifest["homepage"] == plugins.landing_url("antigravity-plugin")
     assert agy_manifest["repository"] == plugins.REPO_URL
     assert agy_manifest["license"] == "MIT"
     assert agy_manifest["keywords"] == plugins.KEYWORDS
@@ -273,7 +337,7 @@ def test_marketplace_manifests_meet_live_platform_schema_requirements(built):
     with zipfile.ZipFile(out / "review/cursor.zip") as zf:
         cursor_manifest = json.loads(zf.read(".cursor-plugin/plugin.json"))
     assert cursor_manifest["logo"] == "assets/icon.svg"
-    assert cursor_manifest["homepage"] == f"{plugins.HOMEPAGE}#cursor"
+    assert cursor_manifest["homepage"] == plugins.landing_url("cursor")
     assert cursor_manifest["repository"] == plugins.REPO_URL
     assert cursor_manifest["license"] == "MIT"
     assert cursor_manifest["keywords"] == plugins.KEYWORDS
@@ -311,20 +375,57 @@ def test_export_repo_produces_deterministic_multi_tool_public_layout(tmp_path):
         "skills/raw-memory/scripts/bridge.py",
     } == set(res_a["files"].keys())
 
-    assert "/plugin install raw-memory --marketplace rawmemory/raw-memory-plugins" in (
-        first / "README.md"
-    ).read_text(encoding="utf-8")
+    exported_readme = (first / "README.md").read_text(encoding="utf-8")
+    assert "/plugin install raw-memory --marketplace rawmemory/raw-memory-plugins" in exported_readme
+    assert f"{plugins.HOMEPAGE}#" not in exported_readme
+    for cid in plugins.LANDING_SLUGS:
+        assert plugins.landing_url(cid) in exported_readme
     root_manifest = json.loads((first / "plugin.json").read_text(encoding="utf-8"))
+    assert root_manifest["homepage"] == plugins.HOMEPAGE
     assert root_manifest["extensions"]["com.openai"]["requires_local_executor"] is True
+    assert root_manifest["extensions"]["com.openai"]["interface"]["websiteURL"] == plugins.SITE
     assert root_manifest["logo"] == "assets/icon.svg"
+    claude_manifest = json.loads((first / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert claude_manifest["homepage"] == plugins.landing_url("claude-plugin")
+    claude_market = json.loads(
+        (first / ".claude-plugin/marketplace.json").read_text(encoding="utf-8")
+    )
+    assert claude_market["plugins"][0]["homepage"] == plugins.landing_url("claude-plugin")
+    cursor_manifest = json.loads((first / ".cursor-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert cursor_manifest["homepage"] == plugins.landing_url("cursor")
     codex_manifest = json.loads((first / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert codex_manifest["homepage"] == plugins.landing_url("codex-plugin")
     assert codex_manifest["requires_local_executor"] is True
 
     with pytest.raises(ValueError, match="new output"):
         plugins.export_repo(first)
 
+    orig_exported_readme = (first / "README.md").read_text(encoding="utf-8")
     (first / "README.md").write_text(
-        (first / "README.md").read_text(encoding="utf-8") + "\n/Users/synthetic-leak\n",
+        orig_exported_readme + f"\n{plugins.HOMEPAGE}#claude-plugin\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="legacy hash plugin link"):
+        plugins.validate_exported_repo(first, meta)
+    (first / "README.md").write_text(
+        orig_exported_readme.replace(plugins.landing_url("cursor"), plugins.HOMEPAGE),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing dedicated landing link"):
+        plugins.validate_exported_repo(first, meta)
+    (first / "README.md").write_text(orig_exported_readme, encoding="utf-8")
+
+    market_path = first / ".claude-plugin/marketplace.json"
+    orig_market = market_path.read_text(encoding="utf-8")
+    bad_market = json.loads(orig_market)
+    bad_market["plugins"][0]["homepage"] = plugins.HOMEPAGE
+    market_path.write_text(json.dumps(bad_market), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid claude marketplace.json"):
+        plugins.validate_exported_repo(first, meta)
+    market_path.write_text(orig_market, encoding="utf-8")
+
+    (first / "README.md").write_text(
+        orig_exported_readme + "\n/Users/synthetic-leak\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="private literal"):
