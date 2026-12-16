@@ -453,7 +453,9 @@ def validate_metadata(meta):
         "client drift",
     )
     require(
-        {c["channel_id"] for c in channels} == set(LANDING_SLUGS),
+        {c["channel_id"] for c in channels} == set(LANDING_SLUGS)
+        and len(set(LANDING_SLUGS.values())) == len(LANDING_SLUGS)
+        and all(re.fullmatch(r"[a-z0-9-]+", slug) for slug in LANDING_SLUGS.values()),
         "landing slug drift",
     )
     for channel in channels:
@@ -513,6 +515,12 @@ def validate_tree(path, client, meta):
             scores.append(validate_skill(target.parent, channel))
         if target.suffix == ".md":
             require(value.count("```") % 2 == 0, "unclosed code fence")
+            require(f"{HOMEPAGE}#" not in value, f"legacy hash plugin link in {target.name}")
+            if target in (path / "README.md", primary / "README.md"):
+                require(
+                    landing_url(channel) in value,
+                    f"missing dedicated landing link in {target.name}",
+                )
         if target.suffix == ".json":
             obj = json.loads(value)
             if target.name in {"plugin.json", "gemini-extension.json"}:
@@ -521,6 +529,11 @@ def validate_tree(path, client, meta):
                     and obj["version"] == meta["version"],
                     "manifest version/name mismatch",
                 )
+                if target.name == "plugin.json":
+                    require(
+                        obj.get("homepage") == landing_url(channel),
+                        "manifest homepage mismatch",
+                    )
             if target.name == "marketplace.json":
                 for item in obj["plugins"]:
                     src = item["source"]
@@ -529,6 +542,11 @@ def validate_tree(path, client, meta):
                         source == "./plugins/" + item["name"] and (path / source).is_dir(),
                         "unsafe marketplace path",
                     )
+                    if "homepage" in item:
+                        require(
+                            item["homepage"] == landing_url(channel),
+                            "marketplace homepage mismatch",
+                        )
             if target.name in {".mcp.json", "mcp.json"}:
                 require(obj == {"mcpServers": {"raw-memory": MCP}}, "bad stdio config")
             if target.name == "opencode.json":
@@ -637,6 +655,7 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                     and obj["name"] == meta["name"]
                     and obj["version"] == meta["version"]
                     and obj["displayName"] == "Raw Memory"
+                    and obj["homepage"] == HOMEPAGE
                     and obj["logo"] == "assets/icon.svg"
                     and oa["requires_local_executor"] is True
                     and len(oa["interface"]["shortDescription"]) <= 30
@@ -659,7 +678,8 @@ def validate_exported_repo(path: Path, meta: dict) -> int:
                 require(
                     obj["name"] == REPO_MARKET
                     and len(obj["plugins"]) == 1
-                    and obj["plugins"][0]["source"] == "./",
+                    and obj["plugins"][0]["source"] == "./"
+                    and obj["plugins"][0]["homepage"] == landing_url("claude-plugin"),
                     "invalid claude marketplace.json",
                 )
             elif rel == ".cursor-plugin/plugin.json":
@@ -958,6 +978,19 @@ Request a correction and check the updated preference. Only share test data with
 There is no silent collection, telemetry or automatic execution on startup. Remove it via the same client.
 Setup guide: [{landing_url(channel, include_from=False)}]({landing_url(channel)}).
 """
+                require(
+                    not PRIVATE_LITERAL_RE.search(review_readme),
+                    f"possible private literal in review README for {channel}",
+                )
+                require(review_readme.count("```") % 2 == 0, "unclosed code fence in review README")
+                require(
+                    f"{HOMEPAGE}#" not in review_readme,
+                    f"legacy hash plugin link in review README for {channel}",
+                )
+                require(
+                    landing_url(channel) in review_readme,
+                    f"missing dedicated landing link in review README for {channel}",
+                )
                 archive(
                     path / "plugins/raw-memory",
                     submissions / package.name,
