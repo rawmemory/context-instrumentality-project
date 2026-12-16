@@ -322,19 +322,19 @@ const dom = new JSDOM(data.html, {
   w.switchTab('warehouse');
 
   const petals = doc.querySelectorAll('#whSunburstSvg .wh-petal').length;
-  const hbTiles = doc.querySelectorAll('#tab-warehouse .wh-hb-tile').length;
+  const hbTiles = doc.querySelectorAll('#tab-warehouse .wh-row').length;
   const hbBars = doc.querySelectorAll('#tab-warehouse .wh-bar').length;
   const whText = doc.getElementById('tab-warehouse')?.textContent || '';
 
   // Hover focus & whitespace reset
   const firstPetal = doc.querySelector('#whSunburstSvg .wh-petal');
   firstPetal.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }));
-  const dimmedOnHover = doc.querySelectorAll('#tab-warehouse .wh-hb-tile.dim').length;
+  const dimmedOnHover = doc.querySelectorAll('#tab-warehouse .wh-row.dim').length;
   doc.querySelector('#tab-warehouse .wh-hero-card').dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }));
-  const dimmedAfterEmptyMove = doc.querySelectorAll('#tab-warehouse .wh-hb-tile.dim').length;
+  const dimmedAfterEmptyMove = doc.querySelectorAll('#tab-warehouse .wh-row.dim').length;
 
-  // Keyboard Enter on tile opens config modal
-  const imTile = doc.querySelector('#tab-warehouse .wh-hb-tile[data-sid="im_demo"]');
+  // Keyboard Enter on unified row opens config modal
+  const imTile = doc.querySelector('#tab-warehouse .wh-row[data-sid="im_demo"]');
   imTile.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   const cfgHidden = doc.getElementById('whConfigModal')?.classList.contains('hidden');
   const cfgText = doc.getElementById('whConfigModalBody')?.textContent || '';

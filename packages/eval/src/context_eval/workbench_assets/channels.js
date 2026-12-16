@@ -5343,12 +5343,7 @@ function _applyWarehouseFocus(host, sid, arcMeta) {
     el.classList.toggle("hi", match);
     el.classList.toggle("dim", Boolean(sid && !match));
   });
-  host.querySelectorAll(".wh-leg-row").forEach(el => {
-    const match = Boolean(sid && el.dataset.sid === sid);
-    el.classList.toggle("hi", match);
-    el.classList.toggle("dim", Boolean(sid && !match));
-  });
-  host.querySelectorAll(".wh-hb-tile").forEach(el => {
+  host.querySelectorAll(".wh-row").forEach(el => {
     const match = Boolean(sid && el.dataset.sid === sid);
     el.classList.toggle("hi", match);
     el.classList.toggle("dim", Boolean(sid && !match));
@@ -5427,17 +5422,19 @@ function _bindWarehouseEvents(host) {
   host.addEventListener("mouseover", (ev) => {
     const target = ev.target instanceof Element ? ev.target : null;
     if (!target || !host.contains(target)) return;
+    const tipEl = host.querySelector("#whHbTip");
     const barEl = target.closest(".wh-bar");
-    if (barEl && host.contains(barEl)) {
-      const tipEl = host.querySelector("#whHbTip");
-      if (tipEl) {
-        const srcName = barEl.dataset.sname || "";
-        const dStr = barEl.dataset.date || "";
-        const cnt = Number(barEl.dataset.cnt || 0);
-        const lvl = Number(barEl.dataset.lvl || 0);
-        const msg = lvl === 3 ? "待处理 / 同步预警" : (cnt > 0 ? `新增 ${cnt.toLocaleString()} 条` : "当日无新入库");
-        tipEl.textContent = `${srcName} · ${dStr}：${msg}`;
-      }
+    if (barEl && host.contains(barEl) && tipEl) {
+      const srcName = barEl.dataset.sname || "";
+      const dStr = String(barEl.dataset.date || "").slice(5);
+      const cnt = Number(barEl.dataset.cnt || 0);
+      const lvl = Number(barEl.dataset.lvl || 0);
+      const msg = lvl === 3 ? "待处理 / 同步预警" : (cnt > 0 ? `新增 ${cnt.toLocaleString()} 条` : "无新入库");
+      tipEl.textContent = `${srcName} · ${dStr} · ${msg}`;
+      tipEl.classList.add("is-live");
+    } else if (tipEl) {
+      tipEl.textContent = "近 30 天心跳";
+      tipEl.classList.remove("is-live");
     }
     const petal = target.closest(".wh-petal");
     if (petal && host.contains(petal)) {
@@ -5446,22 +5443,21 @@ function _bindWarehouseEvents(host) {
       _applyWarehouseFocus(host, petal.dataset.sid || null, meta);
       return;
     }
-    const sidEl = target.closest(".wh-leg-row, .wh-hb-tile");
+    const sidEl = target.closest(".wh-row");
     if (sidEl && host.contains(sidEl)) {
       _applyWarehouseFocus(host, sidEl.dataset.sid || null, null);
       return;
     }
     _applyWarehouseFocus(host, null, null);
-    if (!barEl) {
-      const tipEl = host.querySelector("#whHbTip");
-      if (tipEl) tipEl.textContent = "悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界";
-    }
   });
 
   host.addEventListener("mouseleave", () => {
     _applyWarehouseFocus(host, null, null);
     const tipEl = host.querySelector("#whHbTip");
-    if (tipEl) tipEl.textContent = "悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界";
+    if (tipEl) {
+      tipEl.textContent = "近 30 天心跳";
+      tipEl.classList.remove("is-live");
+    }
   });
 }
 
@@ -5677,66 +5673,56 @@ function renderWarehouse() {
   const warnSources = sources.filter(s => s.health_state === "warn");
   const warnBannerHtml = warnSources.length ? `
     <div class="wh-warn-bar">
-      <span><strong>${esc(_whSourceLabel(warnSources[0]))}</strong> · ${esc(warnSources[0].health_message || warnSources[0].health_label)}</span>
+      <span class="wh-warn-txt"><strong>${esc(_whSourceLabel(warnSources[0]))}</strong> · ${esc(warnSources[0].health_message || warnSources[0].health_label)}</span>
       <button type="button" data-wh-action="open-config" data-source="${esc(warnSources[0].source)}">处理 →</button>
     </div>
   ` : "";
 
-  const legendRowsHtml = sources.map((s, idx) => {
-    const col = cols[idx % cols.length];
-    const rate = s.total > 0 ? Math.round(Number(s.effective_rate || 0) * 100) : 0;
-    const rateCls = rate < 30 ? "wh-lr-rate low" : "wh-lr-rate";
-    return `
-      <div class="wh-leg-row" data-sid="${esc(s.source)}" role="button" tabindex="0">
-        <span class="wh-sw-dot" style="background:${col};"></span>
-        <span class="wh-lr-name">${esc(_whSourceLabel(s))}</span>
-        <span class="wh-lr-eff">${esc(_whFmtCount(s.effective))} 条</span>
-        <span class="wh-lr-tot">${esc(_whFmtCount(s.total))}</span>
-        <span class="${rateCls}">${s.total > 0 ? `${rate}%` : "—"}</span>
-      </div>`;
-  }).join("");
-
-  const hbTilesHtml = sources.map((s, idx) => {
+  const unifiedRowsHtml = sources.map((s, idx) => {
     const col = cols[idx % cols.length];
     const rate = s.total > 0 ? Math.round(Number(s.effective_rate || 0) * 100) : 0;
     const sLabel = _whSourceLabel(s);
     const barsHtml = (s.days_30 || []).map(d => {
       const bg = d.level === 3 ? warnCol : (d.level >= 1 ? col : "");
-      const op = d.level === 1 ? "0.38" : "0.90";
+      const op = d.level === 1 ? "0.40" : "0.92";
       const st = bg ? `background:${bg};opacity:${op};` : "";
       return `<span class="wh-bar" data-sname="${esc(sLabel)}" data-date="${esc(d.date)}" data-cnt="${Number(d.count || 0)}" data-lvl="${Number(d.level || 0)}" style="${st}"></span>`;
     }).join("");
-    const stCls = s.health_state === "warn" ? "wh-ht-st warn" : (s.health_state === "paused" ? "wh-ht-st paused" : "wh-ht-st");
-    const rightSub = s.im_summary
-      ? `已放行 ${s.im_summary.allowed_sessions}/${s.im_summary.total_sessions}`
-      : (s.total > 0 ? `${rate}% 有效` : "待同步");
+    const stCls = s.health_state === "warn" ? "wh-row-st warn" : (s.health_state === "paused" ? "wh-row-st paused" : "wh-row-st");
+    const rateCls = rate < 30 ? "wh-row-rate low" : "wh-row-rate";
+    const metaExtra = s.im_summary ? ` · 已放行 ${s.im_summary.allowed_sessions}/${s.im_summary.total_sessions}` : "";
     return `
-      <div class="wh-hb-tile" data-sid="${esc(s.source)}" role="button" tabindex="0">
-        <div class="wh-ht-r1">
-          <span class="wh-ht-id"><span class="wh-sw-dot" style="background:${col};"></span><span>${esc(sLabel)}</span></span>
-          <span class="${stCls}">${esc(s.health_label || "就绪")}</span>
+      <div class="wh-row" data-sid="${esc(s.source)}" role="button" tabindex="0">
+        <div class="wh-row-id">
+          <span class="wh-sw-dot" style="background:${col};"></span>
+          <div class="wh-row-id-txt">
+            <div class="wh-row-name">${esc(sLabel)}</div>
+            <div class="${stCls}">${esc(s.health_label || "就绪")}${esc(metaExtra)}</div>
+          </div>
         </div>
         <div class="wh-bars" aria-label="${esc(sLabel)} 近 30 天心跳">${barsHtml}</div>
-        <div class="wh-ht-sub">
-          <span>有效 ${esc(_whFmtCount(s.effective))} 条</span>
-          <span>${esc(rightSub)}</span>
+        <div class="wh-row-nums">
+          <span class="wh-rn-eff">${esc(_whFmtCount(s.effective))}</span>
+          <span class="wh-rn-sep">/</span>
+          <span class="wh-rn-tot">${esc(_whFmtCount(s.total))}</span>
         </div>
+        <div class="${rateCls}">${s.total > 0 ? `${rate}%` : "—"}</div>
       </div>`;
   }).join("");
 
-  const prideParts = [];
-  if (totalChars >= 10000) prideParts.push(`≈ ${booksEq} 本书的信息量`);
-  if (streakDays > 0) prideParts.push(`连续沉淀 ${streakDays} 天`);
-  const prideHeadline = prideParts.length
-    ? prideParts.join(" · ")
-    : "本机个人上下文仓已就绪";
+  const subParts = [];
+  subParts.push(`本机沉淀 ${esc(_whFmtChars(totalChars))}${totalChars >= 10000 ? `（≈ ${esc(booksEq)} 本书）` : ""}`);
+  if (streakDays > 0) subParts.push(`连续 ${esc(String(streakDays))} 天`);
+  if (weekNew > 0) subParts.push(`<span class="wh-sub-ok">近 7 天 +${esc(_whFmtCount(weekNew))} 条</span>`);
+  if (distilledMemories > 0) subParts.push(`已提炼 ${esc(distilledMemories.toLocaleString())} 条记忆`);
+  subParts.push("100% 仅存本机");
 
   const html = `
     <div class="wh-page">
       <div class="wh-head">
         <div>
           <h1 class="wh-h1">上下文仓</h1>
-          <div class="wh-sub">本机已沉淀 ${esc(_whFmtChars(totalChars))} · 共 ${esc(effEvents.toLocaleString())} 条有效 Context 可直接被 Agent 召回</div>
+          <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
           <div class="md-seg" role="tablist" aria-label="旭日图比例视角">
@@ -5750,52 +5736,34 @@ function renderWarehouse() {
 
       <div class="md-surface-card wh-hero-card">
         <div class="wh-sun-grid">
-          <div class="wh-viz-box">
-            <svg viewBox="0 0 288 288" id="whSunburstSvg" aria-label="上下文仓双环旭日图">${guidesHtml}${petalsHtml}</svg>
-            <div class="wh-orb">
-              <div class="wh-orb-k" id="whOrbK">有效 Context</div>
-              <div class="wh-orb-v" id="whOrbV">${esc(_whFmtCount(effEvents))} 条</div>
-              <div class="wh-orb-s" id="whOrbS">${totalEvents > 0 ? `有效率 ${overallRate}%` : "等待采集"}</div>
+          <div class="wh-viz-col">
+            <div class="wh-viz-box">
+              <svg viewBox="0 0 288 288" id="whSunburstSvg" aria-label="上下文仓双环旭日图">${guidesHtml}${petalsHtml}</svg>
+              <div class="wh-orb">
+                <div class="wh-orb-k" id="whOrbK">有效 Context</div>
+                <div class="wh-orb-v" id="whOrbV">${esc(_whFmtCount(effEvents))} 条</div>
+                <div class="wh-orb-s" id="whOrbS">${totalEvents > 0 ? `有效率 ${overallRate}%` : "等待采集"}</div>
+              </div>
+            </div>
+            <div class="wh-ring-key">
+              <span class="wh-rk-item"><span class="wh-rk-bar"></span>内环 总入仓</span>
+              <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环 有效</span>
+              <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>淡色 隔离/降噪</span>
             </div>
           </div>
 
           <div class="wh-sun-right">
-            <div>
-              <div class="wh-pride-h">${esc(prideHeadline)}</div>
-              <div class="wh-pride-pills">
-                <span class="wh-ppill ok">近 7 天新增 +${esc(_whFmtCount(weekNew))} 条</span>
-                <span class="wh-ppill">已提炼 ${esc(distilledMemories.toLocaleString())} 条记忆</span>
-                <span class="wh-ppill">100% 仅存本机</span>
-              </div>
+            <div class="wh-list-hd">
+              <span>数据源</span>
+              <span class="wh-hb-tip" id="whHbTip">近 30 天心跳</span>
+              <span style="text-align:right;">有效 / 总计</span>
+              <span style="text-align:right;">有效率</span>
             </div>
-
-            <div class="wh-ring-key">
-              <span class="wh-rk-item"><span class="wh-rk-bar"></span>内环：原始总入仓</span>
-              <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环实色：有效 Context</span>
-              <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>外环淡色：仅本机 / 过期 / 短噪音</span>
-            </div>
-
-            <div class="wh-leg-tbl">
-              <div class="wh-leg-hd">
-                <span></span>
-                <span>数据源</span>
-                <span style="text-align:right;">有效条数</span>
-                <span style="text-align:right;">原始总计</span>
-                <span style="text-align:right;">有效率</span>
-              </div>
-              ${legendRowsHtml}
-            </div>
+            <div class="wh-rows">${unifiedRowsHtml}</div>
             ${warnBannerHtml}
+            <div class="wh-foot-hint">悬停圆环或单日心跳查看详情 · 点击任一数据源调整采集开关与隐私边界</div>
           </div>
         </div>
-      </div>
-
-      <div class="md-surface-card wh-hb-outer">
-        <div class="wh-hb-top">
-          <span class="wh-hb-h">30 天连接器心跳仪</span>
-          <span class="wh-hb-tip" id="whHbTip">悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界</span>
-        </div>
-        <div class="wh-hb-grid">${hbTilesHtml}</div>
       </div>
     </div>`;
 
