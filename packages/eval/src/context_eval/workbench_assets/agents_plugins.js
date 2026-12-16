@@ -3678,7 +3678,7 @@ function renderPlugins() {
         <div class="tl-sub">管理官方与社区数据源，按需开启或安装扩展插件。</div>
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="back-warehouse">← 返回上下文仓</button>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="back-warehouse">← 返回数据源</button>
         <div class="md-seg" role="tablist" aria-label="连接器市场视图">
           <button type="button" class="md-seg-btn ${sub === "market" ? "on" : ""}" data-pl-action="set-sub" data-sub="market">连接器目录 (${cntAll})</button>
           <button type="button" class="md-seg-btn ${sub === "author" ? "on" : ""}" data-pl-action="set-sub" data-sub="author">开发者工具</button>

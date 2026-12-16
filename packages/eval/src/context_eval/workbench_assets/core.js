@@ -1653,11 +1653,7 @@ function _bindSidebarEvents() {
       const tab = btn.dataset.tab || "today";
       const ch = btn.dataset.channel || undefined;
       switchTab(tab, ch);
-    } else if (act === "toggle-more") {
-      STATE.sidebarMoreOpen = !STATE.sidebarMoreOpen;
-      renderSidebar();
     } else if (act === "open-market") {
-      STATE.sidebarMoreOpen = true;
       STATE.pluginsSub = "market";
       STATE.pluginOriginFilter = "all";
       switchTab("plugins");
@@ -1726,6 +1722,12 @@ function renderSidebar() {
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
     },
     {
+      tab: "warehouse",
+      label: "数据源",
+      activeTabs: ["warehouse", "plugins", "channels"],
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m7.8 8.5-4.3-2.5M4.2 16.5l4.3-2.5"/></svg>`,
+    },
+    {
       tab: "agents",
       label: "接入 Agent",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
@@ -1736,13 +1738,6 @@ function renderSidebar() {
       ic: channelIconSvg("vault"),
     },
   ];
-
-  const inMoreTab = STATE.tab === "warehouse" || STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels";
-  if (STATE._sbLastTab !== STATE.tab) {
-    STATE._sbLastTab = STATE.tab;
-    if (inMoreTab) STATE.sidebarMoreOpen = true;
-  }
-  const isMoreOpen = Boolean(STATE.sidebarMoreOpen);
 
   const ov = STATE.overview || {};
   const atlas = STATE.memAtlas || {};
@@ -1837,33 +1832,14 @@ function renderSidebar() {
   const prevNavScroll = navEl.scrollTop || 0;
   navEl.innerHTML = `
     <nav class="sb-primary" aria-label="主导航">
-      ${primaryItems.map(it => `
-        <button type="button" class="sb-item ${STATE.tab === it.tab ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
-          <span class="sb-ic">${it.ic}</span>
-          <span class="sb-name">${esc(it.label)}</span>
-        </button>
-      `).join("")}
-
-      <button type="button" class="sb-item sb-more-btn ${isMoreOpen ? "open" : ""} ${(!isMoreOpen && inMoreTab) ? "on" : ""}" data-sb-action="toggle-more" aria-expanded="${isMoreOpen ? "true" : "false"}" aria-controls="sidebarMorePanel">
-        <span class="sb-ic" aria-hidden="true">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>
-        </span>
-        <span class="sb-name">更多</span>
-        <span class="sb-chev" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </span>
-      </button>
-
-      <div id="sidebarMorePanel" class="sb-more-panel ${isMoreOpen ? "" : "hidden"}">
-        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "warehouse" || STATE.tab === "plugins" || STATE.tab === "channels" ? "on" : ""}" data-sb-action="switch-tab" data-tab="warehouse">
-          <span class="sb-ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m7.8 8.5-4.3-2.5M4.2 16.5l4.3-2.5"/></svg></span>
-          <span class="sb-name">上下文仓</span>
-        </button>
-        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles">
-          <span class="sb-ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
-          <span class="sb-name">项目档案</span>
-        </button>
-      </div>
+      ${primaryItems.map(it => {
+        const isActive = Array.isArray(it.activeTabs) ? it.activeTabs.includes(STATE.tab) : STATE.tab === it.tab;
+        return `
+          <button type="button" class="sb-item ${isActive ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
+            <span class="sb-ic">${it.ic}</span>
+            <span class="sb-name">${esc(it.label)}</span>
+          </button>`;
+      }).join("")}
     </nav>
 
     <div class="sb-proj-section">
@@ -1872,6 +1848,7 @@ function renderSidebar() {
         <div style="display:inline-flex;align-items:center;gap:4px;">
           ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
           ${hasMoreProjs && projExpanded ? `<button type="button" class="sb-proj-clear" data-sb-action="toggle-projects" title="收起全部项目">收起</button>` : ""}
+          <button type="button" class="sb-proj-link ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles" title="管理项目档案">档案 ›</button>
         </div>
       </div>
       <div class="sb-proj-list" role="list">

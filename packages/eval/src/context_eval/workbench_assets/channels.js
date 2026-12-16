@@ -5322,7 +5322,7 @@ async function loadWarehouse(forceRefresh, opts) {
     STATE.warehouse = whRes;
     if (chRes) STATE.channels = chRes;
   } catch (err) {
-    STATE.warehouseError = String((err && err.message) || err || "加载上下文仓失败");
+    STATE.warehouseError = String((err && err.message) || err || "加载数据源失败");
   } finally {
     STATE.warehouseLoading = false;
     if (STATE.tab === "warehouse") renderWarehouse();
@@ -5580,7 +5580,7 @@ function renderWarehouse() {
     el.innerHTML = `
       <div class="wh-page">
         <div class="empty md-surface-card">
-          <strong>上下文仓加载失败</strong>
+          <strong>数据源加载失败</strong>
           <div style="margin-top:6px;color:var(--muted);">${esc(STATE.warehouseError)}</div>
           <button type="button" class="md-btn md-btn--tonal md-btn--compact" style="margin-top:12px;" data-wh-action="retry">重试</button>
         </div>
@@ -5589,7 +5589,7 @@ function renderWarehouse() {
   }
   const wh = STATE.warehouse;
   if (!wh) {
-    el.innerHTML = `<div class="wh-page"><div class="empty md-surface-card">正在聚合本机上下文仓…</div></div>`;
+    el.innerHTML = `<div class="wh-page"><div class="empty md-surface-card">正在聚合本机数据源…</div></div>`;
     return;
   }
 
@@ -5755,7 +5755,7 @@ function renderWarehouse() {
     <div class="wh-page">
       <div class="wh-head">
         <div>
-          <h1 class="wh-h1">上下文仓</h1>
+          <h1 class="wh-h1">数据源</h1>
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
@@ -5772,7 +5772,7 @@ function renderWarehouse() {
         <div class="wh-sun-grid">
           <div class="wh-viz-col">
             <div class="wh-viz-box">
-              <svg viewBox="0 0 288 288" id="whSunburstSvg" aria-label="上下文仓双环旭日图">${guidesHtml}${petalsHtml}</svg>
+              <svg viewBox="0 0 288 288" id="whSunburstSvg" aria-label="数据源双环旭日图">${guidesHtml}${petalsHtml}</svg>
               <div class="wh-orb">
                 <div class="wh-orb-k" id="whOrbK">有效 Context</div>
                 <div class="wh-orb-v" id="whOrbV">${esc(_whFmtCount(effEvents))} 条</div>

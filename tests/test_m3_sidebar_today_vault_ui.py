@@ -190,26 +190,14 @@ setTimeout(() => {
   const cmdkAfter = doc.getElementById('cmdkModal')?.classList.contains('hidden');
   if (typeof w.closeCmdK === 'function') w.closeCmdK();
 
-  // More disclosure starts collapsed
-  const moreBtn0 = doc.querySelector('.sb-more-btn');
-  const moreExpanded0 = moreBtn0?.getAttribute('aria-expanded');
-  const morePanelHidden0 = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
-
-  // Click More -> expands with plugins, profiles & channels (zero counters/dots)
-  moreBtn0?.click();
-  const moreExpanded1 = doc.querySelector('.sb-more-btn')?.getAttribute('aria-expanded');
-  const morePanelHidden1 = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
-  const moreSubLabels = Array.from(doc.querySelectorAll('#sidebarMorePanel .sb-sub-item .sb-name')).map((el) => el.textContent.trim());
-
-  // Collapse manually, then navigate directly to a channel -> auto-expands
-  doc.querySelector('.sb-more-btn')?.click();
-  const collapsedAgain = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
-  w.switchTab('channels', 'browser');
-  const autoExpandedOnChannel = doc.querySelector('.sb-more-btn')?.getAttribute('aria-expanded');
-  const autoPanelHiddenOnChannel = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
-  // Clicking More while on channel still collapses cleanly
-  doc.querySelector('.sb-more-btn')?.click();
-  const manualCollapseOnChannel = doc.getElementById('sidebarMorePanel')?.classList.contains('hidden');
+  // No redundant "More" disclosure: 数据源 is primary nav and 项目档案 lives on the 项目 section header
+  const hasMoreBtn = Boolean(doc.querySelector('.sb-more-btn'));
+  const projArchiveBtn = doc.querySelector('.sb-proj-head [data-tab="profiles"]');
+  const projArchiveLabel = projArchiveBtn?.textContent?.trim() || '';
+  projArchiveBtn?.click();
+  const tabAfterArchive = w.eval('STATE').tab;
+  w.switchTab('warehouse');
+  const warehousePrimaryActive = Boolean(doc.querySelector('.sb-primary > .sb-item[data-tab="warehouse"]')?.classList.contains('on'));
 
   // Calm project list: clicking a project selects it & jumps to Memory Atlas
   const projItems = Array.from(doc.querySelectorAll('.sb-proj-item')).map((b) => b.dataset.project);
@@ -235,15 +223,10 @@ setTimeout(() => {
     greenDots,
     cmdkBefore,
     cmdkAfter,
-    moreExpanded0,
-    morePanelHidden0,
-    moreExpanded1,
-    morePanelHidden1,
-    moreSubLabels,
-    collapsedAgain,
-    autoExpandedOnChannel,
-    autoPanelHiddenOnChannel,
-    manualCollapseOnChannel,
+    hasMoreBtn,
+    projArchiveLabel,
+    tabAfterArchive,
+    warehousePrimaryActive,
     projItems,
     projSelected,
     tabAfterProj,
@@ -262,17 +245,15 @@ setTimeout(() => {
 """
     out = _run_jsdom_script(tmp_path, "sidebar", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert out["primaryTabs"] == ["today", "knowledge", "memory", "agents", "vault"]
-    assert out["primaryLabels"] == ["今天", "知识", "记忆全景", "接入 Agent", "加密资料库"]
+    assert out["primaryTabs"] == ["today", "knowledge", "memory", "warehouse", "agents", "vault"]
+    assert out["primaryLabels"] == ["今天", "知识", "记忆全景", "数据源", "接入 Agent", "加密资料库"]
     assert out["cntBadges"] == 0, "Sidebar must not display noisy numeric counter badges"
     assert out["greenDots"] == 0, "Sidebar must not display noisy green indicator dots"
     assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
-    assert out["moreExpanded0"] == "false" and out["morePanelHidden0"] is True
-    assert out["moreExpanded1"] == "true" and out["morePanelHidden1"] is False
-    assert out["moreSubLabels"] == ["上下文仓", "项目档案"]
-    assert out["collapsedAgain"] is True
-    assert out["autoExpandedOnChannel"] == "true" and out["autoPanelHiddenOnChannel"] is False
-    assert out["manualCollapseOnChannel"] is True
+    assert out["hasMoreBtn"] is False
+    assert "档案" in out["projArchiveLabel"]
+    assert out["tabAfterArchive"] == "profiles"
+    assert out["warehousePrimaryActive"] is True
     assert out["projItems"] == ["alpha-core", "beta-docs"]
     assert out["projSelected"] == "alpha-core"
     assert out["tabAfterProj"] == "memory"
