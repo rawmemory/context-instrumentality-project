@@ -119,6 +119,12 @@ const STATE = {
   showChatImportMenu: false,
   showImDetailMore: false,
   showImFilterMenu: false,
+  showAiProviderMenu: false,
+  showAiPrivacyMenu: false,
+  showAiDetailMore: false,
+  showRawFilterMenu: false,
+  showCalPrivacyMenu: false,
+  openCalRowMenuId: null,
   editingImProjectSessionId: null,
   imProjectDraft: "",
   sessionFilter: "all",
@@ -757,6 +763,9 @@ document.addEventListener("click", (ev) => {
       STATE.rawStreamSelectedId = eid;
       STATE.rawJumpFocusEventId = null;
       STATE.showChatConfig = false;
+      STATE.showVoiceMoreMenu = false;
+      STATE.showRawFilterMenu = false;
+      STATE.openCalRowMenuId = null;
       if (typeof renderChannels === "function") renderChannels();
     }
   } else if (act === "copy-raw-body") {
@@ -1297,6 +1306,12 @@ function switchTab(name, channelSource) {
     STATE.showImDetailMore = false;
     STATE.showImFilterMenu = false;
     STATE.showVoiceMoreMenu = false;
+    STATE.showAiProviderMenu = false;
+    STATE.showAiPrivacyMenu = false;
+    STATE.showAiDetailMore = false;
+    STATE.showRawFilterMenu = false;
+    STATE.showCalPrivacyMenu = false;
+    STATE.openCalRowMenuId = null;
     STATE.editingImProjectSessionId = null;
     STATE.imProjectDraft = "";
   }

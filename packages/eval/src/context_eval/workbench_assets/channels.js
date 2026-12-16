@@ -134,11 +134,23 @@ function _closeAllChannelPopovers() {
     || STATE.showVoiceMoreMenu
     || STATE.showImDetailMore
     || STATE.showImFilterMenu
+    || STATE.showAiProviderMenu
+    || STATE.showAiPrivacyMenu
+    || STATE.showAiDetailMore
+    || STATE.showRawFilterMenu
+    || STATE.showCalPrivacyMenu
+    || STATE.openCalRowMenuId
   );
   STATE.showChatImportMenu = false;
   STATE.showVoiceMoreMenu = false;
   STATE.showImDetailMore = false;
   STATE.showImFilterMenu = false;
+  STATE.showAiProviderMenu = false;
+  STATE.showAiPrivacyMenu = false;
+  STATE.showAiDetailMore = false;
+  STATE.showRawFilterMenu = false;
+  STATE.showCalPrivacyMenu = false;
+  STATE.openCalRowMenuId = null;
   return hadOpen;
 }
 
@@ -766,7 +778,12 @@ function renderPluginSettingsDrawer(pluginCh) {
 
 function _cleanDisplayTitle(raw) {
   const rawStr = String(raw || "").trim();
-  let cleaned = rawStr.replace(/`+/g, "").replace(/\s+/g, " ").trim();
+  let cleaned = rawStr
+    .replace(/`+/g, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*\*/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!cleaned) return "未命名对话";
   const looksSliced = rawStr.length >= 90 && !/[.!?。！？…]$/.test(cleaned);
   if (looksSliced) {
@@ -798,12 +815,15 @@ function _bindChannelsEvents(host) {
     if (act === "sync-first-party") {
       triggerFirstPartyChannelSync(btn.dataset.collector || "", btn.dataset.source || "", btn);
     } else if (act === "open-config") {
+      _closeAllChannelPopovers();
       STATE.showChatConfig = true;
       renderChannels();
     } else if (act === "close-config") {
+      _closeAllChannelPopovers();
       STATE.showChatConfig = false;
       renderChannels();
     } else if (act === "toggle-config") {
+      _closeAllChannelPopovers();
       STATE.showChatConfig = !STATE.showChatConfig;
       renderChannels();
     } else if (act === "reload-all") {
@@ -819,53 +839,101 @@ function _bindChannelsEvents(host) {
     } else if (act === "set-raw-kind") {
       setRawStreamKind(btn.dataset.source || "", btn.dataset.kind || "all");
     } else if (act === "set-raw-privacy") {
-      setRawStreamPrivacy(btn.dataset.source || "", btn.dataset.privacy || "all");
+      setRawStreamPrivacy(btn.dataset.source || "", btn.dataset.privacy || btn.dataset.filter || "all");
+    } else if (act === "toggle-raw-filter-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showRawFilterMenu;
+      _closeAllChannelPopovers();
+      STATE.showRawFilterMenu = next;
+      renderChannels();
+    } else if (act === "toggle-cal-privacy-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showCalPrivacyMenu;
+      _closeAllChannelPopovers();
+      STATE.showCalPrivacyMenu = next;
+      renderChannels();
+    } else if (act === "toggle-cal-row-more") {
+      ev.stopPropagation();
+      const eid = btn.dataset.eventId || "";
+      const next = STATE.openCalRowMenuId === eid ? null : eid;
+      _closeAllChannelPopovers();
+      STATE.openCalRowMenuId = next;
+      renderChannels();
     } else if (act === "set-raw-sub") {
       setRawStreamSub(btn.dataset.source || "", btn.dataset.sub || "all");
     } else if (act === "toggle-raw-expanded") {
       toggleRawExpanded(btn.dataset.eventId || "");
     } else if (act === "promote-raw") {
-      STATE.showVoiceMoreMenu = false;
+      if (_closeAllChannelPopovers()) renderChannels();
       promoteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
     } else if (act === "toggle-raw-privacy") {
       toggleRawEventPrivacy(btn.dataset.eventId || "", btn.dataset.tier || "local_only", btn.dataset.source || "", btn);
     } else if (act === "delete-raw") {
-      STATE.showVoiceMoreMenu = false;
+      if (_closeAllChannelPopovers()) renderChannels();
       deleteRawStreamEvent(btn.dataset.eventId || "", btn.dataset.source || "");
     } else if (act === "promote-ai-turn") {
       promoteAIChatTurn(btn.dataset.turnId || "");
     } else if (act === "open-ai-knowledge") {
       if (typeof openKnowledgeForSession === "function") openKnowledgeForSession(btn.dataset.sessionId || "");
     } else if (act === "set-ai-privacy") {
-      setAIPrivacyFilter(btn.dataset.privacy || "all");
+      setAIPrivacyFilter(btn.dataset.privacy || btn.dataset.filter || "all");
+    } else if (act === "toggle-ai-provider-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showAiProviderMenu;
+      _closeAllChannelPopovers();
+      STATE.showAiProviderMenu = next;
+      renderChannels();
+    } else if (act === "toggle-ai-privacy-menu") {
+      ev.stopPropagation();
+      const next = !STATE.showAiPrivacyMenu;
+      _closeAllChannelPopovers();
+      STATE.showAiPrivacyMenu = next;
+      renderChannels();
+    } else if (act === "toggle-ai-detail-more") {
+      ev.stopPropagation();
+      const next = !STATE.showAiDetailMore;
+      _closeAllChannelPopovers();
+      STATE.showAiDetailMore = next;
+      renderChannels();
     } else if (act === "pick-voice-upload") {
       document.getElementById("voiceQuickUploadInput")?.click();
     } else if (act === "pick-voice-settings-upload") {
       document.getElementById("voiceFileUpload")?.click();
     } else if (act === "toggle-voice-more") {
       ev.stopPropagation();
-      STATE.showVoiceMoreMenu = !STATE.showVoiceMoreMenu;
+      const next = !STATE.showVoiceMoreMenu;
+      _closeAllChannelPopovers();
+      STATE.showVoiceMoreMenu = next;
       renderChannels();
     } else if (act === "verify-voice-quick") {
-      STATE.showVoiceMoreMenu = false;
+      if (_closeAllChannelPopovers()) renderChannels();
       verifyVoiceTranscript(btn.dataset.eventId || "", { verified: true });
     } else if (act === "unverify-voice") {
-      STATE.showVoiceMoreMenu = false;
+      if (_closeAllChannelPopovers()) renderChannels();
       verifyVoiceTranscript(btn.dataset.eventId || "", { verified: false });
     } else if (act === "toggle-voice-edit") {
-      STATE.showVoiceMoreMenu = false;
+      _closeAllChannelPopovers();
       const evId = btn.dataset.eventId || "";
       if (STATE.voiceEditingId === evId) {
         STATE.voiceEditingId = null;
         STATE.voiceEditDraft = "";
+        renderChannels();
       } else {
         const items = ((STATE.rawStreamData || {}).items || []);
         const found = items.find(x => x.id === evId);
         const fullCache = STATE.rawFullTextCache || {};
         STATE.voiceEditingId = evId;
         STATE.voiceEditDraft = fullCache[evId] !== undefined ? String(fullCache[evId]) : String((found && found.body_text) || "");
+        renderChannels();
+        if (found && found.body_truncated && fullCache[evId] === undefined) {
+          loadRawEventFullText(evId).then((fullText) => {
+            if (fullText && STATE.voiceEditingId === evId) {
+              STATE.voiceEditDraft = fullText;
+              renderChannels();
+            }
+          });
+        }
       }
-      renderChannels();
     } else if (act === "cancel-voice-edit") {
       STATE.voiceEditingId = null;
       STATE.voiceEditDraft = "";
@@ -2303,6 +2371,7 @@ async function openAIChatSession(sessionId, silent, focusEventId = "") {
     STATE.aiSessionTotalTurns = 0;
   }
   STATE.showChatConfig = false;
+  STATE.showAiDetailMore = false;
   if (!silent) {
     STATE.aiSessionLoading = true;
     renderChannels();
@@ -2324,18 +2393,23 @@ async function openAIChatSession(sessionId, silent, focusEventId = "") {
 }
 
 function setAIProviderFilter(prov) {
+  const closed = _closeAllChannelPopovers();
   STATE.aiProviderFilter = prov;
   STATE.aiJumpFocusEventId = null;
+  if (closed) renderChannels();
   loadAIChatSessions();
 }
 
 function setAIPrivacyFilter(priv) {
+  const closed = _closeAllChannelPopovers();
   STATE.aiPrivacyFilter = priv;
   STATE.aiJumpFocusEventId = null;
+  if (closed) renderChannels();
   loadAIChatSessions();
 }
 
 function clearAIChatFilters() {
+  _closeAllChannelPopovers();
   clearTimeout(_aiQTimer);
   STATE.aiQuery = "";
   STATE.aiProviderFilter = "all";
@@ -2348,6 +2422,7 @@ let _aiQTimer = null;
 function setAIQuery(val) {
   STATE.aiQuery = String(val || "");
   STATE.aiJumpFocusEventId = null;
+  if (_closeAllChannelPopovers()) renderChannels();
   clearTimeout(_aiQTimer);
   _aiQTimer = setTimeout(() => loadAIChatSessions(), 200);
 }
@@ -2365,6 +2440,10 @@ async function toggleAIChatSessionPrivacy(sessionId, nextTier) {
 }
 
 function copyAIChatThreadForAgent(title) {
+  if (STATE.showAiDetailMore) {
+    STATE.showAiDetailMore = false;
+    renderChannels();
+  }
   if (STATE.aiSessionLoading) { showToast("对话仍在加载中，请稍候"); return; }
   const turns = STATE.aiSessionTurns || [];
   if (!turns.length) { showToast("当前会话暂无内容"); return; }
@@ -2518,20 +2597,26 @@ function toggleRawExpanded(id) {
 }
 
 function setRawStreamPrivacy(source, p) {
+  const closed = _closeAllChannelPopovers();
   STATE.rawStreamPrivacy = p;
   STATE.rawJumpFocusEventId = null;
+  if (closed) renderChannels();
   loadSourceRawStream(source);
 }
 
 function setRawStreamKind(source, k) {
+  const closed = _closeAllChannelPopovers();
   STATE.rawStreamKind = k;
   STATE.rawJumpFocusEventId = null;
+  if (closed) renderChannels();
   loadSourceRawStream(source);
 }
 
 function setRawStreamSub(source, s) {
+  const closed = _closeAllChannelPopovers();
   STATE.rawStreamSub = s;
   STATE.rawJumpFocusEventId = null;
+  if (closed) renderChannels();
   loadSourceRawStream(source);
 }
 
@@ -2582,6 +2667,7 @@ let _rawQTimer = null;
 function setRawStreamQuery(source, val) {
   STATE.rawStreamQuery = String(val || "");
   STATE.rawJumpFocusEventId = null;
+  if (_closeAllChannelPopovers()) renderChannels();
   clearTimeout(_rawQTimer);
   _rawQTimer = setTimeout(() => loadSourceRawStream(source), 180);
 }
@@ -2818,6 +2904,10 @@ async function copyRawStreamEventForAgent(eventId) {
 }
 
 async function copyRawStreamBodyOnly(eventId) {
+  if (STATE.showVoiceMoreMenu) {
+    STATE.showVoiceMoreMenu = false;
+    renderChannels();
+  }
   const items = ((STATE.rawStreamData || {}).items || []);
   const it = items.find(x => x.id === eventId);
   if (!it) return;
@@ -3531,10 +3621,186 @@ function renderBrowserWorkspace(ch) {
   `;
 }
 
+const _AI_TOOL_LINE_RE = /^\[(tool_call|tool_use|tool_result|function_call|function_response|thought|thinking)(?::\s*([^\]]+)|\s+\(([^)]+)\))?\](?:$|\s+(.*))$/i;
+
+function _parseAiTurnSegments(rawText) {
+  const lines = String(rawText || "").split("\n");
+  const segs = [];
+  let proseBuf = [];
+  let toolBuf = [];
+  let activeTool = null;
+  let sawBlankSinceTool = false;
+  let inFence = null;
+
+  const flushProse = () => {
+    const joined = proseBuf.join("\n").trim();
+    if (joined) segs.push({ type: "prose", text: joined });
+    proseBuf = [];
+  };
+  const flushTools = () => {
+    if (activeTool) {
+      toolBuf.push(activeTool);
+      activeTool = null;
+    }
+    if (toolBuf.length) {
+      segs.push({ type: "tools", items: toolBuf });
+      toolBuf = [];
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const continuingToolResult = Boolean(activeTool && !sawBlankSinceTool && activeTool.isResult && trimmed && !trimmed.match(_AI_TOOL_LINE_RE));
+    const fenceMatch = continuingToolResult ? null : trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const fChar = fenceMatch[1][0];
+      const fLen = fenceMatch[1].length;
+      const fRest = (fenceMatch[2] || "").trim();
+      if (!inFence) {
+        if (!(fChar === "`" && fRest.includes("`"))) {
+          flushTools();
+          sawBlankSinceTool = false;
+          inFence = { char: fChar, len: fLen };
+          proseBuf.push(line);
+          continue;
+        }
+      } else if (fChar === inFence.char && fLen >= inFence.len && !fRest) {
+        inFence = null;
+        proseBuf.push(line);
+        continue;
+      }
+    }
+    if (inFence) {
+      proseBuf.push(line);
+      continue;
+    }
+    if (!trimmed) {
+      if (activeTool) {
+        toolBuf.push(activeTool);
+        activeTool = null;
+        sawBlankSinceTool = true;
+      } else if (proseBuf.length) {
+        proseBuf.push("");
+      }
+      continue;
+    }
+    const m = trimmed.match(_AI_TOOL_LINE_RE);
+    if (m) {
+      flushProse();
+      if (activeTool) toolBuf.push(activeTool);
+      const kind = (m[1] || "tool").toLowerCase();
+      const rawName = (m[2] || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      activeTool = {
+        kind,
+        isResult: kind === "tool_result" || kind === "function_response",
+        name: rawName,
+        lines: [trimmed],
+      };
+      sawBlankSinceTool = false;
+      continue;
+    }
+    if (activeTool && !sawBlankSinceTool && (activeTool.isResult || /^\s+/.test(line) || /^[\{\}\[\]"]/.test(trimmed))) {
+      activeTool.lines.push(line);
+      continue;
+    }
+    flushTools();
+    sawBlankSinceTool = false;
+    proseBuf.push(line);
+  }
+  flushTools();
+  flushProse();
+  return segs;
+}
+
+function _formatAiToolSummary(items) {
+  const list = items || [];
+  const names = [];
+  const seen = new Set();
+  for (const it of list) {
+    const n = String(it && it.name || "").trim();
+    if (n && !seen.has(n)) {
+      seen.add(n);
+      names.push(n);
+    }
+  }
+  const stepText = `${fmtNum(list.length)} 步`;
+  if (!names.length) return `工具调用过程 · ${stepText}`;
+  const preview = names.length <= 3 ? names.join(", ") : `${names.slice(0, 2).join(", ")} 等 ${names.length} 个工具`;
+  return `工具调用 · ${stepText}（${preview}）`;
+}
+
+function _renderAiTurnBodyHtml(fullBody, opts) {
+  const segs = _parseAiTurnSegments(fullBody);
+  const openAttr = opts && opts.openTools ? " open" : "";
+  if (!segs.length) return `<div class="md-prose">${renderSafeMarkdown(fullBody)}</div>`;
+  return segs.map(seg => {
+    if (seg.type === "tools") {
+      return `
+        <details class="ch-tool-fold"${openAttr}>
+          <summary class="ch-tool-fold-sum">
+            <span class="ch-tool-fold-chev" aria-hidden="true">▸</span>
+            <span class="ch-tool-fold-lbl">${esc(_formatAiToolSummary(seg.items))}</span>
+          </summary>
+          <div class="ch-tool-fold-body">
+            ${seg.items.map(it => `<pre class="ch-tool-item">${esc(it.lines.join("\n"))}</pre>`).join("")}
+          </div>
+        </details>`;
+    }
+    return `<div class="md-prose">${renderSafeMarkdown(seg.text)}</div>`;
+  }).join("");
+}
+
+function _groupVoiceSpansIntoParagraphs(spans) {
+  const out = [];
+  let cur = null;
+  const isCjkChar = (ch) => /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch || "");
+  const safeSec = (v, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  };
+  for (const sp of (spans || [])) {
+    const txt = String((sp && sp.text) || "").replace(/\s+/g, " ").trim();
+    if (!txt) continue;
+    const prevEnd = cur ? cur.end : 0;
+    const start = safeSec(sp.start ?? sp.start_s, prevEnd);
+    const end = Math.max(start, safeSec(sp.end ?? sp.end_s, start));
+    const speaker = sp.speaker_slot !== undefined && sp.speaker_slot !== null ? String(sp.speaker_slot) : "";
+    if (!cur) {
+      cur = { start, end, text: txt, count: 1, speaker };
+      continue;
+    }
+    const gap = start - cur.end;
+    const speakerChanged = Boolean(speaker && cur.speaker && speaker !== cur.speaker);
+    const endedSentence = /[。！？.!?…]$/.test(cur.text);
+    const shouldSplit = (
+      speakerChanged
+      || gap >= 4.0
+      || (cur.text.length >= 140 && endedSentence)
+      || cur.text.length >= 260
+      || cur.count >= 6
+    );
+    if (shouldSplit) {
+      out.push(cur);
+      cur = { start, end, text: txt, count: 1, speaker };
+    } else {
+      const lastCh = cur.text.slice(-1);
+      const firstCh = txt.slice(0, 1);
+      const joiner = (isCjkChar(lastCh) || isCjkChar(firstCh)) ? "" : " ";
+      cur.text = cur.text + joiner + txt;
+      cur.end = Math.max(cur.end, end);
+      cur.count += 1;
+      if (!cur.speaker && speaker) cur.speaker = speaker;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 function renderAIChatWorkspace(ch) {
   const sData = STATE.aiSessionsData || { total_sessions: 0, total_turns: (ch.counts || {}).total || 0, by_provider: {}, sessions: [] };
   const sessions = sData.sessions || [];
   const byProv = sData.by_provider || {};
+  const provEntries = Object.entries(byProv);
   const cur = sessions.find(s => s.session_id === STATE.aiSelectedSessionId) || sessions[0] || null;
   const turns = cur && cur.session_id === STATE.aiSelectedSessionId ? (STATE.aiSessionTurns || []) : [];
 
@@ -3547,59 +3813,118 @@ function renderAIChatWorkspace(ch) {
     const nextTier = isAllow ? "local_only" : "shareable";
     const fullCache = STATE.rawFullTextCache || {};
     const fullLoading = STATE.rawFullTextLoading || {};
-    rightHtml = `
-      <div class="detail-head">
-        <div style="min-width:0;flex:1 1 220px;">
-          <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-            <span class="kind-pill violet">${esc(_providerDisplayName(cur.provider || "AI"))}</span>
-            <span style="overflow-wrap:anywhere;word-break:normal;">${esc(_cleanDisplayTitle(cur.title))}</span>
-            ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
-            ${isMixed ? `<span class="chip amber">混合边界（已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}）</span>` : ""}
+    const cleanTitle = _cleanDisplayTitle(cur.title);
+
+    const renderSingleTurnArticle = (t, idx, opts) => {
+      const isUser = t.role === "user";
+      const tIsLocal = t.privacy_tier === "local_only";
+      const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
+      const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
+      const isJumpFocus = Boolean(STATE.aiJumpFocusEventId && t.id === STATE.aiJumpFocusEventId);
+      const hasLoadedFull = fullCache[t.id] !== undefined;
+      const bodyHtml = opts && opts.rawTool
+        ? `<div class="md-prose">${renderSafeMarkdown(fullBody)}</div>`
+        : _renderAiTurnBodyHtml(fullBody, { openTools: isJumpFocus || hasLoadedFull });
+      return `
+        <article class="ai-turn ch-hover-row ${isUser ? "user" : "assistant"} ${isJumpFocus ? "is-jump-focus" : ""}" data-turn-id="${esc(t.id)}">
+          <div class="ai-turn-head">
+            <span class="ai-turn-who">
+              <span>${isUser ? "我" : esc(_providerDisplayName(t.provider || cur.provider || "AI"))}</span>
+              <span class="mono" style="font-weight:400;color:var(--muted);">#${Number(t.turn_index ?? idx) + 1}</span>
+              <span class="mono" style="font-weight:400;color:var(--muted);">${esc(fmtTimeShort(t.t_start))}</span>
+              ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
+              ${_renderDerivedMemoryBadge(t, { compact: true })}
+            </span>
+            <div class="ch-turn-r">
+              ${needsFull ? `<button type="button" class="ch-ghost-btn" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
+              <span class="ch-hover-acts">
+                <button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-ai-turn" data-turn-id="${esc(t.id)}">存为记忆</button>
+                <button type="button" class="ch-ghost-btn" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
+              </span>
+            </div>
           </div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:3px;">
-            共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问） · 最近活跃 ${esc(fmtTimeShort(cur.last_t_start))} · ${isMixed ? "部分消息已放行给 Agent" : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}
+          ${bodyHtml}
+        </article>`;
+    };
+
+    const threadBlocks = [];
+    let pendingToolTurns = [];
+    const flushToolTurnGroup = () => {
+      if (!pendingToolTurns.length) return;
+      const allToolItems = [];
+      pendingToolTurns.forEach(({ segs }) => {
+        segs.forEach(s => {
+          if (s.type === "tools") allToolItems.push(...s.items);
+        });
+      });
+      const sumLbl = _formatAiToolSummary(allToolItems.length ? allToolItems : pendingToolTurns.map(() => ({ name: "" })));
+      threadBlocks.push(`
+        <details class="ch-tool-fold ch-tool-fold--turns">
+          <summary class="ch-tool-fold-sum">
+            <span class="ch-tool-fold-chev" aria-hidden="true">▸</span>
+            <span class="ch-tool-fold-lbl">${esc(sumLbl)}</span>
+            <span class="ch-tool-fold-cnt mono">${pendingToolTurns.length} 条工具记录</span>
+          </summary>
+          <div class="ch-tool-fold-turns">
+            ${pendingToolTurns.map(({ turn, idx }) => renderSingleTurnArticle(turn, idx, { rawTool: true })).join("")}
+          </div>
+        </details>`);
+      pendingToolTurns = [];
+    };
+
+    turns.forEach((t, idx) => {
+      const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
+      const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
+      const isJumpFocus = Boolean(STATE.aiJumpFocusEventId && t.id === STATE.aiJumpFocusEventId);
+      const hasDerived = Number(t.derived_count || 0) > 0;
+      const hasLoadedFull = fullCache[t.id] !== undefined;
+      const segs = _parseAiTurnSegments(fullBody);
+      const isToolOnlyTurn = segs.length > 0 && segs.every(s => s.type === "tools") && !isJumpFocus && !hasDerived && !needsFull && !hasLoadedFull;
+      if (isToolOnlyTurn) {
+        pendingToolTurns.push({ turn: t, idx, segs });
+      } else {
+        flushToolTurnGroup();
+        threadBlocks.push(renderSingleTurnArticle(t, idx));
+      }
+    });
+    flushToolTurnGroup();
+
+    rightHtml = `
+      <div class="detail-head ch-dhead">
+        <div class="ch-dhead-l">
+          <div class="ch-dhead-title">
+            <span class="kind-pill violet">${esc(_providerDisplayName(cur.provider || "AI"))}</span>
+            <span class="ch-dhead-title-txt" title="${esc(cleanTitle)}">${esc(cleanTitle)}</span>
+            ${cur.project ? `<span class="chip accent">${esc(cur.project)}</span>` : ""}
+            ${isMixed ? `<span class="chip amber">混合边界</span>` : ""}
+          </div>
+          <div class="ch-dhead-sub">
+            <span>共 ${fmtNum(cur.turn_count)} 条消息（${fmtNum(cur.user_turns)} 次提问）</span>
+            <span>·</span>
+            <span>最近 ${esc(fmtTimeShort(cur.last_t_start))}</span>
+            <span>·</span>
+            <span>${isMixed ? `已放行 ${fmtNum(cur.shareable_count || 0)} / 仅本机 ${fmtNum(cur.local_only_count || 0)}` : (isAllow ? "已对 Agent 生效" : "仅本机私密隔离")}</span>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:0 1 auto;max-width:100%;min-width:0;justify-content:flex-end;">
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-ai-knowledge" data-session-id="${esc(cur.session_id)}">生成知识图卡</button>
-          <button type="button" class="md-btn md-btn--outlined md-btn--compact" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cur.title)}">${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</button>
-          <label class="md-switch-wrap">
-            <span>${isMixed ? "混合（点开关统一权限）" : (isAllow ? "整会话放行" : "仅本机")}</span>
+        <div class="ch-dhead-r">
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="open-ai-knowledge" data-session-id="${esc(cur.session_id)}">知识图卡</button>
+          <label class="md-switch-wrap" title="${isMixed ? "混合边界（点开关统一整会话权限）" : (isAllow ? "整会话已放行给 Agent" : "仅本机私密隔离")}">
+            <span>${isMixed ? "混合" : (isAllow ? "已放行" : "仅本机")}</span>
             <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-action="toggle-ai-session-privacy" data-session-id="${esc(cur.session_id)}" data-tier="${nextTier}"></button>
           </label>
+          <div class="pop-wrap">
+            <button type="button" class="ch-icon-btn ${STATE.showAiDetailMore ? "is-active" : ""}" data-ch-action="toggle-ai-detail-more" aria-haspopup="menu" aria-expanded="${STATE.showAiDetailMore ? "true" : "false"}" aria-label="会话更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
+            <div class="pop-menu ${STATE.showAiDetailMore ? "" : "hidden"}" role="menu" style="right:0;min-width:168px;">
+              <button type="button" role="menuitem" class="pop-item" ${STATE.aiSessionLoading ? "disabled" : ""} data-action="copy-ai-thread" data-title="${esc(cleanTitle)}"><span>${STATE.aiSessionLoading ? "加载中…" : "复制对话给 Agent"}</span></button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="detail-scroll">
         ${STATE.aiSessionLoading && !turns.length
           ? `<div class="empty">加载对话上下文中…</div>`
           : (turns.length
-              ? `<div class="ai-thread">
-                  ${turns.map((t, idx) => {
-                    const isUser = t.role === "user";
-                    const tIsLocal = t.privacy_tier === "local_only";
-                    const fullBody = fullCache[t.id] !== undefined ? fullCache[t.id] : (t.body_text || "");
-                    const needsFull = Boolean(t.body_truncated && fullCache[t.id] === undefined);
-                    const isJumpFocus = Boolean(STATE.aiJumpFocusEventId && t.id === STATE.aiJumpFocusEventId);
-                    return `
-                      <article class="ai-turn ${isUser ? "user" : "assistant"} ${isJumpFocus ? "is-jump-focus" : ""}" data-turn-id="${esc(t.id)}">
-                        <div class="ai-turn-head">
-                          <span class="ai-turn-who">
-                            <span>${isUser ? "我" : esc(_providerDisplayName(t.provider || cur.provider || "AI"))}</span>
-                            <span class="mono" style="font-weight:400;color:var(--muted);">#${Number(t.turn_index ?? idx) + 1}</span>
-                            <span class="mono" style="font-weight:400;color:var(--muted);">${esc(fmtTimeShort(t.t_start))}</span>
-                            ${isMixed ? `<span class="chip ${tIsLocal ? "amber" : "ok"}" style="height:17px;font-size:10px;padding:0 5px;">${tIsLocal ? "仅本机" : "已放行"}</span>` : ""}
-                          </span>
-                          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-                            ${_renderDerivedMemoryBadge(t)}
-                            ${needsFull ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(t.id)}">${fullLoading[t.id] ? "加载中…" : `完整原文 (${fmtCompact(t.body_char_len || 0)} 字)`}</button>` : ""}
-                            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="promote-ai-turn" data-turn-id="${esc(t.id)}">存为记忆</button>
-                            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-ai-turn" data-turn-id="${esc(t.id)}">复制</button>
-                          </div>
-                        </div>
-                        <div class="md-prose">${renderSafeMarkdown(fullBody)}</div>
-                      </article>`;
-                  }).join("")}
-                </div>`
+              ? `<div class="ai-thread">${threadBlocks.join("")}</div>`
               : `<div class="empty">该会话暂无可展示的对话消息</div>`)}
       </div>
     `;
@@ -3612,32 +3937,55 @@ function renderAIChatWorkspace(ch) {
       : `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>AI 对话历史已就绪</strong>点击「同步」自动扫描本机 AI 编码助手对话并按会话分组归档。<div style="margin-top:14px;">${_buildSyncButtonHtml(ch, "立即扫描对话", "tonal")}</div></div></div>`;
   }
 
+  const aiPrivacyPopHtml = _renderChannelPrivacyFilterPopover({
+    filter: STATE.aiPrivacyFilter || "all",
+    counts: { all: sData.total_sessions || sessions.length },
+    showCounts: false,
+    isOpen: Boolean(STATE.showAiPrivacyMenu),
+    toggleAction: "toggle-ai-privacy-menu",
+    selectAction: "set-ai-privacy",
+  });
+  const activeProvLabel = STATE.aiProviderFilter && STATE.aiProviderFilter !== "all"
+    ? _providerDisplayName(STATE.aiProviderFilter)
+    : "全部工具";
+  const aiProviderPopHtml = provEntries.length > 1 ? `
+    <div class="pop-wrap">
+      <button type="button" class="ch-filter-btn ${STATE.aiProviderFilter && STATE.aiProviderFilter !== "all" ? "is-filtered" : ""}" data-ch-action="toggle-ai-provider-menu" aria-haspopup="menu" aria-expanded="${STATE.showAiProviderMenu ? "true" : "false"}" aria-label="按 AI 工具筛选：${esc(activeProvLabel)}"><span>${esc(activeProvLabel)}</span>${_CH_SVG.chevDown}</button>
+      ${STATE.showAiProviderMenu ? `
+        <div class="pop-menu ch-filter-pop ch-filter-pop--left" role="menu">
+          <button type="button" role="menuitemradio" aria-checked="${STATE.aiProviderFilter === "all" ? "true" : "false"}" class="pop-item ${STATE.aiProviderFilter === "all" ? "is-selected" : ""}" data-action="filter-ai-provider" data-provider="all"><span>全部工具</span><span class="pop-item-sub mono">${fmtCompact(sData.total_sessions || sessions.length)}</span></button>
+          ${provEntries.map(([p, cnt]) => `<button type="button" role="menuitemradio" aria-checked="${STATE.aiProviderFilter === p ? "true" : "false"}" class="pop-item ${STATE.aiProviderFilter === p ? "is-selected" : ""}" data-action="filter-ai-provider" data-provider="${esc(p)}"><span>${esc(_providerDisplayName(p))}</span><span class="pop-item-sub mono">${fmtCompact(cnt)}</span></button>`).join("")}
+        </div>` : ""}
+    </div>` : "";
+
   return `
     <div class="split-pane">
       <div class="mid-col">
-        <div class="mid-head mid-head--compact">
-          <div class="mid-head-top">
-            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+        <div class="mid-head mid-head--compact ch-rail-head">
+          <div class="ch-rail-top">
+            <div class="ch-rail-title">
               <span class="mid-title">AI 对话</span>
-              <span class="origin-badge first-party">官方</span>
+              <span class="ch-rail-cnt mono">${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</span>
             </div>
-            <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              <button type="button" class="md-btn ${STATE.showChatConfig ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-config">设置</button>
+            <div class="ch-rail-acts">
+              <button type="button" class="ch-icon-btn ${STATE.showChatConfig ? "is-active" : ""}" data-ch-action="toggle-config" aria-label="AI 对话设置" title="AI 对话设置">${_CH_SVG.gear}</button>
               ${_buildSyncButtonHtml(ch)}
             </div>
           </div>
-          <input id="aiChatSearchInput" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.aiQuery || "")}" placeholder="搜索会话标题、项目或内容…" />
-          <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "all" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="all">全部 ${STATE.aiSessionLoading && !sData.total_sessions && !sessions.length ? "…" : fmtCompact(sData.total_sessions || sessions.length)}</button>
-            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "shareable" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="shareable">已放行</button>
-            <button type="button" class="md-seg-btn ${STATE.aiPrivacyFilter === "local_only" ? "on" : ""}" data-ch-action="set-ai-privacy" data-privacy="local_only">仅本机</button>
-          </div>
-          ${Object.keys(byProv).length > 1 ? `
-            <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button type="button" class="md-chip ${STATE.aiProviderFilter === "all" ? "on" : ""}" data-action="filter-ai-provider" data-provider="all">全部工具</button>
-              ${Object.entries(byProv).map(([p, cnt]) => `<button type="button" class="md-chip ${STATE.aiProviderFilter === p ? "on" : ""}" data-action="filter-ai-provider" data-provider="${esc(p)}">${esc(_providerDisplayName(p))} ${fmtCompact(cnt)}</button>`).join("")}
-            </div>
-          ` : ""}
+          ${provEntries.length > 1
+            ? `
+              <div class="ch-search-row">
+                <input id="aiChatSearchInput" type="text" value="${esc(STATE.aiQuery || "")}" placeholder="搜索会话标题、项目或内容…" />
+              </div>
+              <div class="ch-filter-row">
+                ${aiProviderPopHtml}
+                ${aiPrivacyPopHtml}
+              </div>`
+            : `
+              <div class="ch-search-row">
+                <input id="aiChatSearchInput" type="text" value="${esc(STATE.aiQuery || "")}" placeholder="搜索会话标题、项目或内容…" />
+                ${aiPrivacyPopHtml}
+              </div>`}
         </div>
         <div class="mid-scroll">
           ${STATE.aiSessionLoading && !sessions.length
@@ -3647,15 +3995,16 @@ function renderAIChatWorkspace(ch) {
                     const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig;
                     const isMixed = s.privacy_state === "mixed" || ((s.shareable_count || 0) > 0 && (s.local_only_count || 0) > 0);
                     const isAllow = s.privacy_tier !== "local_only";
+                    const rowTitle = _cleanDisplayTitle(s.title);
                     return `
-                      <button type="button" class="mid-item ${on ? "on" : ""}" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
-                        <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(_cleanDisplayTitle(s.title))}">${esc(_cleanDisplayTitle(s.title))}</span>
+                      <button type="button" class="mid-item ch-mid-row ${on ? "on" : ""}" data-action="open-ai-session" data-session-id="${esc(s.session_id)}">
+                        <div class="ch-mid-row-top">
+                          <span class="ch-mid-title" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
                           <span class="dot ${isMixed ? "amber" : (isAllow ? "ok" : "amber")}" title="${isMixed ? "混合隐私边界" : (isAllow ? "已放行 Agent" : "仅本机私密")}"></span>
                         </div>
-                        <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word;width:100%;">${esc(s.preview)}</div>
-                        <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
-                          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮${isMixed ? " · 混合" : ""}</span>
+                        <div class="ch-mid-preview">${esc(_cleanInlineDisplayText(s.preview || ""))}</div>
+                        <div class="ch-mid-foot">
+                          <span class="ch-mid-foot-l">${esc(_providerDisplayName(s.provider))}${s.project ? ` · ${esc(s.project)}` : ""} · ${fmtNum(s.turn_count)} 轮${isMixed ? " · 混合" : ""}</span>
                           <span class="mono" style="flex:none;">${esc(fmtTimeShort(s.last_t_start))}</span>
                         </div>
                       </button>`;
@@ -3783,20 +4132,24 @@ function renderCalendarWorkspace(ch) {
               ${calSyncReceiptHtml}
               <div class="conn-toolbar">
                 <div class="conn-toolbar-left">
-                  <input id="rawStreamSearchInput" data-source="calendar.local" type="text" style="width:240px;height:32px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索日程标题、地点或备注…" />
+                  <input id="rawStreamSearchInput" data-source="calendar.local" type="text" style="width:240px;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索日程标题、地点或备注…" />
                   ${Object.keys(bySub).length > 1 ? `
                     <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="calendar.local" data-sub="all">全部日历</button>
                     ${Object.entries(bySub).slice(0, 6).map(([c, cnt]) => `<button type="button" class="md-chip ${STATE.rawStreamSub === c ? "on" : ""}" data-action="filter-sub" data-source="calendar.local" data-sub="${esc(c)}">${esc(c)} ${cnt}</button>`).join("")}
                   ` : ""}
                 </div>
-                <div class="md-seg" role="tablist" aria-label="隐私边界">
-                  <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="calendar.local" data-privacy="all">全部</button>
-                  <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="calendar.local" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
-                  <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="calendar.local" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-                </div>
+                ${_renderChannelPrivacyFilterPopover({
+                  filter: STATE.rawStreamPrivacy || "all",
+                  counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
+                  showCounts: true,
+                  isOpen: Boolean(STATE.showCalPrivacyMenu),
+                  toggleAction: "toggle-cal-privacy-menu",
+                  selectAction: "set-raw-privacy",
+                  source: "calendar.local",
+                })}
               </div>
 
-              <div class="list" style="margin-bottom:0;">
+              <div class="list ch-cal-list" style="margin-bottom:0;">
                 ${items.length ? grouped.map(g => `
                   <div class="feed-day-hdr">
                     <span>${esc(g.label)}</span>
@@ -3817,28 +4170,38 @@ function renderCalendarWorkspace(ch) {
                     const loc = (ctx.location || "").trim();
                     const hasNotes = Boolean(it.body_text && it.body_text.trim() !== it.title.trim());
                     const isExp = Boolean(expMap[it.id]);
+                    const isRowMenuOpen = STATE.openCalRowMenuId === it.id;
                     return `
-                      <div class="feed-row ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
+                      <div class="feed-row ch-hover-row ch-cal-row ${isExp || isRowMenuOpen ? "is-actions-pinned" : ""} ${STATE.rawJumpFocusEventId === it.id ? "is-jump-focus" : ""}" data-event-id="${esc(it.id)}">
                         <span class="feed-time">${esc(tRange)}</span>
                         <span class="feed-monogram ${isRem ? "amber" : "accent"}">${isRem ? _CH_SVG.calCheck : _CH_SVG.calEvent}</span>
                         <div class="feed-main">
                           <div class="feed-title">
                             <span class="feed-title-txt">${esc(it.title)}</span>
-                            <span class="chip">${esc(calName)}</span>
+                            <span class="ch-cal-tag">${esc(calName)}</span>
                           </div>
-                          <div class="feed-sub">
-                            ${loc ? `<span class="feed-sub-clip" style="display:inline-flex;align-items:center;">${_CH_SVG.mapPin}<span>${esc(loc)}</span></span>` : `<span class="feed-sub-clip">${isRem ? (hasDueDate ? "Apple 提醒事项" : "Apple 提醒事项（无截止日期）") : "Apple 日历日程"}</span>`}
-                          </div>
+                          ${loc ? `<div class="feed-sub"><span class="feed-sub-clip" style="display:inline-flex;align-items:center;">${_CH_SVG.mapPin}<span>${esc(loc)}</span></span></div>` : ""}
                         </div>
-                        <div class="feed-acts">
+                        <div class="feed-acts ch-cal-acts">
                           ${_renderDerivedMemoryBadge(it, { compact: true })}
-                          ${hasNotes ? `<button type="button" class="md-btn ${isExp ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起" : "备注"}</button>` : ""}
-                          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">存为记忆</button>
-                          <label class="ch-row-switch-wrap" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}">
-                            <span class="ch-row-switch-lbl">${isAllow ? "放行" : "仅本机"}</span>
-                            <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="calendar.local"></button>
-                          </label>
-                          <button type="button" class="md-btn md-btn--danger md-btn--compact" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">删除</button>
+                          <div class="ch-cal-act-slot">
+                            <span class="ch-cal-priv" title="${isAllow ? "已放行给 Agent" : "仅本机私密"}">
+                              <span class="dot ${isAllow ? "ok" : "amber"}"></span>
+                              <span>${isAllow ? "已放行" : "仅本机"}</span>
+                            </span>
+                            <div class="ch-hover-acts">
+                              ${hasNotes ? `<button type="button" class="ch-ghost-btn ${isExp ? "is-active" : ""}" data-ch-action="toggle-raw-expanded" data-event-id="${esc(it.id)}">${isExp ? "收起备注" : "备注"}</button>` : ""}
+                              <button type="button" class="ch-ghost-btn is-primary" data-ch-action="promote-raw" data-event-id="${esc(it.id)}" data-source="calendar.local">存为记忆</button>
+                              <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" aria-label="${isAllow ? "已放行给 Agent，点击切回仅本机" : "仅本机私密，点击放行给 Agent"}" title="${isAllow ? "已放行给 Agent（点击锁回仅本机）" : "仅本机私密（点击放行给 Agent）"}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(it.id)}" data-tier="${esc(nextTier)}" data-source="calendar.local"></button>
+                              <div class="pop-wrap">
+                                <button type="button" class="ch-icon-btn ch-icon-btn--sm ${isRowMenuOpen ? "is-active" : ""}" data-ch-action="toggle-cal-row-more" data-event-id="${esc(it.id)}" aria-haspopup="menu" aria-expanded="${isRowMenuOpen ? "true" : "false"}" aria-label="日程更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
+                                ${isRowMenuOpen ? `
+                                  <div class="pop-menu" role="menu" style="right:0;min-width:136px;">
+                                    <button type="button" role="menuitem" class="pop-item md-btn--danger" data-ch-action="delete-raw" data-event-id="${esc(it.id)}" data-source="calendar.local"><span>删除记录</span></button>
+                                  </div>` : ""}
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       </div>
                       ${isExp ? `<div class="feed-expand"><div class="md-prose">${renderSafeMarkdown(it.body_text)}</div></div>` : ""}`;
@@ -3916,6 +4279,9 @@ function _buildStructuredContextCards(cur) {
     if (ctx.due) pairs.push(["截止时间", ctx.due]);
   }
   if (!pairs.length) return "";
+  if (cur.source === "voice") {
+    return _renderChannelMetaStrip(pairs);
+  }
   return `<div class="ctx-kv-grid">${pairs.map(([k, v, tip]) => `<div class="ctx-kv"><div class="ctx-kv-k">${esc(k)}</div><div class="ctx-kv-v" title="${esc(String(tip || v))}">${esc(String(v))}</div></div>`).join("")}</div>`;
 }
 
@@ -3967,18 +4333,38 @@ function renderRawStreamPluginWorkspace(ch) {
     const useMarkdown = cur.source === "notes.obsidian" || cur.source === "dev.github" || cur.source === "email.local" || (displayBody && /(^|\n)(#{1,3}\s|```|\s*[-*]\s)/m.test(displayBody));
     const voiceSpans = cur.source === "voice" && Array.isArray(cur.spans) ? cur.spans : [];
     const showAllSpans = Boolean((STATE.voiceShowAllSpans || {})[cur.id]);
-    const visibleSpans = showAllSpans ? voiceSpans : voiceSpans.slice(0, 80);
     const voiceMeta = cur.source === "voice" ? _voiceVerificationMeta(cur) : null;
     const isEditingVoice = Boolean(cur.source === "voice" && STATE.voiceEditingId === cur.id);
     const voiceDraftVal = (STATE.voiceEditDraft !== undefined && STATE.voiceEditDraft !== null)
       ? String(STATE.voiceEditDraft)
       : String(displayBody || "");
     const rawAsrBackup = cur.source === "voice" ? String(cur.raw_asr_transcript || ((cur.context || {}).raw_asr_transcript) || "").trim() : "";
+    const voiceParas = (cur.source === "voice" && voiceSpans.length > 0 && !rawAsrBackup)
+      ? _groupVoiceSpansIntoParagraphs(voiceSpans)
+      : [];
+    const visibleVoiceParas = showAllSpans ? voiceParas : voiceParas.slice(0, 80);
     const kvHtml = _buildStructuredContextCards(cur);
     const safeUrl = safeExternalUrl(cur.url);
 
     let bodySurfaceHtml = "";
-    if (isCodeClip) {
+    if (cur.source === "voice" && voiceParas.length > 0) {
+      bodySurfaceHtml = `
+        <section class="ch-reading-card ch-voice-stream" aria-label="语音转写全文">
+          ${visibleVoiceParas.map(p => `
+            <div class="ch-voice-para-row">
+              <span class="ch-voice-ts mono">${esc(_fmtSpanTime(p.start))}</span>
+              <p class="ch-voice-para">${esc(p.text)}</p>
+            </div>
+          `).join("")}
+          ${!showAllSpans && voiceParas.length > 80 ? `
+            <div class="ch-voice-more-row">
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="expand-voice-spans" data-event-id="${esc(cur.id)}">展开全部 ${fmtNum(voiceParas.length)} 段</button>
+            </div>
+          ` : ""}
+        </section>`;
+    } else if (cur.source === "voice") {
+      bodySurfaceHtml = `<section class="ch-reading-card">${esc(displayBody || "（暂无正文内容）")}</section>`;
+    } else if (isCodeClip) {
       bodySurfaceHtml = `<pre class="code-pre" style="max-height:560px;font-size:12px;">${esc(displayBody || "（空代码片段）")}</pre>`;
     } else if (isImageClip && (!displayBody || displayBody.length < 180)) {
       bodySurfaceHtml = `<div class="wx-article-body"><div style="font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px;">剪贴板图片记录（已开启本地无损归档元信息）</div><div>${esc(displayBody || cur.title)}</div></div>`;
@@ -4017,15 +4403,15 @@ function renderRawStreamPluginWorkspace(ch) {
             <button type="button" class="md-switch ${isAllow ? "on" : ""}" role="switch" aria-checked="${isAllow}" data-ch-action="toggle-raw-privacy" data-event-id="${esc(cur.id)}" data-tier="${esc(nextTier)}" data-source="${esc(ch.source)}"></button>
           </label>
           <div class="pop-wrap">
-            <button type="button" class="md-icon-btn" data-ch-action="toggle-voice-more" aria-expanded="${STATE.showVoiceMoreMenu ? "true" : "false"}" aria-label="更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
-            <div class="pop-menu ${STATE.showVoiceMoreMenu ? "" : "hidden"}" style="right:0;min-width:168px;">
-              <button type="button" class="pop-item" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : (voiceMeta.isVerified ? "编辑校对稿" : "校对原文")}</button>
+            <button type="button" class="ch-icon-btn ${STATE.showVoiceMoreMenu ? "is-active" : ""}" data-ch-action="toggle-voice-more" aria-haspopup="menu" aria-expanded="${STATE.showVoiceMoreMenu ? "true" : "false"}" aria-label="更多操作" title="更多操作">${_CH_SVG.moreDots}</button>
+            <div class="pop-menu ${STATE.showVoiceMoreMenu ? "" : "hidden"}" role="menu" style="right:0;min-width:168px;">
+              <button type="button" role="menuitem" class="pop-item" data-ch-action="toggle-voice-edit" data-event-id="${esc(cur.id)}">${isEditingVoice ? "收起编辑" : (voiceMeta.isVerified ? "编辑校对稿" : "校对原文")}</button>
               ${voiceMeta.isVerified
-                ? `<button type="button" class="pop-item" data-ch-action="unverify-voice" data-event-id="${esc(cur.id)}">标回机器转写</button>`
-                : `<button type="button" class="pop-item" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`}
-              <button type="button" class="pop-item" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>
+                ? `<button type="button" role="menuitem" class="pop-item" data-ch-action="unverify-voice" data-event-id="${esc(cur.id)}">标回机器转写</button>`
+                : `<button type="button" role="menuitem" class="pop-item" data-ch-action="promote-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">存为记忆</button>`}
+              <button type="button" role="menuitem" class="pop-item" data-action="copy-raw-body" data-event-id="${esc(cur.id)}">复制原文</button>
               <div class="pop-sep"></div>
-              <button type="button" class="pop-item md-btn--danger" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
+              <button type="button" role="menuitem" class="pop-item md-btn--danger" data-ch-action="delete-raw" data-event-id="${esc(cur.id)}" data-source="${esc(ch.source)}">删除</button>
             </div>
           </div>
         `
@@ -4044,22 +4430,25 @@ function renderRawStreamPluginWorkspace(ch) {
     const curDisplayTitle = cur.source === "voice"
       ? _cleanVoiceDisplayTitle(cur.title)
       : _cleanInlineDisplayText(cur.title);
+    const voiceHeadBadge = voiceMeta
+      ? `<span class="chip ${voiceMeta.isVerified ? "ok" : "ch-chip-muted"}" data-voice-status="${esc(voiceMeta.status)}">${esc(voiceMeta.pillText)}</span>`
+      : "";
     rightHtml = `
-      <div class="detail-head">
-        <div style="min-width:0;flex:1 1 220px;">
-          <div style="font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-            <span class="kind-pill sky">${esc(kindTag)}</span>
-            ${voiceMeta ? `<span class="chip ${voiceMeta.chipCls}" data-voice-status="${esc(voiceMeta.status)}">${esc(voiceMeta.pillText)}</span>` : ""}
-            <span class="raw-detail-title" title="${esc(curDisplayTitle)}">${esc(curDisplayTitle)}</span>
+      <div class="detail-head ${cur.source === "voice" ? "ch-dhead" : ""}">
+        <div class="${cur.source === "voice" ? "ch-dhead-l" : ""}" style="${cur.source === "voice" ? "" : "min-width:0;flex:1 1 220px;"}">
+          <div class="${cur.source === "voice" ? "ch-dhead-title" : ""}" style="${cur.source === "voice" ? "" : "font-size:15px;font-weight:650;display:flex;align-items:center;gap:7px;flex-wrap:wrap;"}">
+            ${cur.source === "voice" ? "" : `<span class="kind-pill sky">${esc(kindTag)}</span>`}
+            <span class="raw-detail-title ${cur.source === "voice" ? "ch-dhead-title-txt" : ""}" title="${esc(curDisplayTitle)}">${esc(curDisplayTitle)}</span>
+            ${voiceHeadBadge}
           </div>
-          <div style="font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <div class="${cur.source === "voice" ? "ch-dhead-sub" : ""}" style="${cur.source === "voice" ? "" : "font-size:11.5px;color:var(--muted);margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;"}">
             ${detailActorLbl ? `<span>${esc(detailActorLbl)}</span><span>·</span>` : ""}
             ${cur.t_start ? `<span class="mono">${esc(fmtTimeShort(cur.t_start))}</span><span>·</span>` : ""}
             <span>${isAllow ? "已对 Agent 生效" : "仅本机私密隔离"}</span>
             ${voiceMeta && detailDerivedHtml ? detailDerivedHtml : ""}
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:0 1 auto;max-width:100%;min-width:0;justify-content:flex-end;">
+        <div class="${cur.source === "voice" ? "ch-dhead-r" : ""}" style="${cur.source === "voice" ? "" : "display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:0 1 auto;max-width:100%;min-width:0;justify-content:flex-end;"}">
           ${detailActionsHtml}
         </div>
       </div>
@@ -4073,7 +4462,7 @@ function renderRawStreamPluginWorkspace(ch) {
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" style="flex:none;" data-action="copy-url" data-url="${esc(cur.url)}">复制链接</button>
             </div>
           ` : ""}
-          ${needsFullBody ? `
+          ${needsFullBody && !(cur.source === "voice" && voiceParas.length > 0) ? `
             <div class="hint-banner">
               <span>${esc(fullBannerMsg)}</span>
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="load-full-text" data-event-id="${esc(cur.id)}">${fullLoading[cur.id] ? "加载中…" : "加载完整原文"}</button>
@@ -4094,31 +4483,15 @@ function renderRawStreamPluginWorkspace(ch) {
           ` : ""}
           ${bodySurfaceHtml}
           ${rawAsrBackup ? `
-            <details class="md-surface-card ch-card" style="padding:10px 14px;">
+            <details class="md-surface-card ch-card ch-asr-backup" style="padding:10px 14px;">
               <summary style="cursor:pointer;font-size:12px;color:var(--muted);font-weight:560;">查看原始机器转写 (ASR) 备份</summary>
               <div style="margin-top:8px;font-size:12.5px;color:var(--fg-2);white-space:pre-wrap;line-height:1.6;">${esc(rawAsrBackup)}</div>
             </details>
           ` : ""}
-          ${voiceSpans.length > 1 ? `
-            <div class="ma-z0-sec-head">
-              <span class="ma-sec-title">逐句时间轴（${showAllSpans ? `全部 ${voiceSpans.length}` : `显示前 ${visibleSpans.length} / 共 ${voiceSpans.length}`} 句）</span>
-              ${!showAllSpans && voiceSpans.length > 80 ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="expand-voice-spans" data-event-id="${esc(cur.id)}">展开全部 ${voiceSpans.length} 句</button>` : ""}
-            </div>
-            <section class="md-surface-card ch-card">
-              <div style="display:flex;flex-direction:column;gap:6px;">
-                ${visibleSpans.map(sp => `
-                  <div style="display:flex;gap:10px;font-size:12.5px;line-height:1.55;">
-                    <span class="mono" style="color:var(--muted);flex:none;font-size:11px;padding-top:2px;">${esc(_fmtSpanTime(sp.start || sp.start_s || 0))}</span>
-                    <span>${esc(sp.text || "")}</span>
-                  </div>
-                `).join("")}
-              </div>
-            </section>
-          ` : ""}
         </div>
       </div>
       <div class="detail-foot">
-        <span style="font-size:11.5px;color:var(--muted);" title="记录编号：${esc(cur.id)}">${esc(footMetaParts.join(" · "))}</span>
+        <span class="ch-foot-meta" title="记录编号：${esc(cur.id)}">${esc(footMetaParts.join(" · "))}</span>
         <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-action="copy-raw-agent" data-event-id="${esc(cur.id)}">复制给 Agent</button>
       </div>
     `;
@@ -4182,6 +4555,28 @@ function renderRawStreamPluginWorkspace(ch) {
             const rowTitle = it.source === "voice"
               ? _cleanVoiceDisplayTitle(it.title)
               : _cleanInlineDisplayText(it.title);
+            if (it.source === "voice") {
+              const durTxt = _fmtDurationSec(it.duration_seconds) || "语音";
+              return `
+                <div class="mid-item ch-mid-row ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" data-action="select-raw-item" data-event-id="${esc(it.id)}">
+                  <div class="ch-mid-row-top">
+                    <span class="ch-mid-title" title="${esc(rowTitle)}">${esc(rowTitle)}</span>
+                    <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
+                  </div>
+                  <div class="ch-mid-preview">${esc(_cleanInlineDisplayText((it.body_text || it.url || "").slice(0, 120)))}</div>
+                  ${rowDerivedHtml ? `<div class="ch-mid-badges">${rowDerivedHtml}</div>` : ""}
+                  <div class="ch-mid-foot">
+                    <span class="ch-mid-foot-l">
+                      <span class="mono">${esc(durTxt)}</span>
+                      <span>·</span>
+                      ${rowVoiceMeta && rowVoiceMeta.isVerified
+                        ? `<span class="ch-voice-status is-verified" data-voice-status="human_verified">${esc(rowVoiceMeta.pillText)}</span>`
+                        : `<span class="ch-voice-status is-asr" data-voice-status="machine_asr">${esc((rowVoiceMeta && rowVoiceMeta.pillText) || "机器转写")}</span>`}
+                    </span>
+                    <span class="mono" style="flex:none;">${esc(fmtTimeShort(it.t_start))}</span>
+                  </div>
+                </div>`;
+            }
             return `
               <div class="mid-item ${on ? "on" : ""} ${isJumpFocus ? "is-jump-focus" : ""}" role="button" tabindex="0" style="flex-direction:column;align-items:flex-start;gap:4px;" data-action="select-raw-item" data-event-id="${esc(it.id)}">
                 <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;">
@@ -4191,12 +4586,7 @@ function renderRawStreamPluginWorkspace(ch) {
                     <span class="dot ${isAllow ? "ok" : "amber"}" title="${isAllow ? "已放行 Agent" : "仅本机私密"}"></span>
                   </div>
                 </div>
-                ${(rowVoiceMeta || rowDerivedHtml) ? `
-                  <div style="width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-                    ${rowVoiceMeta ? `<span class="chip ${rowVoiceMeta.chipCls}" data-voice-status="${esc(rowVoiceMeta.status)}" style="height:18px;padding:0 6px;font-size:10px;">${esc(rowVoiceMeta.pillText)}</span>` : ""}
-                    ${rowDerivedHtml}
-                  </div>
-                ` : ""}
+                ${rowDerivedHtml ? `<div style="width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap;">${rowDerivedHtml}</div>` : ""}
                 <div style="font-size:11.5px;color:var(--fg-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word;width:100%;">${esc((it.body_text || it.url || "").slice(0, 120))}</div>
                 <div style="font-size:10.5px;color:var(--muted);width:100%;display:flex;justify-content:space-between;gap:6px;">
                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(leftSub)}</span>
@@ -4224,49 +4614,82 @@ function renderRawStreamPluginWorkspace(ch) {
       ].filter(Boolean).join(" · ")
     : "";
 
+  const isVoiceCh = ch.source === "voice";
+  const voicePrivacyPopHtml = isVoiceCh ? _renderChannelPrivacyFilterPopover({
+    filter: STATE.rawStreamPrivacy || "all",
+    counts: { all: data.total || 0, shareable: data.shareable || 0, local_only: data.local_only || 0 },
+    showCounts: true,
+    isOpen: Boolean(STATE.showRawFilterMenu),
+    toggleAction: "toggle-raw-filter-menu",
+    selectAction: "set-raw-privacy",
+    source: "voice",
+  }) : "";
+
+  const midHeadHtml = isVoiceCh
+    ? `
+      <div class="mid-head mid-head--compact ch-rail-head">
+        <div class="ch-rail-top">
+          <div class="ch-rail-title">
+            <span class="mid-title" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
+            ${(data.total || 0) > 0 ? `<span class="ch-rail-cnt mono">${fmtCompact(data.total || 0)}</span>` : ""}
+          </div>
+          <div class="ch-rail-acts">
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="pick-voice-upload">+ 导入</button>
+            <input id="voiceQuickUploadInput" type="file" accept=".m4a,.wav,.mp3,.caf,.ogg,.opus,.txt,.md" style="display:none;" />
+            <button type="button" class="ch-icon-btn ${STATE.showChatConfig ? "is-active" : ""}" data-ch-action="toggle-config" aria-label="语音记录设置" title="语音记录设置">${_CH_SVG.gear}</button>
+            ${syncBtnHtml}
+          </div>
+        </div>
+        ${voiceSummaryLine ? `<div class="mid-head-meta" title="${esc(voiceSummaryLine)}">${esc(voiceSummaryLine)}</div>` : ""}
+        ${voiceReadiness?.waiting && items.length ? `<div class="mid-head-status ch-cloud-chip" role="status" title="${esc(voiceReadiness.hint)}">${esc(voiceReadiness.hint)}</div>` : ""}
+        <div class="ch-search-row">
+          <input id="rawStreamSearchInput" data-source="voice" type="text" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索录音标题或转写正文…" />
+          ${voicePrivacyPopHtml}
+        </div>
+      </div>`
+    : `
+      <div class="mid-head mid-head--compact">
+        <div class="mid-head-top">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
+            <span class="origin-badge ${isPlugin && !ch.builtin_official ? "community" : "first-party"}">${isPlugin && !ch.builtin_official ? "社区" : "官方"}</span>
+            ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;flex:none;">
+            <button type="button" class="md-btn ${STATE.showChatConfig ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-config">设置</button>
+            ${syncBtnHtml}
+          </div>
+        </div>
+        ${ch.source === "notes.obsidian" ? `
+          <div class="ch-obs-top-banner" data-obsidian-deep-banner="1">
+            <span>Obsidian 阅读与星图已统一至「知识」</span>
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="jump-knowledge-tab">前往知识库 →</button>
+          </div>
+        ` : ""}
+        <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
+        <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
+          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
+          <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
+        </div>
+        ${showKindPills ? `
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button type="button" class="md-chip ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="all">全类型</button>
+            ${kindKeys.map(k => `<button type="button" class="md-chip ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(byKind[k])}</button>`).join("")}
+          </div>
+        ` : ""}
+        ${showSubPills ? `
+          <div style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="all">全部</button>
+            ${subKeys.slice(0, 8).map(k => `<button type="button" class="md-chip ${STATE.rawStreamSub === k ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="${esc(k)}">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
+          </div>
+        ` : ""}
+      </div>`;
+
   return `
     <div class="split-pane">
       <div class="mid-col">
-        <div class="mid-head mid-head--compact">
-          <div class="mid-head-top">
-            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-              <span class="mid-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(channelDisplayName(ch))}">${esc(channelSidebarName(ch))}</span>
-              <span class="origin-badge ${isPlugin && !ch.builtin_official ? "community" : "first-party"}">${isPlugin && !ch.builtin_official ? "社区" : "官方"}</span>
-              ${ds.configured ? `<span class="dot ${ds.running ? "ok" : "amber"}" title="${ds.running ? "守护进程运行中" : "守护进程未启动"}"></span>` : ""}
-            </div>
-            <div style="display:flex;align-items:center;gap:5px;flex:none;">
-              ${ch.source === "voice" ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ch-action="pick-voice-upload">+ 导入</button><input id="voiceQuickUploadInput" type="file" accept=".m4a,.wav,.mp3,.caf,.ogg,.opus,.txt,.md" style="display:none;" />` : ""}
-              <button type="button" class="md-btn ${STATE.showChatConfig ? "md-btn--tonal" : "md-btn--outlined"} md-btn--compact" data-ch-action="toggle-config">设置</button>
-              ${syncBtnHtml}
-            </div>
-          </div>
-          ${voiceSummaryLine ? `<div class="mid-head-meta" title="${esc(voiceSummaryLine)}">${esc(voiceSummaryLine)}</div>` : ""}
-          ${ch.source === "notes.obsidian" ? `
-            <div class="ch-obs-top-banner" data-obsidian-deep-banner="1">
-              <span>Obsidian 阅读与星图已统一至「知识」</span>
-              <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ch-action="jump-knowledge-tab">前往知识库 →</button>
-            </div>
-          ` : ""}
-          ${voiceReadiness?.waiting && items.length ? `<div class="mid-head-status" role="status" title="${esc(voiceReadiness.hint)}">${esc(voiceReadiness.hint)}</div>` : ""}
-          <input id="rawStreamSearchInput" data-source="${esc(ch.source)}" type="text" style="width:100%;height:30px;font-size:12px;" value="${esc(STATE.rawStreamQuery || "")}" placeholder="搜索标题、正文、项目或来源…" />
-          <div class="md-seg" role="tablist" aria-label="隐私边界" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
-            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "all" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="all">全部 ${fmtCompact(data.total || 0)}</button>
-            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "shareable" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="shareable">已放行 ${fmtCompact(data.shareable || 0)}</button>
-            <button type="button" class="md-seg-btn ${STATE.rawStreamPrivacy === "local_only" ? "on" : ""}" data-ch-action="set-raw-privacy" data-source="${esc(ch.source)}" data-privacy="local_only">仅本机 ${fmtCompact(data.local_only || 0)}</button>
-          </div>
-          ${showKindPills ? `
-            <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button type="button" class="md-chip ${STATE.rawStreamKind === "all" ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="all">全类型</button>
-              ${kindKeys.map(k => `<button type="button" class="md-chip ${STATE.rawStreamKind === k ? "on" : ""}" data-ch-action="set-raw-kind" data-source="${esc(ch.source)}" data-kind="${esc(k)}">${esc(_rawKindLabel(k))} ${fmtCompact(byKind[k])}</button>`).join("")}
-            </div>
-          ` : ""}
-          ${showSubPills ? `
-            <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              <button type="button" class="md-chip ${STATE.rawStreamSub === "all" ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="all">全部</button>
-              ${subKeys.slice(0, 8).map(k => `<button type="button" class="md-chip ${STATE.rawStreamSub === k ? "on" : ""}" data-action="filter-sub" data-source="${esc(ch.source)}" data-sub="${esc(k)}">${esc(_subFacetLabel(k))} ${fmtCompact(bySub[k])}</button>`).join("")}
-            </div>
-          ` : ""}
-        </div>
+        ${midHeadHtml}
         <div class="mid-scroll">${listHtml}</div>
       </div>
       <div class="detail-col">${rightHtml}</div>

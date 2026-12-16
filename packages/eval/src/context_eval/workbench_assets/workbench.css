@@ -12986,6 +12986,7 @@
     color: var(--fg);
   }
   .ch-dhead-title-txt {
+    flex: 0 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -13239,4 +13240,257 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
+  }
+
+  /* ============================================================================
+     REC-273 AI Chat · REC-277 Voice · REC-278 Calendar Channel Refinements
+     ============================================================================ */
+  .ch-rail-cnt {
+    font-size: 11px;
+    color: var(--muted);
+    flex: none;
+  }
+  .ch-icon-btn--sm {
+    width: 24px;
+    height: 24px;
+  }
+  .mid-head .pop-menu.ch-filter-pop--left {
+    left: 0;
+    right: auto;
+  }
+  .ch-hover-row.is-actions-pinned .ch-hover-acts {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .ch-ghost-btn.is-active {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+    border-color: var(--md-sys-color-chip-selected-border);
+  }
+
+  /* REC-273 AI Chat turn header right cluster & collapsible [tool_call]/[tool_result] capsules */
+  .ch-turn-r {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .ch-tool-fold {
+    margin: 4px 0;
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: var(--md-sys-shape-corner-sm);
+    background: var(--md-sys-color-surface-container);
+    overflow: hidden;
+  }
+  .ch-tool-fold--turns {
+    margin: 2px 0;
+  }
+  .ch-tool-fold-sum {
+    list-style: none;
+    cursor: pointer;
+    padding: 7px 11px;
+    font-size: 11.5px;
+    font-weight: 520;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    user-select: none;
+    transition: background-color .12s var(--ease), color .12s var(--ease);
+  }
+  .ch-tool-fold-sum::-webkit-details-marker {
+    display: none;
+  }
+  .ch-tool-fold-sum:hover {
+    background: var(--md-sys-color-surface-rail-hover);
+    color: var(--fg);
+  }
+  .ch-tool-fold-chev {
+    font-size: 10px;
+    transition: transform .14s var(--ease);
+    flex: none;
+  }
+  .ch-tool-fold[open] > .ch-tool-fold-sum .ch-tool-fold-chev {
+    transform: rotate(90deg);
+  }
+  .ch-tool-fold-lbl {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ch-tool-fold-cnt {
+    font-size: 10.5px;
+    color: var(--faint);
+    flex: none;
+  }
+  .ch-tool-fold-body {
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    padding: 8px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--md-sys-color-surface-card);
+  }
+  .ch-tool-item {
+    margin: 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--md-sys-color-surface-container);
+    font-family: var(--code);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--fg-2);
+    white-space: pre-wrap;
+    overflow-x: auto;
+    overflow-wrap: anywhere;
+  }
+  .ch-tool-fold-turns {
+    border-top: 1px solid var(--md-sys-color-outline-variant);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: var(--bg);
+  }
+
+  /* REC-277 Voice quiet status + unified timestamped paragraph stream */
+  .ch-chip-muted {
+    background: var(--md-sys-color-surface-container);
+    color: var(--muted);
+    border: 1px solid var(--md-sys-color-outline-variant);
+  }
+  .ch-mid-badges {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .ch-voice-status {
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .ch-voice-status.is-verified {
+    color: var(--green);
+    font-weight: 560;
+  }
+  .ch-voice-status.is-asr {
+    color: var(--muted);
+  }
+  .ch-cloud-chip {
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: var(--md-sys-color-surface-container);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    color: var(--fg-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ch-voice-stream {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    white-space: normal;
+  }
+  .ch-voice-para-row {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr);
+    gap: 12px;
+    align-items: baseline;
+  }
+  .ch-voice-ts {
+    font-size: 11px;
+    color: var(--faint);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    user-select: none;
+  }
+  .ch-voice-para {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.75;
+    color: var(--fg);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .ch-voice-more-row {
+    padding-top: 6px;
+    display: flex;
+    justify-content: center;
+  }
+
+  /* REC-278 Calendar agenda calm rows */
+  .list.ch-cal-list {
+    overflow: visible;
+  }
+  .list.ch-cal-list > :first-child {
+    border-top-left-radius: calc(var(--md-sys-shape-corner-md) - 1px);
+    border-top-right-radius: calc(var(--md-sys-shape-corner-md) - 1px);
+  }
+  .list.ch-cal-list > :last-child {
+    border-bottom-left-radius: calc(var(--md-sys-shape-corner-md) - 1px);
+    border-bottom-right-radius: calc(var(--md-sys-shape-corner-md) - 1px);
+  }
+  .ch-cal-row {
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .ch-cal-row.is-actions-pinned {
+    position: relative;
+    z-index: 12;
+  }
+  .ch-cal-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 19px;
+    padding: 0 7px;
+    border-radius: var(--md-sys-shape-corner-full);
+    background: var(--md-sys-color-surface-container);
+    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex: none;
+  }
+  .ch-cal-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+  .ch-cal-act-slot {
+    display: inline-grid;
+    align-items: center;
+    justify-items: end;
+  }
+  .ch-cal-act-slot > .ch-cal-priv,
+  .ch-cal-act-slot > .ch-hover-acts {
+    grid-area: 1 / 1;
+  }
+  .ch-cal-priv {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    transition: opacity .12s var(--ease);
+  }
+  .ch-cal-row:hover .ch-cal-priv,
+  .ch-cal-row:focus-within .ch-cal-priv,
+  .ch-cal-row.is-actions-pinned .ch-cal-priv {
+    opacity: 0;
+    pointer-events: none;
+  }
+  @media (hover: none) {
+    .ch-cal-priv {
+      opacity: 0;
+      pointer-events: none;
+    }
   }
