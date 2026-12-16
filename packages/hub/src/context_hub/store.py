@@ -882,6 +882,10 @@ class HubStore:
             "ON raw_events(source, privacy_tier, created_at, t_start) WHERE deleted = 0"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_warehouse_stats "
+            "ON raw_events(source, privacy_tier, created_at, body_char_len, valid_until) WHERE deleted = 0"
+        )
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_empty_content "
             f"ON raw_events(source) WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}"
         )
@@ -1522,6 +1526,21 @@ class HubStore:
                             classify_ambient_media_signal({"context": old_ctx, "body_text": full_body})["is_low_signal"]
                             != classify_ambient_media_signal({"context": context, "body_text": full_body})["is_low_signal"]
                         )
+                elif event["source"] == "clipboard":
+                    # Fail-closed: metadata-only syncs (pins / ShelfBoards) must NEVER revert
+                    # a stricter manual privacy tier (e.g. local_only / redacted) back to shareable.
+                    tier = strictest_tier([existing["privacy_tier"], tier])
+                    event["privacy"]["tier"] = tier
+                    if "user_starred" in old_ctx and "user_starred" not in context:
+                        context["user_starred"] = old_ctx["user_starred"]
+                        if context["user_starred"] is False:
+                            context["is_saved"] = False
+                        elif context["user_starred"] is True:
+                            context["is_saved"] = True
+                    metadata_changed = any(
+                        old_ctx.get(key) != context.get(key)
+                        for key in ("pinned", "shelf_boards", "is_saved")
+                    )
                 change = live_state.transition(existing, old_ctx, event, valid_until)
                 if change.stale or (
                     old_hash == content_hash and not switched_capture and not metadata_changed

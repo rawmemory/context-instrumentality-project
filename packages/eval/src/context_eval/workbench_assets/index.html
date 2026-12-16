@@ -49,6 +49,7 @@
   <main class="app-main">
     <section id="tab-today" class="view"></section>
     <section id="tab-knowledge" class="view flush hidden"></section>
+    <section id="tab-warehouse" class="view hidden"></section>
     <section id="tab-channels" class="view flush hidden"></section>
     <section id="tab-agents" class="view hidden"></section>
     <section id="tab-plugins" class="view hidden"></section>
@@ -63,11 +64,13 @@
         </div>
         <div class="md-seg" id="debugSubNav" role="tablist" aria-label="调试视图切换">
           <button type="button" class="md-seg-btn on" data-dsub="query" onclick="setDebugSub('query')">检索与上下文预览</button>
+          <button type="button" class="md-seg-btn" data-dsub="raw" onclick="setDebugSub('raw')">L0 原始采集记录</button>
           <button type="button" class="md-seg-btn" data-dsub="benchmarks" onclick="setDebugSub('benchmarks')">基准评测</button>
           <button type="button" class="md-seg-btn" data-dsub="memory" onclick="setDebugSub('memory')">忠实度裁决</button>
         </div>
       </div>
       <div id="tab-query"></div>
+      <div id="tab-debug-raw" class="hidden"></div>
       <div id="tab-benchmarks" class="hidden"></div>
       <div id="tab-debug-fidelity" class="hidden"></div>
     </section>
@@ -183,6 +186,28 @@
       <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-perm-action="close">关闭</button>
     </div>
     <div class="modal-body" id="permissionPrimerBody"></div>
+  </div>
+</div>
+
+<!-- Global App Settings Modal (Theme, Onboarding, Telemetry, Updates & Developer Debug Mode) -->
+<div class="modal-bg hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+  <div class="modal-box settings-modal-box">
+    <div class="modal-head">
+      <strong id="settingsModalTitle" style="font-size:14px;">设置</strong>
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-settings-action="close">关闭</button>
+    </div>
+    <div class="modal-body" id="settingsModalBody"></div>
+  </div>
+</div>
+
+<!-- Lightweight Connector Config & Privacy Boundary Modal (Normal Mode — Zero Raw Content) -->
+<div class="modal-bg hidden" id="whConfigModal" role="dialog" aria-modal="true" aria-labelledby="whConfigModalTitle">
+  <div class="modal-box wh-cfg-modal-box">
+    <div class="modal-head">
+      <strong id="whConfigModalTitle" style="font-size:14px;">连接器配置</strong>
+      <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-cfg-action="close">关闭</button>
+    </div>
+    <div class="modal-body" id="whConfigModalBody"></div>
   </div>
 </div>
 

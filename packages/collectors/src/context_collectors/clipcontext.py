@@ -522,11 +522,119 @@ def _classify_clipboard_content(text: str, url: str | None, has_image: bool) -> 
     return "text"
 
 
+_MAX_COLLECTIONS_SIDECAR_BYTES = 16 * 1024 * 1024
+
+
+def _read_collections_sidecar(
+    manifest_path: Path | None,
+) -> tuple[set[str], dict[str, list[str]], str] | None:
+    """Read optional ClipContext `Raw/collections.json` sidecar (ShelfBoards + pinned IDs).
+
+    Returns:
+      - `(set(), {}, "")` when `collections.json` is genuinely absent.
+      - `(pinned_ids_lower, boards_by_item_id_lower, sidecar_sig)` when valid.
+      - `None` when symlinked, unreadable, oversized, or malformed JSON (caller MUST fail
+        closed and preserve previously synced membership rather than wiping it).
+    """
+    if manifest_path is None:
+        return set(), {}, ""
+    sidecar = manifest_path.parent / "collections.json"
+    if sidecar.parent.is_symlink() or sidecar.is_symlink():
+        return None
+    if not sidecar.exists():
+        return set(), {}, ""
+    if not sidecar.is_file():
+        return None
+    try:
+        st = sidecar.stat()
+        if st.st_size > _MAX_COLLECTIONS_SIDECAR_BYTES:
+            return None
+        raw_bytes = sidecar.read_bytes()
+        if len(raw_bytes) > _MAX_COLLECTIONS_SIDECAR_BYTES:
+            return None
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    pinned_ids: set[str] = set()
+    raw_pinned = data.get("pinnedItemIDs")
+    if raw_pinned is None:
+        raw_pinned = data.get("pinned_ids")
+    if isinstance(raw_pinned, list):
+        for entry in raw_pinned:
+            if isinstance(entry, str) and entry.strip():
+                pinned_ids.add(entry.strip().lower())
+
+    boards_map: dict[str, set[str]] = {}
+    raw_boards = data.get("boards")
+    if isinstance(raw_boards, list):
+        for b in raw_boards:
+            if not isinstance(b, dict):
+                continue
+            b_name = str(b.get("name") or "").strip()
+            if not b_name:
+                continue
+            raw_ids = b.get("itemIDs")
+            if raw_ids is None:
+                raw_ids = b.get("item_ids")
+            if not isinstance(raw_ids, list):
+                continue
+            for entry in raw_ids:
+                if isinstance(entry, str) and entry.strip():
+                    boards_map.setdefault(entry.strip().lower(), set()).add(b_name)
+
+    boards_by_item = {k: sorted(v) for k, v in boards_map.items()}
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    sig = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{digest}"
+    return pinned_ids, boards_by_item, sig
+
+
+def _membership_to_sets(membership: dict[str, list[Any]]) -> tuple[set[str], dict[str, list[str]]]:
+    pinned_ids: set[str] = set()
+    boards_by_item: dict[str, list[str]] = {}
+    for key, val in membership.items():
+        if not isinstance(val, list) or not val:
+            continue
+        if val[0]:
+            pinned_ids.add(key)
+        boards = [str(b).strip() for b in val[1:] if str(b or "").strip()]
+        if boards:
+            boards_by_item[key] = sorted(set(boards))
+    return pinned_ids, boards_by_item
+
+
+def _item_collection_membership(
+    item: dict[str, Any],
+    pinned_ids: set[str] | None,
+    boards_by_item: dict[str, list[str]] | None,
+) -> tuple[bool, list[str]]:
+    keys: list[str] = []
+    iid = str(item.get("id") or "").strip().lower()
+    if iid:
+        keys.append(iid)
+    oid = str(item.get("originHistoryID") or item.get("origin_history_id") or "").strip().lower()
+    if oid and oid not in keys:
+        keys.append(oid)
+    pinned = bool(item.get("pin"))
+    if pinned_ids and any(k in pinned_ids for k in keys):
+        pinned = True
+    boards: set[str] = set()
+    if boards_by_item:
+        for k in keys:
+            for b in boards_by_item.get(k) or ():
+                boards.add(b)
+    return pinned, sorted(boards)
+
+
 def _item_to_event(
     item: dict[str, Any],
     *,
     device_id: str,
     locator_prefix: str,
+    pinned_ids: set[str] | None = None,
+    boards_by_item: dict[str, list[str]] | None = None,
 ) -> RawEventIn | None:
     if _is_blocked_item(item):
         return None
@@ -559,11 +667,16 @@ def _item_to_event(
     if source_url:
         content["source_url"] = source_url
 
+    is_pinned, shelf_boards = _item_collection_membership(item, pinned_ids, boards_by_item)
+    is_saved = bool(is_pinned or shelf_boards)
     context: dict[str, Any] = {
         "app_bundle": item.get("application"),
         "number_of_copies": int(item.get("numberOfCopies") or 1),
-        "pinned": bool(item.get("pin")),
+        "pinned": is_pinned,
+        "is_saved": is_saved,
     }
+    if shelf_boards:
+        context["shelf_boards"] = shelf_boards
     if source_url:
         context["source_url"] = source_url
     if item.get("sequence") is not None:
@@ -572,7 +685,7 @@ def _item_to_event(
         context["origin"] = str(item["origin"])
     if item.get("originHistoryID"):
         context["origin_history_id"] = str(item["originHistoryID"])
-    if bool(item.get("pin")) or int(item.get("numberOfCopies") or 1) >= 2:
+    if is_saved or int(item.get("numberOfCopies") or 1) >= 2:
         context["curation_tier"] = "auto_curated"
 
     return RawEventIn(
@@ -914,7 +1027,17 @@ class ClipContextCollector:
         source_key = f"manifest:{manifest_path}"
         cp = checkpoints.get(self.name, source_key)
         st = manifest_path.stat()
-        if _matches_checkpoint(cp, st):
+        sidecar_res = _read_collections_sidecar(manifest_path)
+        prev_cursor = (cp or {}).get("cursor") or {}
+        prev_collections_sig = str(prev_cursor.get("collections_sig") or "")
+        sidecar_invalid = sidecar_res is None
+        if sidecar_res is None:
+            collections_sig = prev_collections_sig
+            collections_changed = False
+        else:
+            pinned_ids, boards_by_item, collections_sig = sidecar_res
+            collections_changed = prev_collections_sig != collections_sig
+        if _matches_checkpoint(cp, st) and not collections_changed:
             report.sources_unchanged += 1
             return
 
@@ -926,7 +1049,6 @@ class ClipContextCollector:
         revision = int(manifest.get("revision") or 0)
         chunks_dir = manifest_path.parent / "chunks"
         chunk_entries = manifest["chunks"]
-        prev_cursor = (cp or {}).get("cursor") or {}
         prev_archive_id = str(prev_cursor.get("archive_id") or "")
         same_device = prev_cursor.get("device_id") == device_id
         same_archive = not archive_id or not prev_archive_id or prev_archive_id == archive_id
@@ -941,6 +1063,28 @@ class ClipContextCollector:
             report.errors.append(msg)
             report.message = msg
             return
+
+        prev_membership_raw = prev_cursor.get("collection_membership") if same_stream else None
+        prev_membership: dict[str, list[Any]] = (
+            {str(k): v for k, v in prev_membership_raw.items() if isinstance(v, list)}
+            if isinstance(prev_membership_raw, dict)
+            else {}
+        )
+        if sidecar_invalid:
+            # Fail closed on malformed/unreadable/symlinked collections.json:
+            # retain previously synced pin & board membership without wiping Hub records.
+            cur_membership = dict(prev_membership)
+            pinned_ids, boards_by_item = _membership_to_sets(cur_membership)
+            dirty_collection_keys: set[str] = set()
+        else:
+            cur_membership = {}
+            for k in sorted(pinned_ids | set(boards_by_item)):
+                cur_membership[k] = [1 if k in pinned_ids else 0, *(boards_by_item.get(k) or [])]
+            dirty_collection_keys = {
+                k
+                for k in (set(prev_membership) | set(cur_membership))
+                if prev_membership.get(k) != cur_membership.get(k)
+            }
 
         seen_chunks: dict[str, str] = dict(prev_cursor.get("chunk_hashes") or {}) if same_stream else {}
         prior_intercepted_raw: set[str] = (
@@ -963,6 +1107,7 @@ class ClipContextCollector:
         prev_counts = prev_cursor.get("chunk_counts") or {}
         counts: dict[str, int] = {}
         changed: list[tuple[Path, str]] = []
+        collection_rescan_chunks: list[tuple[Path, str | None]] = []
         all_ids: set[str] = set()
         stats: dict[Path, os.stat_result] = {}
 
@@ -991,6 +1136,8 @@ class ClipContextCollector:
                 and len(prev_chunk_item_ids[chunk_path.name]) == prev_counts[chunk_path.name]
             ):
                 ids = retained = prev_chunk_item_ids[chunk_path.name]
+                if dirty_collection_keys:
+                    collection_rescan_chunks.append((chunk_path, declared_sha or None))
             else:
                 items, digest = _verified_chunk(chunk_path, declared_sha or None)
                 ids = [item["id"].strip() for item in items]
@@ -1038,6 +1185,8 @@ class ClipContextCollector:
                     item,
                     device_id=device_id,
                     locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
+                    pinned_ids=pinned_ids,
+                    boards_by_item=boards_by_item,
                 )
                 if ev is not None:
                     if archive_id:
@@ -1049,6 +1198,37 @@ class ClipContextCollector:
                 report.events_emitted += len(chunk_events)
                 res = sink.emit_batch(self.name, chunk_events)
                 report.add_receipt(res)
+
+        if dirty_collection_keys and collection_rescan_chunks:
+            for chunk_path, expected_sha in collection_rescan_chunks:
+                parsed_items, _ = _verified_chunk(chunk_path, expected_sha)
+                updated_events: list[RawEventIn] = []
+                for item in parsed_items:
+                    if _is_blocked_item(item):
+                        continue
+                    iid = item["id"].strip()
+                    oid = str(item.get("originHistoryID") or item.get("origin_history_id") or "").strip()
+                    if iid.lower() not in dirty_collection_keys and (
+                        not oid or oid.lower() not in dirty_collection_keys
+                    ):
+                        continue
+                    if self.intercept_api_keys and _item_contains_api_key(item):
+                        continue
+                    ev = _item_to_event(
+                        item,
+                        device_id=device_id,
+                        locator_prefix=f"clipcontext://Raw/chunks/{chunk_path.name}",
+                        pinned_ids=pinned_ids,
+                        boards_by_item=boards_by_item,
+                    )
+                    if ev is not None:
+                        if archive_id:
+                            ev.provenance.extra["archive_hash"] = _fingerprint(archive_id)
+                        updated_events.append(ev)
+                if updated_events:
+                    report.events_emitted += len(updated_events)
+                    res = sink.emit_batch(self.name, updated_events)
+                    report.add_receipt(res)
 
         # A partially synchronized archive cannot authorize a withdrawal.
         check_archive()
@@ -1072,6 +1252,8 @@ class ClipContextCollector:
                 "chunk_item_ids": new_chunk_item_ids,
                 "chunk_counts": counts,
                 "intercepted_ids": sorted(current_intercepted_raw | (prior_intercepted_raw & all_ids)),
+                "collections_sig": collections_sig,
+                "collection_membership": cur_membership,
             },
         )
         report.watermark = f"raw_device={device_id},rev={revision},chunks={len(new_seen_chunks)}"

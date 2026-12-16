@@ -471,10 +471,10 @@ const dom = new JSDOM(payload.html, {
   const w = dom.window;
   const doc = w.document;
 
-  // 1. Standalone Obsidian entry MUST be hidden from left Channels sidebar
+  // 1. Standalone Obsidian entry MUST be hidden from left sidebar; channels are consolidated into Context Warehouse
   const sidebarChannels = Array.from(doc.querySelectorAll('#sidebarNav [data-tab="channels"]')).map((b) => b.dataset.channel);
   const obsidianHiddenInSidebar = !sidebarChannels.includes('notes.obsidian');
-  const calendarVisibleInSidebar = sidebarChannels.includes('calendar.local');
+  const warehouseVisibleInSidebar = Boolean(doc.querySelector('#sidebarNav [data-tab="warehouse"]'));
 
   // 2. Direct #channels/notes.obsidian visit renders compact bridge card (NOT duplicate dual-pane)
   const bridgeCard = doc.querySelector('#tab-channels [data-obsidian-bridge="1"]');
@@ -541,7 +541,7 @@ const dom = new JSDOM(payload.html, {
     errs: w.__errs,
     xss: w.__xss,
     obsidianHiddenInSidebar,
-    calendarVisibleInSidebar,
+    warehouseVisibleInSidebar,
     hasBridgeCard: Boolean(bridgeCard),
     bridgeHasNoDualPane,
     switchedToKnowledge,
@@ -573,7 +573,7 @@ const dom = new JSDOM(payload.html, {
     assert res["errs"] == []
     assert res["xss"] == 0
     assert res["obsidianHiddenInSidebar"] is True
-    assert res["calendarVisibleInSidebar"] is True
+    assert res["warehouseVisibleInSidebar"] is True
     assert res["hasBridgeCard"] is True
     assert res["bridgeHasNoDualPane"] is True
     assert res["switchedToKnowledge"] is True

@@ -109,14 +109,38 @@ const STATE = {
   globalOverviewProjects: null,
   globalOverviewProjectProfiles: null,
   debugSub: "query",
+  debugRawSource: null,
   memSub: "fidelity",
   project: "",
   selectedChannel: "browser",
+  warehouse: null,
+  warehouseLoading: false,
+  warehouseError: "",
+  warehouseScaleMode: "balanced",
+  warehouseWindow: "auto",
+  warehouseConfigSource: null,
+  warehouseImSearch: "",
+  settingsModalOpen: false,
   showPlannedChannels: false,
   showBrowserPanel: false,
   showChatPaste: false,
   showChatConfig: false,
   showChatImportMenu: false,
+  showImDetailMore: false,
+  showImFilterMenu: false,
+  showAiProviderMenu: false,
+  showAiPrivacyMenu: false,
+  showAiDetailMore: false,
+  showRawFilterMenu: false,
+  showCalPrivacyMenu: false,
+  showClipTypeMenu: false,
+  showClipBoardMenu: false,
+  showClipDetailMore: false,
+  openCalRowMenuId: null,
+  clipboardTab: "auto",
+  clipboardBoard: "all",
+  editingImProjectSessionId: null,
+  imProjectDraft: "",
   sessionFilter: "all",
   sessionQuery: "",
   wxSurface: "chat",
@@ -753,6 +777,12 @@ document.addEventListener("click", (ev) => {
       STATE.rawStreamSelectedId = eid;
       STATE.rawJumpFocusEventId = null;
       STATE.showChatConfig = false;
+      STATE.showVoiceMoreMenu = false;
+      STATE.showRawFilterMenu = false;
+      STATE.showClipTypeMenu = false;
+      STATE.showClipBoardMenu = false;
+      STATE.showClipDetailMore = false;
+      STATE.openCalRowMenuId = null;
       if (typeof renderChannels === "function") renderChannels();
     }
   } else if (act === "copy-raw-body") {
@@ -1164,6 +1194,7 @@ function patchInnerHtmlPreservingState(el, html) {
     ".kn-atlas-list-stage",
     ".kn-atlas-inspector-body",
     ".kn-staging-list",
+    ".wh-im-allow-list",
   ];
   const rootScroll = el.scrollTop || 0;
   trackSel.forEach(sel => {
@@ -1244,13 +1275,13 @@ function restoreRouteFromHash() {
       setTimeout(() => openFeedbackModal(fbOpts), 120);
       return;
     }
-    const valid = new Set(["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     STATE.tab = tab;
     if (tab === "channels" && parts[1]) {
       STATE.selectedChannel = decodeURIComponent(parts.slice(1).join("/"));
     }
-    ["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+    ["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
       const el = document.getElementById("tab-" + t);
       if (el) el.classList.toggle("hidden", t !== STATE.tab);
     });
@@ -1268,7 +1299,7 @@ window.addEventListener("hashchange", () => {
       openFeedbackModal(_parseFeedbackHashOpts(raw));
       return;
     }
-    const valid = new Set(["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
+    const valid = new Set(["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"]);
     if (!valid.has(tab)) return;
     const chSrc = tab === "channels" && parts[1] ? decodeURIComponent(parts.slice(1).join("/")) : undefined;
     if (STATE.tab === tab && (!chSrc || STATE.selectedChannel === chSrc)) return;
@@ -1288,26 +1319,43 @@ function switchTab(name, channelSource) {
   } else {
     STATE.tab = name;
   }
+  if (channelSource || STATE.tab !== "channels") {
+    STATE.showChatImportMenu = false;
+    STATE.showImDetailMore = false;
+    STATE.showImFilterMenu = false;
+    STATE.showVoiceMoreMenu = false;
+    STATE.showAiProviderMenu = false;
+    STATE.showAiPrivacyMenu = false;
+    STATE.showAiDetailMore = false;
+    STATE.showRawFilterMenu = false;
+    STATE.showCalPrivacyMenu = false;
+    STATE.showClipTypeMenu = false;
+    STATE.showClipBoardMenu = false;
+    STATE.showClipDetailMore = false;
+    STATE.openCalRowMenuId = null;
+    STATE.editingImProjectSessionId = null;
+    STATE.imProjectDraft = "";
+  }
   if (channelSource) {
     STATE.selectedChannel = channelSource;
-    STATE.showChatImportMenu = false;
     STATE.showChatConfig = false;
     STATE.showChatPaste = false;
     STATE.showChatDistill = false;
     STATE.batchMode = false;
     STATE.batchSelectedIds = {};
   }
-  if (STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels") {
+  if (STATE.tab === "warehouse" || STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels") {
     STATE.sidebarMoreOpen = true;
   }
   _syncRouteHash();
-  ["today", "knowledge", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
+  ["today", "knowledge", "warehouse", "channels", "agents", "plugins", "vault", "memory", "profiles", "debug"].forEach(t => {
     const el = document.getElementById("tab-" + t);
     if (el) el.classList.toggle("hidden", t !== STATE.tab);
   });
   renderSidebar();
   if (STATE.tab === "today") loadTimeline();
   if (STATE.tab === "knowledge" && typeof loadKnowledge === "function") loadKnowledge();
+  if (STATE.tab === "warehouse" && typeof loadWarehouse === "function") loadWarehouse();
   if (STATE.tab === "memory") loadMemoryLibrary();
   if (STATE.tab === "agents") loadAgents();
   if (STATE.tab === "plugins") loadPlugins();
@@ -1352,12 +1400,15 @@ function setDebugSub(sub) {
   STATE.debugSub = sub;
   document.querySelectorAll("#debugSubNav button").forEach(b => b.classList.toggle("on", b.dataset.dsub === sub));
   const qEl = document.getElementById("tab-query");
+  const rEl = document.getElementById("tab-debug-raw");
   const bEl = document.getElementById("tab-benchmarks");
   const fEl = document.getElementById("tab-debug-fidelity");
   if (qEl) qEl.classList.toggle("hidden", sub !== "query");
+  if (rEl) rEl.classList.toggle("hidden", sub !== "raw");
   if (bEl) bEl.classList.toggle("hidden", sub !== "benchmarks");
   if (fEl) fEl.classList.toggle("hidden", sub !== "memory");
   if (sub === "query") renderQuery();
+  if (sub === "raw" && typeof renderDebugRawInspector === "function") renderDebugRawInspector();
   if (sub === "benchmarks") renderBenchmarks();
   if (sub === "memory" && fEl) {
     renderFidelityDebug(fEl);
@@ -1474,7 +1525,10 @@ async function reloadAll(announce) {
       STATE.wxFeeds = wf;
       const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
       const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
-      if (STATE.tab === "channels" && isIm) safeRender(renderChannels, "tab-channels");
+      const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
+      if ((STATE.tab === "channels" || inDebugRaw) && isIm) {
+        safeRender(renderChannels, inDebugRaw ? "tab-debug-raw-stage" : "tab-channels");
+      }
     });
     const pCh = fetch(chUrl).then(r => r.json()).then(ch => {
       STATE.channels = ch;
@@ -1483,9 +1537,16 @@ async function reloadAll(announce) {
         renderTodayRailSlot();
       }
       if (STATE.tab === "plugins") safeRender(renderPlugins, "tab-plugins");
+      if (STATE.tab === "warehouse" && typeof loadWarehouse === "function") {
+        loadWarehouse(Boolean(announce), { skipChannelsFetch: true });
+      }
+      if (STATE.tab === "debug" && STATE.debugSub === "raw" && typeof renderDebugRawInspector === "function") {
+        safeRender(renderDebugRawInspector, "tab-debug-raw");
+      }
       if (STATE.tab === "channels") {
         safeRender(renderChannels, "tab-channels");
-        const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel);
+        const selCh = (ch.channels || []).find(c => c.source === STATE.selectedChannel)
+          || (ch.builtin_modules || []).find(m => m.source === STATE.selectedChannel);
         if (selCh) {
           const isIm = selCh.is_plugin && (selCh.ui_views || []).includes("im_threads");
           const isRes = selCh.category === "reserved" || selCh.category === "planned";
@@ -1518,6 +1579,7 @@ async function reloadAll(announce) {
       if (STATE.tab === "debug") {
         if (STATE.debugSub === "memory") safeRender(renderFidelityDebug, "tab-debug-fidelity");
         else if (STATE.debugSub === "benchmarks") safeRender(renderBenchmarks, "tab-benchmarks");
+        else if (STATE.debugSub === "raw" && typeof renderDebugRawInspector === "function") safeRender(renderDebugRawInspector, "tab-debug-raw");
         else safeRender(renderQuery, "tab-query");
       }
       scheduleSidebarRender();
@@ -1591,11 +1653,7 @@ function _bindSidebarEvents() {
       const tab = btn.dataset.tab || "today";
       const ch = btn.dataset.channel || undefined;
       switchTab(tab, ch);
-    } else if (act === "toggle-more") {
-      STATE.sidebarMoreOpen = !STATE.sidebarMoreOpen;
-      renderSidebar();
     } else if (act === "open-market") {
-      STATE.sidebarMoreOpen = true;
       STATE.pluginsSub = "market";
       STATE.pluginOriginFilter = "all";
       switchTab("plugins");
@@ -1611,6 +1669,8 @@ function _bindSidebarEvents() {
       if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
     } else if (act === "open-feedback") {
       openFeedbackModal();
+    } else if (act === "open-settings") {
+      openSettingsModal();
     } else if (act === "open-telemetry") {
       openTelemetryModal();
     } else if (act === "dismiss-telemetry-invite") {
@@ -1645,28 +1705,6 @@ function renderSidebar() {
   const footEl = document.getElementById("sidebarFoot");
   if (!navEl || !footEl) return;
 
-  const chData = STATE.channels || {};
-  const all = chData.channels || [];
-  const isReserved = c => c.category === "reserved" || c.category === "planned";
-  // REC-280 & REC-275: Hide Obsidian (unified into Knowledge tab), vault (primary nav), disabled built-ins, and reserved slots from sidebar Channels.
-  const isHiddenFromChannelsSidebar = c => (
-    c.source === "vault"
-    || c.source === "notes.obsidian"
-    || c.unified_into === "knowledge"
-    || c.enabled === false
-    || isReserved(c)
-  );
-
-  const coreSources = all
-    .filter(c => !c.is_plugin && !isHiddenFromChannelsSidebar(c))
-    .sort((a, b) => {
-      const ia = CHANNEL_ORDER.indexOf(a.source);
-      const ib = CHANNEL_ORDER.indexOf(b.source);
-      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-    });
-  const pluginSources = all.filter(c => c.is_plugin && !isHiddenFromChannelsSidebar(c));
-  const unifiedConnectors = [...coreSources, ...pluginSources];
-
   const primaryItems = [
     {
       tab: "today",
@@ -1684,6 +1722,12 @@ function renderSidebar() {
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 0-7 7c0 2.5 1.3 4.7 3.3 6L9 19h6l.7-4c2-1.3 3.3-3.5 3.3-6a7 7 0 0 0-7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>`,
     },
     {
+      tab: "warehouse",
+      label: "数据源",
+      activeTabs: ["warehouse", "plugins", "channels"],
+      ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v5m7.8 8.5-4.3-2.5M4.2 16.5l4.3-2.5"/></svg>`,
+    },
+    {
       tab: "agents",
       label: "接入 Agent",
       ic: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
@@ -1694,24 +1738,6 @@ function renderSidebar() {
       ic: channelIconSvg("vault"),
     },
   ];
-
-  const inMoreTab = STATE.tab === "plugins" || STATE.tab === "profiles" || STATE.tab === "channels";
-  if (STATE._sbLastTab !== STATE.tab) {
-    STATE._sbLastTab = STATE.tab;
-    if (inMoreTab) STATE.sidebarMoreOpen = true;
-  }
-  const isMoreOpen = Boolean(STATE.sidebarMoreOpen);
-
-  const renderSourceNav = (c) => {
-    const isOn = STATE.tab === "channels" && STATE.selectedChannel === c.source;
-    const iconKey = c.is_plugin ? (c.icon || "plug") : c.source;
-    const fullTitle = channelDisplayName(c);
-    const shortName = typeof channelSidebarName === "function" ? channelSidebarName(c) : fullTitle;
-    return `<button type="button" class="sb-item sb-sub-item ${isOn ? "on" : ""}" data-sb-action="switch-tab" data-tab="channels" data-channel="${esc(c.source)}" title="${esc(fullTitle)}">
-      <span class="sb-ic">${channelIconSvg(iconKey)}</span>
-      <span class="sb-name">${esc(shortName)}</span>
-    </button>`;
-  };
 
   const ov = STATE.overview || {};
   const atlas = STATE.memAtlas || {};
@@ -1802,50 +1828,18 @@ function renderSidebar() {
   if (!projExpanded && STATE.project && !visibleProjs.includes(STATE.project)) {
     visibleProjs = [...projNames.slice(0, SB_TOP_PROJECTS_CAP - 1), STATE.project];
   }
-  const totalEvents = all.reduce((s, c) => s + ((c.counts || {}).total || 0), 0);
 
   const prevNavScroll = navEl.scrollTop || 0;
   navEl.innerHTML = `
     <nav class="sb-primary" aria-label="主导航">
-      ${primaryItems.map(it => `
-        <button type="button" class="sb-item ${STATE.tab === it.tab ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
-          <span class="sb-ic">${it.ic}</span>
-          <span class="sb-name">${esc(it.label)}</span>
-        </button>
-      `).join("")}
-
-      <button type="button" class="sb-item sb-more-btn ${isMoreOpen ? "open" : ""} ${(!isMoreOpen && inMoreTab) ? "on" : ""}" data-sb-action="toggle-more" aria-expanded="${isMoreOpen ? "true" : "false"}" aria-controls="sidebarMorePanel">
-        <span class="sb-ic" aria-hidden="true">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>
-        </span>
-        <span class="sb-name">更多</span>
-        <span class="sb-chev" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
-        </span>
-      </button>
-
-      <div id="sidebarMorePanel" class="sb-more-panel ${isMoreOpen ? "" : "hidden"}">
-        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "plugins" ? "on" : ""}" data-sb-action="switch-tab" data-tab="plugins">
-          <span class="sb-ic">${channelIconSvg("plug")}</span>
-          <span class="sb-name">连接器市场</span>
-        </button>
-        <button type="button" class="sb-item sb-sub-item ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles">
-          <span class="sb-ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></span>
-          <span class="sb-name">项目档案</span>
-        </button>
-        <div class="sb-sub-sec">
-          <span>数据通道</span>
-          <button type="button" class="sb-sec-add" data-sb-action="open-market" title="前往连接器市场添加或管理连接器" aria-label="添加或管理连接器">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          </button>
-        </div>
-        ${unifiedConnectors.length
-          ? unifiedConnectors.map(renderSourceNav).join("")
-          : `<button type="button" class="sb-item sb-sub-item sb-muted-item" data-sb-action="open-market">
-               <span class="sb-ic">${channelIconSvg("plug")}</span>
-               <span class="sb-name">发现与管理连接器…</span>
-             </button>`}
-      </div>
+      ${primaryItems.map(it => {
+        const isActive = Array.isArray(it.activeTabs) ? it.activeTabs.includes(STATE.tab) : STATE.tab === it.tab;
+        return `
+          <button type="button" class="sb-item ${isActive ? "on" : ""}" data-sb-action="switch-tab" data-tab="${esc(it.tab)}">
+            <span class="sb-ic">${it.ic}</span>
+            <span class="sb-name">${esc(it.label)}</span>
+          </button>`;
+      }).join("")}
     </nav>
 
     <div class="sb-proj-section">
@@ -1854,6 +1848,7 @@ function renderSidebar() {
         <div style="display:inline-flex;align-items:center;gap:4px;">
           ${STATE.project ? `<button type="button" class="sb-proj-clear" data-sb-action="clear-project" title="查看全部项目">全部</button>` : ""}
           ${hasMoreProjs && projExpanded ? `<button type="button" class="sb-proj-clear" data-sb-action="toggle-projects" title="收起全部项目">收起</button>` : ""}
+          <button type="button" class="sb-proj-link ${STATE.tab === "profiles" ? "on" : ""}" data-sb-action="switch-tab" data-tab="profiles" title="管理项目档案">档案 ›</button>
         </div>
       </div>
       <div class="sb-proj-list" role="list">
@@ -1919,17 +1914,11 @@ function renderSidebar() {
     <div class="sb-foot-row">
       <button type="button" class="sb-engine-status sb-engine-btn" data-sb-action="check-update" title="${esc(curVerTag ? `本地引擎就绪 · ${curVerTag} · 点击检查更新` : "点击检查更新")}"><span class="sb-engine-dot" aria-hidden="true"></span><span>${STATE.appUpdateChecking ? "正在检查更新…" : "本地引擎就绪"}</span></button>
       <div class="sb-foot-btns">
-        <button type="button" class="sb-debug-btn" data-sb-action="open-onboarding" title="打开新手引导与配置体检">
-          <span>引导</span>
-        </button>
-        <button type="button" class="sb-debug-btn" data-sb-action="open-telemetry" title="用户体验改进计划（匿名统计与明文预览）">
-          <span>统计</span>
-        </button>
         <button type="button" class="sb-debug-btn" data-sb-action="open-feedback" title="提交问题或建议">
           <span>反馈</span>
         </button>
-        <button type="button" class="sb-debug-btn ${STATE.tab === "debug" ? "on" : ""}" data-sb-action="switch-tab" data-tab="debug" title="开发者调试与评测">
-          <span>调试</span>
+        <button type="button" class="sb-debug-btn ${STATE.settingsModalOpen || STATE.tab === "debug" ? "on" : ""}" data-sb-action="open-settings" title="应用设置与开发者调试">
+          <span>设置</span>
         </button>
       </div>
     </div>
@@ -2312,7 +2301,148 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && STATE.updateModalOpen) {
     closeUpdateModal();
   }
+  if (ev.key === "Escape" && STATE.settingsModalOpen) {
+    closeSettingsModal();
+  }
+  if (ev.key === "Escape" && STATE.warehouseConfigSource && typeof closeWarehouseConfig === "function") {
+    closeWarehouseConfig();
+  }
 });
+
+// ==================== Global Settings Modal (Theme, Onboarding, Telemetry & Developer Debug) ====================
+function _bindSettingsModalEvents() {
+  const modal = document.getElementById("settingsModal");
+  if (!modal || modal.dataset.settingsBound === "1") return;
+  modal.dataset.settingsBound = "1";
+  modal.addEventListener("click", (ev) => {
+    if (ev.target === modal) {
+      closeSettingsModal();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-settings-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.settingsAction;
+    if (act === "close") {
+      closeSettingsModal();
+    } else if (act === "set-theme") {
+      const next = btn.dataset.theme || "system";
+      STATE.theme = next;
+      try { localStorage.setItem("rm_theme", next); } catch (_) {}
+      applyTheme();
+      renderSettingsModal();
+    } else if (act === "open-onboarding") {
+      closeSettingsModal();
+      if (typeof openOnboardingOverlay === "function") openOnboardingOverlay();
+    } else if (act === "open-telemetry") {
+      closeSettingsModal();
+      openTelemetryModal();
+    } else if (act === "open-feedback") {
+      closeSettingsModal();
+      openFeedbackModal();
+    } else if (act === "check-update") {
+      closeSettingsModal();
+      checkAppUpdateNow();
+    } else if (act === "open-debug") {
+      const dsub = btn.dataset.dsub || "raw";
+      closeSettingsModal();
+      STATE.debugSub = dsub;
+      switchTab("debug");
+    }
+  });
+}
+
+function openSettingsModal() {
+  _bindSettingsModalEvents();
+  const modal = document.getElementById("settingsModal");
+  if (!modal) return;
+  STATE.settingsModalOpen = true;
+  renderSettingsModal();
+  modal.classList.remove("hidden");
+  renderSidebar();
+}
+
+function closeSettingsModal() {
+  const modal = document.getElementById("settingsModal");
+  if (modal) modal.classList.add("hidden");
+  STATE.settingsModalOpen = false;
+  renderSidebar();
+}
+
+function renderSettingsModal() {
+  const body = document.getElementById("settingsModalBody");
+  if (!body) return;
+  const theme = STATE.theme || "system";
+  const upd = STATE.appUpdate || {};
+  const curVerTag = upd.current_version ? _formatVersionTag(upd.current_version) : "";
+  const tel = STATE.telemetry || {};
+  const telOn = Boolean(tel.enabled);
+  body.innerHTML = `
+    <div class="settings-sec">
+      <div class="settings-sec-title">常规与外观</div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">外观主题</div>
+          <div class="settings-row-s">浅色、深色或自动跟随 macOS 系统外观</div>
+        </div>
+        <div class="md-seg" role="tablist" aria-label="外观主题">
+          <button type="button" class="md-seg-btn ${theme === "system" ? "on" : ""}" data-settings-action="set-theme" data-theme="system">跟随系统</button>
+          <button type="button" class="md-seg-btn ${theme === "light" ? "on" : ""}" data-settings-action="set-theme" data-theme="light">浅色</button>
+          <button type="button" class="md-seg-btn ${theme === "dark" ? "on" : ""}" data-settings-action="set-theme" data-theme="dark">深色</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">新手引导与权限体检</div>
+          <div class="settings-row-s">复查本地采集权限、客户端接入与默认配置</div>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-onboarding">打开引导</button>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">用户体验改进计划</div>
+          <div class="settings-row-s">当前状态：${telOn ? "已开启匿名统计" : "未开启（默认关闭）"} · 可查看完整明文预览</div>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-telemetry">查看设置</button>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">版本与问题反馈</div>
+          <div class="settings-row-s">${curVerTag ? `当前版本 ${esc(curVerTag)}` : "本地桌面引擎就绪"} · 诊断日志自动脱敏</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="check-update">检查更新</button>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-feedback">提交反馈</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="settings-sec settings-sec--dev">
+      <div class="settings-sec-title">开发者与调试模式</div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">L0 原始采集检验器</div>
+          <div class="settings-row-s">仅在排查采集漏录、校对语音转写、或检查折叠后的工具调用原文时进入；日常浏览不展示原始正文</div>
+        </div>
+        <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-settings-action="open-debug" data-dsub="raw">打开 L0 检验器 →</button>
+      </div>
+      <div class="settings-row">
+        <div>
+          <div class="settings-row-t">检索联调与评测套件</div>
+          <div class="settings-row-s">上下文召回探针、基准评测回归与记忆忠实度裁决</div>
+        </div>
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-settings-action="open-debug" data-dsub="query">进入调试台 →</button>
+      </div>
+    </div>
+  `;
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("rm:themechange", () => {
+    if (STATE.tab === "warehouse" && typeof renderWarehouse === "function") {
+      renderWarehouse();
+    }
+  });
+}
 
 // ==================== Opt-In Experience Improvement Telemetry Modal (REC-269) ====================
 const TELEMETRY_UI = {

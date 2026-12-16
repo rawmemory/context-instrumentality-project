@@ -180,6 +180,7 @@ class ChatAllowlistUpdateIn(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=256)
     allow: bool
     project: str | None = None
+    clear_project: bool = False
     tier: Literal["shareable", "redacted", "local_only"] = "shareable"
     source: str | None = None
 
@@ -243,6 +244,11 @@ class FeedPrivacyIn(BaseModel):
 class SourceEventPrivacyIn(BaseModel):
     event_id: str = Field(..., min_length=1, max_length=256)
     tier: Literal["local_only", "redacted", "shareable"] = "shareable"
+
+
+class ClipboardStarIn(BaseModel):
+    event_id: str = Field(..., min_length=1, max_length=256)
+    saved: bool = True
 
 
 class SourceEventPromoteIn(BaseModel):
@@ -846,6 +852,218 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
                 "local_only": int(r["local_only"] or 0),
                 "last_t_start": int(r["last_t_start"] or 0),
             }
+    finally:
+        if owned_conn:
+            active_conn.close()
+    return out
+
+
+def _warehouse_metrics_snapshot(
+    db_path: Path,
+    *,
+    conn: sqlite3.Connection | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Compute fast index-backed Context Warehouse stats (total, effective context, adaptive 24h/7d/30d heartbeats, streak)."""
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    now_dt = datetime.fromtimestamp(now / 1000.0)
+    today_dt = now_dt.date()
+    today_str = today_dt.isoformat()
+    yesterday_dt = today_dt - timedelta(days=1)
+
+    # Build slot specs (key, human_label) for all 3 adaptive heartbeat windows:
+    # - 24h: 24 rolling 1-hour slots ending at current hour
+    # - 7d:  28 rolling 6-hour slots (凌晨/上午/下午/晚间) ending at current 6-hour block
+    # - 30d: 30 daily slots ending today
+    cur_hour_dt = now_dt.replace(minute=0, second=0, microsecond=0)
+    slots_24h_specs: list[tuple[str, str]] = []
+    for i in range(24):
+        hdt = cur_hour_dt - timedelta(hours=23 - i)
+        hkey = hdt.strftime("%Y-%m-%d %H")
+        if hdt.date() == today_dt:
+            hlbl = f"今天 {hdt.strftime('%H:00')}"
+        elif hdt.date() == yesterday_dt:
+            hlbl = f"昨天 {hdt.strftime('%H:00')}"
+        else:
+            hlbl = hdt.strftime("%m-%d %H:00")
+        slots_24h_specs.append((hkey, hlbl))
+
+    period_names = ("凌晨", "上午", "下午", "晚间")
+    cur_block_dt = now_dt.replace(hour=(now_dt.hour // 6) * 6, minute=0, second=0, microsecond=0)
+    slots_7d_specs: list[tuple[str, str]] = []
+    for i in range(28):
+        bdt = cur_block_dt - timedelta(hours=6 * (27 - i))
+        b_idx = bdt.hour // 6
+        bkey = f"{bdt.date().isoformat()}-{b_idx}"
+        blbl = f"{bdt.strftime('%m-%d')} {period_names[b_idx]}"
+        slots_7d_specs.append((bkey, blbl))
+
+    days_30_keys = [(today_dt - timedelta(days=29 - i)).isoformat() for i in range(30)]
+    week_cutoff_str = (today_dt - timedelta(days=6)).isoformat()
+    cutoff_90_ms = int((datetime.combine(today_dt - timedelta(days=89), datetime.min.time())).timestamp() * 1000)
+    cutoff_7d_ms = int((cur_block_dt - timedelta(hours=6 * 27)).timestamp() * 1000)
+
+    out: dict[str, Any] = {
+        "by_source": {},
+        "daily_by_source": {},
+        "hourly_by_source": {},
+        "sixh_by_source": {},
+        "days_30_keys": days_30_keys,
+        "slots_24h_specs": slots_24h_specs,
+        "slots_7d_specs": slots_7d_specs,
+        "streak_days": 0,
+        "week_new_events": 0,
+        "distilled_memories": 0,
+        "collector_health": {},
+    }
+    if conn is None and not db_path.is_file():
+        return out
+    owned_conn = conn is None
+    active_conn = conn
+    if active_conn is None:
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn.row_factory = sqlite3.Row
+    try:
+        # 1. Covering-index aggregation per source (never touches body_text blobs)
+        rows = active_conn.execute(
+            """SELECT source,
+                      COUNT(*) AS total,
+                      SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END) AS shareable,
+                      SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END) AS local_only,
+                      SUM(CASE WHEN privacy_tier != 'local_only'
+                                AND valid_until IS NOT NULL AND valid_until <= ?
+                          THEN 1 ELSE 0 END) AS expired,
+                      SUM(CASE WHEN privacy_tier != 'local_only'
+                                AND (valid_until IS NULL OR valid_until > ?)
+                                AND (
+                                    COALESCE(body_char_len, 0) >= 15
+                                    OR (source = 'calendar.local' AND COALESCE(body_char_len, 0) >= 2)
+                                )
+                          THEN 1 ELSE 0 END) AS effective,
+                      SUM(COALESCE(body_char_len, 0)) AS total_chars,
+                      SUM(CASE WHEN privacy_tier != 'local_only'
+                                AND (valid_until IS NULL OR valid_until > ?)
+                                AND (
+                                    COALESCE(body_char_len, 0) >= 15
+                                    OR (source = 'calendar.local' AND COALESCE(body_char_len, 0) >= 2)
+                                )
+                          THEN COALESCE(body_char_len, 0) ELSE 0 END) AS effective_chars
+               FROM raw_events
+               WHERE deleted = 0
+               GROUP BY source""",
+            (now, now, now),
+        ).fetchall()
+        for r in rows:
+            src = str(r["source"] or "")
+            if not src:
+                continue
+            total = int(r["total"] or 0)
+            shareable = int(r["shareable"] or 0)
+            local_only = int(r["local_only"] or 0)
+            expired = int(r["expired"] or 0)
+            effective = int(r["effective"] or 0)
+            out["by_source"][src] = {
+                "total": total,
+                "shareable": shareable,
+                "local_only": local_only,
+                "expired": expired,
+                "effective": effective,
+                "filtered_short": max(0, shareable - expired - effective),
+                "total_chars": int(r["total_chars"] or 0),
+                "effective_chars": int(r["effective_chars"] or 0),
+            }
+
+        # 2. Fast range scan via idx_raw_active_time_source for 30-day heartbeats, 7-day delta, and 90-day streak
+        day_rows = active_conn.execute(
+            """SELECT source,
+                      date(t_start / 1000, 'unixepoch', 'localtime') AS day_str,
+                      COUNT(*) AS cnt
+               FROM raw_events
+               WHERE deleted = 0 AND t_start >= ?
+               GROUP BY source, day_str""",
+            (cutoff_90_ms,),
+        ).fetchall()
+        active_days_all: set[str] = set()
+        week_new = 0
+        daily_map: dict[str, dict[str, int]] = {}
+        for r in day_rows:
+            src = str(r["source"] or "")
+            day_str = str(r["day_str"] or "")
+            cnt = int(r["cnt"] or 0)
+            if not src or not day_str or src == "vault":
+                continue
+            if cnt > 0:
+                if day_str <= today_str:
+                    active_days_all.add(day_str)
+                    if week_cutoff_str <= day_str <= today_str:
+                        week_new += cnt
+                daily_map.setdefault(src, {})[day_str] = cnt
+        out["daily_by_source"] = daily_map
+        out["week_new_events"] = week_new
+
+        # 2b. Fast 7-day covering-index hourly scan for 24h (24x1h) and 7d (28x6h) adaptive heartbeat windows
+        hour_rows = active_conn.execute(
+            """SELECT source,
+                      strftime('%Y-%m-%d %H', t_start / 1000, 'unixepoch', 'localtime') AS hour_str,
+                      COUNT(*) AS cnt
+               FROM raw_events
+               WHERE deleted = 0 AND t_start >= ? AND t_start <= ?
+               GROUP BY source, hour_str""",
+            (cutoff_7d_ms, now),
+        ).fetchall()
+        hourly_map: dict[str, dict[str, int]] = {}
+        sixh_map: dict[str, dict[str, int]] = {}
+        for r in hour_rows:
+            src = str(r["source"] or "")
+            hstr = str(r["hour_str"] or "")
+            cnt = int(r["cnt"] or 0)
+            if not src or not hstr or src == "vault" or cnt <= 0 or len(hstr) < 13:
+                continue
+            hourly_map.setdefault(src, {})[hstr] = cnt
+            day_part = hstr[:10]
+            try:
+                hr_int = int(hstr[11:13])
+            except ValueError:
+                continue
+            bkey = f"{day_part}-{hr_int // 6}"
+            src_sixh = sixh_map.setdefault(src, {})
+            src_sixh[bkey] = src_sixh.get(bkey, 0) + cnt
+        out["hourly_by_source"] = hourly_map
+        out["sixh_by_source"] = sixh_map
+
+        # Compute consecutive precipitation streak ending today (or yesterday if today hasn't synced yet)
+        streak = 0
+        cursor_dt = today_dt if today_dt.isoformat() in active_days_all else (today_dt - timedelta(days=1))
+        for _ in range(90):
+            if cursor_dt.isoformat() in active_days_all:
+                streak += 1
+                cursor_dt -= timedelta(days=1)
+            else:
+                break
+        out["streak_days"] = streak
+
+        # 3. Distilled active L3 memories count
+        with contextlib.suppress(sqlite3.Error):
+            mrow = active_conn.execute("SELECT COUNT(*) FROM memories WHERE status = 'active'").fetchone()
+            out["distilled_memories"] = int(mrow[0] or 0) if mrow else 0
+
+        # 4. Collector status table (health messages / errors — latest row wins per source & collector)
+        with contextlib.suppress(sqlite3.Error):
+            for cr in active_conn.execute(
+                "SELECT source, collector, status, message, updated_at FROM collector_status ORDER BY updated_at ASC"
+            ).fetchall():
+                c_entry = {
+                    "collector": str(cr["collector"] or ""),
+                    "status": str(cr["status"] or ""),
+                    "message": str(cr["message"] or ""),
+                    "updated_at": int(cr["updated_at"] or 0),
+                }
+                c_source = str(cr["source"] or "").strip()
+                c_collector = str(cr["collector"] or "").strip()
+                if c_source:
+                    out["collector_health"][c_source] = c_entry
+                if c_collector:
+                    out["collector_health"][c_collector] = c_entry
     finally:
         if owned_conn:
             active_conn.close()
@@ -2928,6 +3146,7 @@ def build_channels_and_vault_router(
         project: str | None,
         *,
         source: str | None = None,
+        clear_project: bool = False,
     ) -> int:
         if new_tier not in _VALID_PRIVACY_TIERS:
             return 0
@@ -2966,7 +3185,8 @@ def build_channels_and_vault_router(
             for rid in matched_ids:
                 store.update_raw_privacy(rid, new_tier, lock=new_tier != "shareable")  # type: ignore[arg-type]
                 updated += 1
-            if project:
+            if project or clear_project:
+                next_project = project if project else None
                 with store._tx(True) as conn:
                     for rid in matched_ids:
                         row = conn.execute(
@@ -2976,24 +3196,32 @@ def build_channels_and_vault_router(
                         if row is None:
                             continue
                         payload = json.loads(row["event_json"] or "{}")
-                        payload["project"] = project
+                        if next_project:
+                            payload["project"] = next_project
+                        else:
+                            payload.pop("project", None)
                         conn.execute(
                             "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
                             (
-                                project,
+                                next_project,
                                 json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                                 now,
                                 rid,
                             ),
                         )
                         conn.execute(
-                            "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
-                            (rid, f"project:{project}"),
+                            "DELETE FROM event_anchors WHERE event_id=? AND anchor LIKE 'project:%'",
+                            (rid,),
                         )
+                        if next_project:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                                (rid, f"project:{next_project}"),
+                            )
                     for ep_id in touched_episodes:
                         conn.execute(
                             "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
-                            (project, now, ep_id),
+                            (next_project, now, ep_id),
                         )
         return updated
 
@@ -4358,7 +4586,11 @@ def build_channels_and_vault_router(
                     "collector_name": spec_meta.get("collector_name"),
                     "description": pl.get("description", ""),
                     "disclaimer": pl.get("disclaimer", ""),
-                    "ui_views": pl.get("ui_views", ["raw_stream"]),
+                    "ui_views": (
+                        list(spec_meta.get("ui_views") or ["status_only"])
+                        if spec_meta.get("unified_into") == "connectors"
+                        else pl.get("ui_views", ["raw_stream"])
+                    ),
                     "surface_labels": pl.get("surface_labels", {}),
                     "capabilities": pl.get("capabilities", []),
                     "settings_schema": pl.get("settings_schema", []),
@@ -4384,6 +4616,317 @@ def build_channels_and_vault_router(
             "chat_inbox_dir": str(inbox_dir),
             "chat_allowlist": chat_al,
             "im_sessions": im_sessions,
+        }
+
+    warehouse_cache: dict[str, Any] = {"sig": None, "data": None}
+    warehouse_lock = threading.Lock()
+
+    @router.get("/api/channels/warehouse-summary")
+    def channels_warehouse_summary(refresh: bool = False) -> dict[str, Any]:
+        """Return Context Warehouse summary: 2-ring Sunburst (total vs effective context) + 30-day heartbeats."""
+        db_path = root / "hub.sqlite3"
+        status_payload = channels_status(refresh=refresh)
+        now_ms = int(time.time() * 1000)
+        today_str = datetime.fromtimestamp(now_ms / 1000.0).date().isoformat()
+        time_bucket = (today_str, now_ms // 60_000)
+
+        snap: dict[str, Any] | None = None
+        with channels_ro_db["lock"]:
+            conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
+            if conn is not None and db_sig is not None:
+                cache_key = (db_sig, time_bucket)
+                with warehouse_lock:
+                    if not refresh and warehouse_cache["sig"] == cache_key and warehouse_cache["data"] is not None:
+                        snap = warehouse_cache["data"]
+                if snap is None:
+                    snap_sig = db_sig
+                    in_tx = False
+                    try:
+                        conn.execute("BEGIN")
+                        in_tx = True
+                        dv_row = conn.execute("PRAGMA data_version").fetchone()
+                        if dv_row:
+                            snap_sig = (db_sig[0], db_sig[1], int(dv_row[0]))
+                        snap = _warehouse_metrics_snapshot(db_path, conn=conn, now_ms=now_ms)
+                    finally:
+                        if in_tx:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("COMMIT")
+                    with warehouse_lock:
+                        warehouse_cache["sig"] = (snap_sig, time_bucket)
+                        warehouse_cache["data"] = snap
+        if snap is None:
+            snap = _warehouse_metrics_snapshot(db_path, now_ms=now_ms)
+
+        by_src = snap.get("by_source") or {}
+        daily_by_src = snap.get("daily_by_source") or {}
+        hourly_by_src = snap.get("hourly_by_source") or {}
+        sixh_by_src = snap.get("sixh_by_source") or {}
+        days_30_keys: list[str] = list(snap.get("days_30_keys") or [])
+        slots_24h_specs: list[tuple[str, str]] = list(snap.get("slots_24h_specs") or [])
+        slots_7d_specs: list[tuple[str, str]] = list(snap.get("slots_7d_specs") or [])
+        slots_30d_specs: list[tuple[str, str]] = [(d, d) for d in days_30_keys]
+        collector_health = snap.get("collector_health") or {}
+        im_sessions_all = status_payload.get("im_sessions") or []
+        doctors = status_payload.get("doctors") or {}
+        audio_doc = doctors.get("audio") if isinstance(doctors, dict) else {}
+        voice_icloud_pending = int((audio_doc or {}).get("icloud_stub_count") or 0)
+
+        # Include active channels plus disabled built-in modules and disabled community plugins
+        # so paused connectors stay visible in Context Warehouse and can be re-enabled in place.
+        candidate_channels: list[dict[str, Any]] = list(status_payload.get("channels") or [])
+        present_sources = {str(c.get("source") or "") for c in candidate_channels if c.get("source")}
+        for bm in status_payload.get("builtin_modules") or []:
+            bsrc = str(bm.get("source") or "")
+            bcat = str(bm.get("category") or "")
+            if not bsrc or bsrc == "vault" or bcat in ("reserved", "planned") or bsrc in present_sources:
+                continue
+            present_sources.add(bsrc)
+            candidate_channels.append(
+                {
+                    **bm,
+                    "source": bsrc,
+                    "is_plugin": False,
+                    "enabled": bool(bm.get("enabled", False)),
+                }
+            )
+        for pl in status_payload.get("plugins") or []:
+            psrc = str(pl.get("source_namespace") or "")
+            if not psrc or psrc == "vault" or psrc in present_sources or pl.get("builtin_promoted"):
+                continue
+            present_sources.add(psrc)
+            candidate_channels.append(
+                {
+                    "source": psrc,
+                    "plugin_id": pl.get("id"),
+                    "product_name": pl.get("name") or psrc,
+                    "icon": pl.get("icon") or "plug",
+                    "is_plugin": True,
+                    "builtin_official": False,
+                    "enabled": bool(pl.get("enabled", False)),
+                    "category": "plugin",
+                    "ui_views": list(pl.get("ui_views") or ["raw_stream"]),
+                    "last_run": pl.get("last_run"),
+                    "counts": pl.get("counts") or {},
+                }
+            )
+
+        plugin_run_status_labels = {
+            "auth_required": "需登录授权",
+            "cli_missing": "缺少本地工具",
+            "permission_denied": "缺少系统权限",
+            "timeout": "同步超时",
+            "degraded": "部分异常",
+        }
+
+        def _build_hb_slots(
+            specs: list[tuple[str, str]],
+            cmap: dict[str, int],
+            *,
+            is_warn: bool,
+            warn_tail: int,
+        ) -> list[dict[str, Any]]:
+            nz = sorted(int(cmap.get(k) or 0) for k, _ in specs if int(cmap.get(k) or 0) > 0)
+            slot_med = nz[len(nz) // 2] if nz else 1
+            total_len = len(specs)
+            built: list[dict[str, Any]] = []
+            for idx_s, (skey, slbl) in enumerate(specs):
+                sc = int(cmap.get(skey) or 0)
+                if is_warn and idx_s >= total_len - warn_tail and sc == 0:
+                    slvl = 3
+                elif sc <= 0:
+                    slvl = 0
+                elif sc >= slot_med:
+                    slvl = 2
+                else:
+                    slvl = 1
+                built.append({"key": skey, "label": slbl, "count": sc, "level": slvl})
+            return built
+
+        sources_out: list[dict[str, Any]] = []
+        seen_src: set[str] = set()
+        total_events = 0
+        effective_events = 0
+        total_chars = 0
+        effective_chars = 0
+        local_only_events = 0
+
+        for ch in candidate_channels:
+            src = str(ch.get("source") or "")
+            cat = str(ch.get("category") or "")
+            if not src or src == "vault" or cat in ("reserved", "planned") or src in seen_src:
+                continue
+            seen_src.add(src)
+            m = by_src.get(src) or {}
+            cnt_total = int(m.get("total") if "total" in m else ((ch.get("counts") or {}).get("total") or 0))
+            cnt_eff = int(m.get("effective") or 0)
+            cnt_local = int(m.get("local_only") if "local_only" in m else ((ch.get("counts") or {}).get("local_only") or 0))
+            cnt_expired = int(m.get("expired") or 0)
+            cnt_filtered = int(m.get("filtered_short") or 0)
+            ch_chars = int(m.get("total_chars") or 0)
+            ch_eff_chars = int(m.get("effective_chars") or 0)
+            last_t = int((ch.get("counts") or {}).get("last_t_start") or 0)
+            enabled = ch.get("enabled") is not False
+
+            day_counts = daily_by_src.get(src) or {}
+            c_health = collector_health.get(src) or collector_health.get(str(ch.get("collector_name") or "")) or {}
+            c_status = str(c_health.get("status") or "").lower()
+            c_msg = str(c_health.get("message") or "").strip()
+            c_updated = int(c_health.get("updated_at") or 0)
+            last_run = ch.get("last_run") if isinstance(ch.get("last_run"), dict) else None
+            last_run_failed = bool(last_run is not None and last_run.get("ok") is False)
+            last_run_at = int((last_run or {}).get("at_ms") or 0)
+
+            health_state = "ok"
+            health_label = "已就绪"
+            health_message = ""
+            if not enabled:
+                health_state = "paused"
+                health_label = "已暂停"
+            elif c_status in ("error", "failed", "degraded"):
+                health_state = "warn"
+                health_label = "同步异常"
+                health_message = c_msg or "最近一次同步出现异常，可前往配置排查"
+            elif last_run_failed and last_run is not None:
+                lr_status = str(last_run.get("status") or "").strip().lower()
+                lr_notes = [str(x).strip() for x in (last_run.get("notes") or []) if str(x).strip()]
+                health_state = "warn"
+                health_label = plugin_run_status_labels.get(lr_status, "同步异常")
+                health_message = lr_notes[0] if lr_notes else "最近一次连接器同步未完成，点击配置排查"
+            elif src == "voice" and voice_icloud_pending > 0:
+                health_state = "warn"
+                health_label = "待下载"
+                health_message = f"iCloud 有 {voice_icloud_pending:,} 份录音待下载，点击配置查看引导"
+            else:
+                # Use collector/plugin updated_at when event timestamps are future-dated (e.g. calendar events)
+                fallback_ts = max(c_updated, last_run_at)
+                ref_ts = fallback_ts if (last_t > now_ms and fallback_ts > 0) else (last_t if 0 < last_t <= now_ms else fallback_ts)
+                if ref_ts > 0:
+                    age_min = max(0, int((now_ms - ref_ts) / 60000))
+                    if age_min <= 15:
+                        health_state = "live"
+                        health_label = "实时"
+                    elif age_min < 60:
+                        health_state = "ok"
+                        health_label = f"{age_min} 分钟前"
+                    elif age_min < 1440:
+                        health_state = "ok"
+                        health_label = f"{age_min // 60} 小时前"
+                    else:
+                        health_state = "ok"
+                        health_label = f"{age_min // 1440} 天前"
+                elif cnt_total > 0:
+                    health_state = "ok"
+                    health_label = "已同步"
+                else:
+                    health_state = "ok"
+                    health_label = "等待采集"
+
+            is_warn = health_state == "warn"
+            hb_24h = _build_hb_slots(slots_24h_specs, hourly_by_src.get(src) or {}, is_warn=is_warn, warn_tail=2)
+            hb_7d = _build_hb_slots(slots_7d_specs, sixh_by_src.get(src) or {}, is_warn=is_warn, warn_tail=2)
+            hb_30d = _build_hb_slots(slots_30d_specs, day_counts, is_warn=is_warn, warn_tail=2)
+            days_30 = [{"date": s["key"], "count": s["count"], "level": s["level"]} for s in hb_30d]
+
+            ui_views = list(ch.get("ui_views") or [])
+            im_summary = None
+            if "im_threads" in ui_views:
+                allow_set = {str(x) for x in ((status_payload.get("chat_allowlist") or {}).get("allow_sessions") or [])}
+                src_sessions = [s for s in im_sessions_all if str(s.get("source") or "") == src]
+                allowed_s = sum(
+                    1
+                    for s in src_sessions
+                    if str(s.get("session_id") or "") in allow_set
+                    or str(s.get("privacy_tier") or "local_only") != "local_only"
+                    or bool(s.get("allowed"))
+                )
+                im_summary = {
+                    "total_sessions": len(src_sessions),
+                    "allowed_sessions": allowed_s,
+                    "local_only_sessions": max(0, len(src_sessions) - allowed_s),
+                }
+
+            eff_rate = round(cnt_eff / cnt_total, 4) if cnt_total > 0 else 0.0
+            total_events += cnt_total
+            effective_events += cnt_eff
+            total_chars += ch_chars
+            effective_chars += ch_eff_chars
+            local_only_events += cnt_local
+
+            sources_out.append(
+                {
+                    "source": src,
+                    "product_name": ch.get("product_name") or src,
+                    "icon": ch.get("icon") or src,
+                    "is_plugin": bool(ch.get("is_plugin")),
+                    "builtin_official": bool(ch.get("builtin_official")),
+                    "enabled": enabled,
+                    "category": cat,
+                    "ui_views": ui_views,
+                    "total": cnt_total,
+                    "effective": cnt_eff,
+                    "effective_rate": eff_rate,
+                    "local_only": cnt_local,
+                    "expired": cnt_expired,
+                    "filtered_short": cnt_filtered,
+                    "total_chars": ch_chars,
+                    "effective_chars": ch_eff_chars,
+                    "last_t_start": last_t,
+                    "health_state": health_state,
+                    "health_label": health_label,
+                    "health_message": health_message,
+                    "active_days_30": sum(1 for d in days_30 if d["count"] > 0),
+                    "days_30": days_30,
+                    "heartbeats": {
+                        "24h": hb_24h,
+                        "7d": hb_7d,
+                        "30d": hb_30d,
+                    },
+                    "im_summary": im_summary,
+                }
+            )
+
+        sources_out.sort(key=lambda item: (-item["total"], -item["total_chars"], item["source"]))
+        overall_rate = round(effective_events / total_events, 4) if total_events > 0 else 0.0
+
+        # Auto-select the densest recent heartbeat window so new & veteran users alike see a full, rhythmic pulse
+        active_src_list = [s for s in sources_out if s["total"] > 0]
+        if active_src_list:
+            fill_24h = sum(sum(1 for b in s["heartbeats"]["24h"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 24.0)
+            fill_7d = sum(sum(1 for b in s["heartbeats"]["7d"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 28.0)
+            fill_30d = sum(sum(1 for b in s["heartbeats"]["30d"] if b["count"] > 0) for s in active_src_list) / (len(active_src_list) * 30.0)
+            distinct_days_30 = len({
+                b["key"] for s in active_src_list for b in s["heartbeats"]["30d"] if b["count"] > 0
+            })
+            if distinct_days_30 >= 14 and fill_30d >= fill_7d * 0.92 and fill_30d >= fill_24h:
+                recommended_window = "30d"
+            elif fill_7d > 0 or fill_24h > 0:
+                if distinct_days_30 >= 10 and fill_30d > max(fill_7d, fill_24h):
+                    recommended_window = "30d"
+                elif fill_7d >= fill_24h and fill_7d > 0:
+                    recommended_window = "7d"
+                else:
+                    recommended_window = "24h"
+            elif fill_30d > 0:
+                recommended_window = "30d"
+            else:
+                recommended_window = "24h"
+        else:
+            recommended_window = "24h"
+
+        return {
+            "total_events": total_events,
+            "effective_events": effective_events,
+            "effective_rate": overall_rate,
+            "local_only_events": local_only_events,
+            "total_chars": total_chars,
+            "effective_chars": effective_chars,
+            "streak_days": int(snap.get("streak_days") or 0),
+            "week_new_events": int(snap.get("week_new_events") or 0),
+            "distilled_memories": int(snap.get("distilled_memories") or 0),
+            "effective_rule": "shareable_and_substantive_ge_15_chars",
+            "recommended_window": recommended_window,
+            "sources": sources_out,
         }
 
     @router.post("/api/channels/sync")
@@ -5126,9 +5669,12 @@ def build_channels_and_vault_router(
         else:
             allowed.discard(body.session_id)
             stiers[body.session_id] = "local_only"
-        if body.project:
-            pmap[body.session_id] = body.project.strip()
-        elif body.session_id in pmap and new_tier == "local_only":
+        cleaned_project = (body.project or "").strip()
+        clear_project = bool(body.clear_project)
+        if cleaned_project:
+            pmap[body.session_id] = cleaned_project
+            clear_project = False
+        elif clear_project or (body.session_id in pmap and new_tier == "local_only"):
             pmap.pop(body.session_id, None)
         saved = save_chat_allowlist(
             allowlist_path,
@@ -5140,7 +5686,11 @@ def build_channels_and_vault_router(
             },
         )
         updated = _apply_session_policy_to_store(
-            body.session_id, new_tier, pmap.get(body.session_id), source=body.source
+            body.session_id,
+            new_tier,
+            pmap.get(body.session_id),
+            source=body.source,
+            clear_project=clear_project,
         )
         _invalidate_doctors("chat")
         return {"allowlist": saved, "updated_messages": updated}
@@ -9364,6 +9914,41 @@ def build_channels_and_vault_router(
             _safe_sync_markdown(p)
         return {"ok": True, "session_id": body.session_id, "tier": body.tier, "updated": updated}
 
+    @router.post("/api/channels/clipboard/star")
+    def clipboard_toggle_star(body: ClipboardStarIn) -> dict[str, Any]:
+        """Toggle local saved/starred status on a clipboard event (REC-274)."""
+        now = now_ms()
+        with store._tx(True) as conn:
+            row = conn.execute(
+                "SELECT id, event_json FROM raw_events WHERE id=? AND source='clipboard' AND deleted=0",
+                (body.event_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Clipboard event not found")
+            payload = json.loads(row["event_json"] or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+            ctx = payload.setdefault("context", {})
+            if not isinstance(ctx, dict):
+                ctx = {}
+                payload["context"] = ctx
+            ctx["user_starred"] = bool(body.saved)
+            ctx["is_saved"] = bool(body.saved)
+            conn.execute(
+                "UPDATE raw_events SET event_json=?, revision=revision+1, updated_at=? WHERE id=?",
+                (
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                    now,
+                    body.event_id,
+                ),
+            )
+        return {
+            "ok": True,
+            "event_id": body.event_id,
+            "is_saved": bool(body.saved),
+            "user_starred": bool(body.saved),
+        }
+
     @router.get("/api/channels/source/{source}/events")
     def source_raw_events(
         source: str,
@@ -9373,6 +9958,8 @@ def build_channels_and_vault_router(
         project: str | None = None,
         q: str = "",
         privacy: str = "all",
+        saved: str | None = None,
+        board: str | None = None,
         days: int | None = None,
         limit: int = 80,
         focus_event_id: str | None = None,
@@ -9566,9 +10153,81 @@ def build_channels_and_vault_router(
                     "verified_count": ver_cnt,
                     "asr_count": max(0, rec_cnt - ver_cnt),
                 }
+            elif source == "clipboard":
+                boards_json_expr = (
+                    "CASE WHEN json_type(event_json, '$.context.shelf_boards') = 'array' "
+                    "THEN json_extract(event_json, '$.context.shelf_boards') ELSE '[]' END"
+                )
+                saved_sql_expr = f"""(
+                    CASE
+                        WHEN json_extract(event_json, '$.context.user_starred') IS NOT NULL
+                            THEN CASE WHEN json_extract(event_json, '$.context.user_starred') IN (1, 'true', 'True') THEN 1 ELSE 0 END
+                        WHEN json_extract(event_json, '$.context.is_saved') IN (1, 'true', 'True')
+                            OR json_extract(event_json, '$.context.pinned') IN (1, 'true', 'True')
+                            OR COALESCE(json_array_length({boards_json_expr}), 0) > 0
+                            THEN 1
+                        ELSE 0
+                    END
+                )"""
+                clip_cnt_row = conn.execute(
+                    f"""SELECT COUNT(*) AS total_cnt,
+                               SUM({saved_sql_expr}) AS saved_cnt
+                        FROM raw_events WHERE {base_sql}""",
+                    base_params,
+                ).fetchone()
+                clip_total = int((clip_cnt_row["total_cnt"] if clip_cnt_row else 0) or 0)
+                clip_saved = int((clip_cnt_row["saved_cnt"] if clip_cnt_row else 0) or 0)
+                clip_boards: dict[str, int] = {}
+                for br in conn.execute(
+                    f"""SELECT je.value AS board_name, COUNT(*) AS cnt
+                        FROM raw_events, json_each({boards_json_expr}) AS je
+                        WHERE {base_sql} AND {saved_sql_expr} = 1
+                          AND je.value IS NOT NULL AND TRIM(CAST(je.value AS TEXT)) != ''
+                        GROUP BY board_name
+                        ORDER BY cnt DESC
+                        LIMIT 20""",
+                    base_params,
+                ).fetchall():
+                    bname = str(br["board_name"] or "").strip()
+                    if bname:
+                        clip_boards[bname] = int(br["cnt"])
+                raw_saved_mode = str(saved or "").strip().lower()
+                focus_saved_override: str | None = None
+                clean_focus_check = (focus_event_id or "").strip()
+                if clean_focus_check and raw_saved_mode in {"", "auto"}:
+                    focus_state_row = conn.execute(
+                        f"SELECT {saved_sql_expr} AS is_sv FROM raw_events WHERE id=? AND source='clipboard' AND deleted=0 LIMIT 1",
+                        (clean_focus_check,),
+                    ).fetchone()
+                    if focus_state_row is not None:
+                        focus_saved_override = "saved" if int(focus_state_row["is_sv"] or 0) == 1 else "history"
+                resolved_tab = (
+                    raw_saved_mode
+                    if raw_saved_mode in {"saved", "history"}
+                    else (focus_saved_override or ("saved" if clip_saved > 0 else "history"))
+                )
+                stats = {
+                    "saved_count": clip_saved,
+                    "history_count": max(0, clip_total - clip_saved),
+                    "boards": clip_boards,
+                    "resolved_tab": resolved_tab,
+                }
 
             clauses = list(base_where)
             params: list[Any] = list(base_params)
+            if source == "clipboard":
+                req_saved = str(saved or "").strip().lower()
+                eff_saved = stats.get("resolved_tab") if req_saved == "auto" else req_saved
+                if eff_saved == "saved":
+                    clauses.append(f"{saved_sql_expr} = 1")
+                elif eff_saved == "history":
+                    clauses.append(f"{saved_sql_expr} = 0")
+                clean_board = (board or "").strip()
+                if clean_board and clean_board != "all":
+                    clauses.append(
+                        f"EXISTS (SELECT 1 FROM json_each({boards_json_expr}) WHERE value = ?)"
+                    )
+                    params.append(clean_board)
             if kind and kind != "all":
                 clauses.append("kind = ?")
                 params.append(kind)
@@ -9678,6 +10337,19 @@ def build_channels_and_vault_router(
                 "derived_memory_count": dc["derived_memory_count"] if dc else 0,
                 "derived_decision_count": dc["derived_decision_count"] if dc else 0,
             }
+            if str(r["source"]) == "clipboard":
+                raw_boards = ctx.get("shelf_boards") if isinstance(ctx.get("shelf_boards"), list) else []
+                clean_boards = [str(b).strip() for b in raw_boards if str(b or "").strip()]
+                user_starred = ctx.get("user_starred")
+                is_pinned = bool(ctx.get("pinned"))
+                if user_starred is not None:
+                    is_saved_item = bool(user_starred)
+                else:
+                    is_saved_item = bool(ctx.get("is_saved") or is_pinned or clean_boards)
+                item_out["is_saved"] = is_saved_item
+                item_out["pinned"] = is_pinned
+                item_out["user_starred"] = bool(user_starred) if user_starred is not None else None
+                item_out["shelf_boards"] = clean_boards
             if tv is not None:
                 item_out["transcript_status"] = tv["status"]
                 item_out["transcript_status_label"] = tv["label"]

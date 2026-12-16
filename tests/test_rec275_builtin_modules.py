@@ -295,7 +295,7 @@ let builtinModules = [
   { source: 'browser', product_name: 'Read for Agent', category: 'active', tier: 'builtin', builtin_official: false, toggleable: true, enabled: true, default_privacy: 'shareable', effective_privacy: 'shareable', counts: { total: 10 }, collector_name: 'browser' },
   { source: 'calendar.local', product_name: 'Apple 日历与提醒事项', category: 'builtin_official', tier: 'builtin', builtin_official: true, toggleable: true, enabled: true, default_privacy: 'shareable', effective_privacy: 'shareable', counts: { total: 4 }, collector_name: 'calendar', icon: 'calendar' },
   { source: 'notes.obsidian', product_name: 'Obsidian / 本地 Markdown 知识库', category: 'builtin_official', tier: 'builtin', builtin_official: true, toggleable: true, enabled: true, unified_into: 'knowledge', default_privacy: 'shareable', effective_privacy: 'shareable', counts: { total: 12 }, collector_name: 'obsidian', icon: 'doc' },
-  { source: 'dev.github', product_name: 'GitHub 开发活动', category: 'builtin_official', tier: 'builtin', builtin_official: true, toggleable: true, enabled: true, default_privacy: 'shareable', effective_privacy: 'shareable', counts: { total: 6 }, collector_name: 'github', icon: 'code' },
+  { source: 'dev.github', product_name: 'GitHub 开发活动', category: 'builtin_official', tier: 'builtin', builtin_official: true, toggleable: true, enabled: true, unified_into: 'connectors', ui_views: ['status_only'], default_privacy: 'shareable', effective_privacy: 'shareable', counts: { total: 6 }, collector_name: 'github', icon: 'code' },
 ];
 
 const communityPlugins = [
@@ -407,8 +407,9 @@ const dom = new JSDOM(payload.html, {
   const commHasToggle = Boolean(commSec.querySelector('[data-pl-action="toggle-enabled"][data-plugin-id="community-rss-isolated"]'));
   const commHasPrivacyToggle = Boolean(commSec.querySelector('[data-pl-action="toggle-privacy"][data-plugin-id="community-rss-isolated"]'));
 
-  // Sidebar shows dev.github before toggling OFF
+  // Context Warehouse consolidates all channels into a single sidebar entry (zero per-channel clutter in left rail).
   const sidebarBefore = Array.from(doc.querySelectorAll('#sidebarNav [data-tab="channels"]')).map((b) => b.dataset.channel);
+  const hasWarehouseNav = Boolean(doc.querySelector('#sidebarNav [data-tab="warehouse"]'));
 
   // Toggle dev.github built-in module OFF via one-click switch
   const ghSwitch = builtinSec.querySelector('[data-pl-action="toggle-builtin"][data-source="dev.github"]');
@@ -428,6 +429,7 @@ const dom = new JSDOM(payload.html, {
     obsKnowledgeCta,
     commHasToggle,
     commHasPrivacyToggle,
+    hasWarehouseNav,
     sidebarBefore,
     sidebarAfter,
     togglePosts,
@@ -449,9 +451,9 @@ const dom = new JSDOM(payload.html, {
     assert res["obsKnowledgeCta"] is True
     assert res["commHasToggle"] is True
     assert res["commHasPrivacyToggle"] is True
-    assert "dev.github" in res["sidebarBefore"]
-    assert "notes.obsidian" not in res["sidebarBefore"]
-    assert "dev.github" not in res["sidebarAfter"]
+    assert res["hasWarehouseNav"] is True
+    assert res["sidebarBefore"] == []
+    assert res["sidebarAfter"] == []
     assert res["togglePosts"] == [{"source": "dev.github", "enabled": False}]
     assert res["ghOffShowsZeroOverhead"] is True
 

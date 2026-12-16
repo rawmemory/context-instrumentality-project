@@ -3901,9 +3901,12 @@ function _bindTodayActions(host) {
         } else if (srcId === "vault" || srcId === "vault_t1") {
           switchTab("vault");
         } else if (srcId === "__channels__" || !srcId) {
-          switchTab("channels");
+          switchTab("warehouse");
         } else {
-          switchTab("channels", srcId);
+          switchTab("warehouse");
+          if (typeof openWarehouseConfig === "function") {
+            setTimeout(() => { if (STATE.tab === "warehouse") openWarehouseConfig(srcId); }, 80);
+          }
         }
       } else if (hAct === "chub-open-agents") {
         const targetTab = homeBtn.dataset.chubTab || "";

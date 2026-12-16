@@ -30,6 +30,7 @@ class ChannelSpec:
     unified_into: str | None = None
     consumption_mode: str = "narrative"  # "narrative" | "live_state" | "hybrid"
     icon: str = ""
+    ui_views: tuple[str, ...] = ("raw_stream",)
 
 
 BUILTIN_OFFICIAL_MODULE_SOURCES: frozenset[str] = frozenset(
@@ -169,9 +170,10 @@ CHANNEL_REGISTRY: tuple[ChannelSpec, ...] = (
         tier="builtin",
         toggleable=True,
         default_enabled=True,
-        unified_into=None,
+        unified_into="connectors",
         consumption_mode="hybrid",
         icon="code",
+        ui_views=("status_only",),
     ),
     ChannelSpec(
         channel_id="email",
@@ -204,8 +206,14 @@ CHANNEL_REGISTRY: tuple[ChannelSpec, ...] = (
 )
 
 
+def _spec_to_dict(spec: ChannelSpec) -> dict[str, Any]:
+    d = asdict(spec)
+    d["ui_views"] = list(spec.ui_views)
+    return d
+
+
 def list_channel_specs() -> list[dict[str, Any]]:
-    return [asdict(spec) for spec in CHANNEL_REGISTRY]
+    return [_spec_to_dict(spec) for spec in CHANNEL_REGISTRY]
 
 
 def get_channel_spec_by_source(source: str) -> ChannelSpec | None:
@@ -218,7 +226,7 @@ def get_channel_spec_by_source(source: str) -> ChannelSpec | None:
 
 def get_builtin_module_specs() -> list[dict[str, Any]]:
     """Return all official built-in channel & promoted official module specs (`tier == 'builtin'`)."""
-    return [asdict(spec) for spec in CHANNEL_REGISTRY if spec.tier == "builtin"]
+    return [_spec_to_dict(spec) for spec in CHANNEL_REGISTRY if spec.tier == "builtin"]
 
 
 def builtin_modules_config_path(data_dir: Path) -> Path:
