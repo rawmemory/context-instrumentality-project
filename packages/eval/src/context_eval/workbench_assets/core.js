@@ -117,6 +117,10 @@ const STATE = {
   showChatPaste: false,
   showChatConfig: false,
   showChatImportMenu: false,
+  showImDetailMore: false,
+  showImFilterMenu: false,
+  editingImProjectSessionId: null,
+  imProjectDraft: "",
   sessionFilter: "all",
   sessionQuery: "",
   wxSurface: "chat",
@@ -1288,9 +1292,16 @@ function switchTab(name, channelSource) {
   } else {
     STATE.tab = name;
   }
+  if (channelSource || STATE.tab !== "channels") {
+    STATE.showChatImportMenu = false;
+    STATE.showImDetailMore = false;
+    STATE.showImFilterMenu = false;
+    STATE.showVoiceMoreMenu = false;
+    STATE.editingImProjectSessionId = null;
+    STATE.imProjectDraft = "";
+  }
   if (channelSource) {
     STATE.selectedChannel = channelSource;
-    STATE.showChatImportMenu = false;
     STATE.showChatConfig = false;
     STATE.showChatPaste = false;
     STATE.showChatDistill = false;

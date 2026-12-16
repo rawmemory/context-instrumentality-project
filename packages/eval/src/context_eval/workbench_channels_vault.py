@@ -180,6 +180,7 @@ class ChatAllowlistUpdateIn(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=256)
     allow: bool
     project: str | None = None
+    clear_project: bool = False
     tier: Literal["shareable", "redacted", "local_only"] = "shareable"
     source: str | None = None
 
@@ -2928,6 +2929,7 @@ def build_channels_and_vault_router(
         project: str | None,
         *,
         source: str | None = None,
+        clear_project: bool = False,
     ) -> int:
         if new_tier not in _VALID_PRIVACY_TIERS:
             return 0
@@ -2966,7 +2968,8 @@ def build_channels_and_vault_router(
             for rid in matched_ids:
                 store.update_raw_privacy(rid, new_tier, lock=new_tier != "shareable")  # type: ignore[arg-type]
                 updated += 1
-            if project:
+            if project or clear_project:
+                next_project = project if project else None
                 with store._tx(True) as conn:
                     for rid in matched_ids:
                         row = conn.execute(
@@ -2976,24 +2979,32 @@ def build_channels_and_vault_router(
                         if row is None:
                             continue
                         payload = json.loads(row["event_json"] or "{}")
-                        payload["project"] = project
+                        if next_project:
+                            payload["project"] = next_project
+                        else:
+                            payload.pop("project", None)
                         conn.execute(
                             "UPDATE raw_events SET project=?, event_json=?, updated_at=? WHERE id=?",
                             (
-                                project,
+                                next_project,
                                 json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
                                 now,
                                 rid,
                             ),
                         )
                         conn.execute(
-                            "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
-                            (rid, f"project:{project}"),
+                            "DELETE FROM event_anchors WHERE event_id=? AND anchor LIKE 'project:%'",
+                            (rid,),
                         )
+                        if next_project:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO event_anchors(event_id, anchor) VALUES (?, ?)",
+                                (rid, f"project:{next_project}"),
+                            )
                     for ep_id in touched_episodes:
                         conn.execute(
                             "UPDATE episodes SET project=?, updated_at=? WHERE id=?",
-                            (project, now, ep_id),
+                            (next_project, now, ep_id),
                         )
         return updated
 
@@ -5126,9 +5137,12 @@ def build_channels_and_vault_router(
         else:
             allowed.discard(body.session_id)
             stiers[body.session_id] = "local_only"
-        if body.project:
-            pmap[body.session_id] = body.project.strip()
-        elif body.session_id in pmap and new_tier == "local_only":
+        cleaned_project = (body.project or "").strip()
+        clear_project = bool(body.clear_project)
+        if cleaned_project:
+            pmap[body.session_id] = cleaned_project
+            clear_project = False
+        elif clear_project or (body.session_id in pmap and new_tier == "local_only"):
             pmap.pop(body.session_id, None)
         saved = save_chat_allowlist(
             allowlist_path,
@@ -5140,7 +5154,11 @@ def build_channels_and_vault_router(
             },
         )
         updated = _apply_session_policy_to_store(
-            body.session_id, new_tier, pmap.get(body.session_id), source=body.source
+            body.session_id,
+            new_tier,
+            pmap.get(body.session_id),
+            source=body.source,
+            clear_project=clear_project,
         )
         _invalidate_doctors("chat")
         return {"allowlist": saved, "updated_messages": updated}
