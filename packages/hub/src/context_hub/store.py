@@ -882,6 +882,10 @@ class HubStore:
             "ON raw_events(source, privacy_tier, created_at, t_start) WHERE deleted = 0"
         )
         conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_raw_warehouse_stats "
+            "ON raw_events(source, privacy_tier, created_at, body_char_len, valid_until) WHERE deleted = 0"
+        )
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_empty_content "
             f"ON raw_events(source) WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}"
         )

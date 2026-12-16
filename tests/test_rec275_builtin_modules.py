@@ -407,9 +407,9 @@ const dom = new JSDOM(payload.html, {
   const commHasToggle = Boolean(commSec.querySelector('[data-pl-action="toggle-enabled"][data-plugin-id="community-rss-isolated"]'));
   const commHasPrivacyToggle = Boolean(commSec.querySelector('[data-pl-action="toggle-privacy"][data-plugin-id="community-rss-isolated"]'));
 
-  // REC-279: dev.github is a tool-type status_only connector consolidated into Connectors (not left-sidebar Channels),
-  // while calendar.local remains in sidebar Channels until toggled OFF.
+  // Context Warehouse consolidates all channels into a single sidebar entry (zero per-channel clutter in left rail).
   const sidebarBefore = Array.from(doc.querySelectorAll('#sidebarNav [data-tab="channels"]')).map((b) => b.dataset.channel);
+  const hasWarehouseNav = Boolean(doc.querySelector('#sidebarNav [data-tab="warehouse"]'));
 
   // Toggle dev.github built-in module OFF via one-click switch
   const ghSwitch = builtinSec.querySelector('[data-pl-action="toggle-builtin"][data-source="dev.github"]');
@@ -429,6 +429,7 @@ const dom = new JSDOM(payload.html, {
     obsKnowledgeCta,
     commHasToggle,
     commHasPrivacyToggle,
+    hasWarehouseNav,
     sidebarBefore,
     sidebarAfter,
     togglePosts,
@@ -450,10 +451,9 @@ const dom = new JSDOM(payload.html, {
     assert res["obsKnowledgeCta"] is True
     assert res["commHasToggle"] is True
     assert res["commHasPrivacyToggle"] is True
-    assert "calendar.local" in res["sidebarBefore"]
-    assert "dev.github" not in res["sidebarBefore"]
-    assert "notes.obsidian" not in res["sidebarBefore"]
-    assert "dev.github" not in res["sidebarAfter"]
+    assert res["hasWarehouseNav"] is True
+    assert res["sidebarBefore"] == []
+    assert res["sidebarAfter"] == []
     assert res["togglePosts"] == [{"source": "dev.github", "enabled": False}]
     assert res["ghOffShowsZeroOverhead"] is True
 

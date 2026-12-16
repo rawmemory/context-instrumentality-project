@@ -425,7 +425,7 @@ run().catch((e) => { console.error(e); process.exit(1); });
 """
     out = _run_jsdom(tmp_path, "rec274_279_p3", script)
     assert out["errs"] == [], f"Unexpected JSDOM errors: {out['errs']}"
-    assert "clipboard" in out["sidebarChannels"]
+    assert out["sidebarChannels"] == [], "All raw channels are consolidated under Context Warehouse"
     assert "dev.github" not in out["sidebarChannels"]
     assert "tool.custom" not in out["sidebarChannels"]
     assert out["clipQueries"][0] == "auto"

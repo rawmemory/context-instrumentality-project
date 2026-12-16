@@ -3116,6 +3116,8 @@ function _bindPluginsEvents(host) {
       }
     } else if (act === "open-knowledge") {
       switchTab("knowledge");
+    } else if (act === "back-warehouse") {
+      switchTab("warehouse");
     } else if (act === "toggle-builtin") {
       ev.stopPropagation();
       toggleBuiltinModule(btn.dataset.source || "", btn.dataset.enabled === "1");
@@ -3673,11 +3675,14 @@ function renderPlugins() {
     <div class="tl-head">
       <div>
         <h1 class="tl-title">连接器市场</h1>
-        <div class="tl-sub">管理官方与社区数据源，按需开启。</div>
+        <div class="tl-sub">管理官方与社区数据源，按需开启或安装扩展插件。</div>
       </div>
-      <div class="md-seg" role="tablist" aria-label="连接器市场视图">
-        <button type="button" class="md-seg-btn ${sub === "market" ? "on" : ""}" data-pl-action="set-sub" data-sub="market">连接器目录 (${cntAll})</button>
-        <button type="button" class="md-seg-btn ${sub === "author" ? "on" : ""}" data-pl-action="set-sub" data-sub="author">开发者工具</button>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-pl-action="back-warehouse">← 返回上下文仓</button>
+        <div class="md-seg" role="tablist" aria-label="连接器市场视图">
+          <button type="button" class="md-seg-btn ${sub === "market" ? "on" : ""}" data-pl-action="set-sub" data-sub="market">连接器目录 (${cntAll})</button>
+          <button type="button" class="md-seg-btn ${sub === "author" ? "on" : ""}" data-pl-action="set-sub" data-sub="author">开发者工具</button>
+        </div>
       </div>
     </div>
     ${bodyHtml}
@@ -3689,7 +3694,7 @@ async function loadConnectorFeeds(sourceFilter) {
   try {
     const qs = sourceFilter ? `&source=${encodeURIComponent(sourceFilter)}` : "";
     STATE.wxFeeds = await fetch("/api/channels/chat/feeds?surface=all&limit=100" + qs).then(r => r.json());
-    if (STATE.tab === "channels") {
+    if (STATE.tab === "channels" || (STATE.tab === "debug" && STATE.debugSub === "raw")) {
       renderChannels();
     }
   } catch (err) {

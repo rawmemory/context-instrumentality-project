@@ -320,9 +320,12 @@ document.addEventListener("keydown", (ev) => {
 async function loadChannels() {
   STATE.channels = await fetch("/api/channels/status").then(r => r.json());
   renderSidebar();
-  renderChannels();
-  const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
-  if (selCh && selCh.is_plugin) autoSelectFirstPluginSession(selCh.source);
+  const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
+  if (STATE.tab === "channels" || inDebugRaw) {
+    renderChannels();
+    const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === STATE.selectedChannel);
+    if (selCh && selCh.is_plugin) autoSelectFirstPluginSession(selCh.source);
+  }
 }
 
 function selectChannel(source) {
@@ -1204,8 +1207,18 @@ function _bindChannelsEvents(host) {
 }
 
 function renderChannels() {
-  const el = document.getElementById("tab-channels");
+  const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
+  const el = inDebugRaw
+    ? document.getElementById("tab-debug-raw-stage")
+    : document.getElementById("tab-channels");
   if (!el) return;
+  if (inDebugRaw) {
+    const hiddenChEl = document.getElementById("tab-channels");
+    if (hiddenChEl && hiddenChEl.innerHTML) hiddenChEl.innerHTML = "";
+  } else {
+    const hiddenDbgStage = document.getElementById("tab-debug-raw-stage");
+    if (hiddenDbgStage && hiddenDbgStage.innerHTML) hiddenDbgStage.innerHTML = "";
+  }
   _bindChannelsEvents(el);
   const data = STATE.channels;
   if (!data) { el.innerHTML = `<div class="canvas-pad"><div class="empty md-surface-card">加载来源状态中…</div></div>`; return; }
@@ -1227,7 +1240,7 @@ function renderChannels() {
 
   // REC-280: Obsidian human-facing browsing is unified into the Knowledge tab; direct #channels/notes.obsidian visits
   // show a compact bridge card unless inspecting a provenance deep-link or loaded raw event stream.
-  if (STATE.selectedChannel === "notes.obsidian") {
+  if (!inDebugRaw && STATE.selectedChannel === "notes.obsidian") {
     const hasObsidianRawSelection = Boolean(
       STATE.rawJumpFocusEventId
       || (STATE.pendingJumpSource === "notes.obsidian" && STATE.pendingJumpEventId)
@@ -1265,7 +1278,7 @@ function renderChannels() {
         : (_isStatusOnlyConnector(pluginMatch)
             ? { ...pluginMatch, source: pluginMatch.source_namespace, plugin_id: pluginMatch.id, product_name: pluginMatch.name, is_plugin: true }
             : null));
-  if (statusToolCh) {
+  if (!inDebugRaw && statusToolCh) {
     patchInnerHtmlPreservingState(el, renderToolConnectorStatusPage(statusToolCh));
     return;
   }
@@ -2342,7 +2355,8 @@ let _aiTurnReqSeq = 0;
 function _scrollJumpTargetIntoView(source, sessionId, eventId) {
   if (typeof requestAnimationFrame !== "function") return;
   requestAnimationFrame(() => {
-    const host = document.getElementById("tab-channels");
+    const inDebugRaw = STATE.tab === "debug" && STATE.debugSub === "raw";
+    const host = document.getElementById(inDebugRaw ? "tab-debug-raw-stage" : "tab-channels");
     if (!host) return;
     if (source === "ai_chat") {
       if (sessionId) {
@@ -5229,5 +5243,1003 @@ function renderRawStreamPluginWorkspace(ch) {
       <div class="detail-col">${rightHtml}</div>
     </div>
   `;
+}
+
+// ==================== Context Warehouse: Native Morandi 2-Ring Sunburst + 30-Day Heartbeat Trackers ====================
+const _WH_MORANDI_DARK = ["#8EB8D6", "#7FBAB2", "#81C995", "#94A3B8", "#B5A8D6", "#D99BA8", "#C8B88A", "#F6C873", "#A3B8A0", "#C4A6B8"];
+const _WH_MORANDI_LIGHT = ["#335C75", "#2B655F", "#18794E", "#64748B", "#5B4A82", "#8F3A4B", "#7C6A3E", "#9A5B13", "#4F6D52", "#7E576E"];
+
+function _whIsDarkTheme() {
+  if (STATE.theme === "dark") return true;
+  if (STATE.theme === "light") return false;
+  try {
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+function _whPalette() {
+  return _whIsDarkTheme() ? _WH_MORANDI_DARK : _WH_MORANDI_LIGHT;
+}
+
+function _whFmtCount(n) {
+  const v = Number(n || 0);
+  if (v >= 100000000) return `${(v / 100000000).toFixed(2)} 亿`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1)} 万`;
+  return v.toLocaleString();
+}
+
+function _whFmtChars(n) {
+  const v = Number(n || 0);
+  if (v >= 100000000) return `${(v / 100000000).toFixed(2)} 亿字`;
+  if (v >= 10000) return `${(v / 10000).toFixed(1)} 万字`;
+  return `${v.toLocaleString()} 字`;
+}
+
+function _whPolar(cx, cy, r, deg) {
+  const rad = (deg - 90) * Math.PI / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+
+function _whRingArc(cx, cy, r0, r1, a0, a1) {
+  const span = a1 - a0;
+  if (span <= 0.15) return "";
+  const clampedA1 = span >= 359.8 ? a0 + 359.75 : a1;
+  const [x0, y0] = _whPolar(cx, cy, r1, a0);
+  const [x1, y1] = _whPolar(cx, cy, r1, clampedA1);
+  const [x2, y2] = _whPolar(cx, cy, r0, clampedA1);
+  const [x3, y3] = _whPolar(cx, cy, r0, a0);
+  const lg = (clampedA1 - a0) > 180 ? 1 : 0;
+  return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${r1} ${r1} 0 ${lg} 1 ${x1.toFixed(2)} ${y1.toFixed(2)} L ${x2.toFixed(2)} ${y2.toFixed(2)} A ${r0} ${r0} 0 ${lg} 0 ${x3.toFixed(2)} ${y3.toFixed(2)} Z`;
+}
+
+function _whSourceLabel(s) {
+  if (!s) return "";
+  const allCh = (STATE.channels && STATE.channels.channels) || [];
+  const match = allCh.find(c => c.source === s.source);
+  if (match && typeof channelSidebarName === "function") return channelSidebarName(match);
+  return String(s.product_name || s.source || "");
+}
+
+async function loadWarehouse(forceRefresh, opts) {
+  const skipChannels = Boolean(opts && opts.skipChannelsFetch);
+  STATE.warehouseLoading = true;
+  STATE.warehouseError = "";
+  if (!STATE.warehouse) renderWarehouse();
+  try {
+    const qs = forceRefresh ? "?refresh=true" : "";
+    const needChannels = !skipChannels && (!STATE.channels || forceRefresh);
+    const [whRes, chRes] = await Promise.all([
+      fetch(`/api/channels/warehouse-summary${qs}`).then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      }),
+      needChannels
+        ? fetch(`/api/channels/status${qs}`).then(r => r.ok ? r.json() : null).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    STATE.warehouse = whRes;
+    if (chRes) STATE.channels = chRes;
+  } catch (err) {
+    STATE.warehouseError = String((err && err.message) || err || "加载上下文仓失败");
+  } finally {
+    STATE.warehouseLoading = false;
+    if (STATE.tab === "warehouse") renderWarehouse();
+    if (STATE.warehouseConfigSource) _renderWarehouseConfigModal();
+  }
+}
+
+let _whArcMeta = [];
+
+function _applyWarehouseFocus(host, sid, arcMeta) {
+  const wh = STATE.warehouse;
+  if (!host || !wh) return;
+  const sources = wh.sources || [];
+  const overallRate = Math.round(Number(wh.effective_rate || 0) * 100);
+
+  host.querySelectorAll(".wh-petal").forEach(el => {
+    const match = Boolean(sid && el.dataset.sid === sid);
+    el.classList.toggle("hi", match);
+    el.classList.toggle("dim", Boolean(sid && !match));
+  });
+  host.querySelectorAll(".wh-leg-row").forEach(el => {
+    const match = Boolean(sid && el.dataset.sid === sid);
+    el.classList.toggle("hi", match);
+    el.classList.toggle("dim", Boolean(sid && !match));
+  });
+  host.querySelectorAll(".wh-hb-tile").forEach(el => {
+    const match = Boolean(sid && el.dataset.sid === sid);
+    el.classList.toggle("hi", match);
+    el.classList.toggle("dim", Boolean(sid && !match));
+  });
+
+  const kEl = host.querySelector("#whOrbK");
+  const vEl = host.querySelector("#whOrbV");
+  const sEl = host.querySelector("#whOrbS");
+  if (!kEl || !vEl || !sEl) return;
+
+  if (!sid) {
+    kEl.textContent = "有效 Context";
+    vEl.textContent = `${_whFmtCount(wh.effective_events || 0)} 条`;
+    sEl.textContent = wh.total_events > 0
+      ? `有效率 ${overallRate}%`
+      : "开启数据源后开始沉淀";
+  } else if (arcMeta) {
+    kEl.textContent = arcMeta.k;
+    vEl.textContent = arcMeta.v;
+    sEl.textContent = arcMeta.s;
+  } else {
+    const s = sources.find(x => x.source === sid);
+    if (!s) return;
+    const rate = Math.round(Number(s.effective_rate || 0) * 100);
+    kEl.textContent = `${_whSourceLabel(s)} · 有效 Context`;
+    vEl.textContent = `${_whFmtCount(s.effective)} 条`;
+    sEl.textContent = `共 ${_whFmtCount(s.total)} 条（${rate}% 有效）`;
+  }
+}
+
+function _bindWarehouseEvents(host) {
+  if (!host || host.dataset.whBound === "1") return;
+  host.dataset.whBound = "1";
+
+  host.addEventListener("click", (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target || !host.contains(target)) return;
+    const actEl = target.closest("[data-wh-action]");
+    if (actEl) {
+      const act = actEl.dataset.whAction;
+      if (act === "set-scale") {
+        STATE.warehouseScaleMode = actEl.dataset.scale === "linear" ? "linear" : "balanced";
+        renderWarehouse();
+      } else if (act === "open-plugins") {
+        STATE.pluginsSub = "market";
+        switchTab("plugins");
+      } else if (act === "sync-all") {
+        syncAllWarehouseConnectors();
+      } else if (act === "open-config") {
+        const src = actEl.dataset.source || "";
+        if (src) openWarehouseConfig(src);
+      } else if (act === "retry") {
+        loadWarehouse(true);
+      }
+      return;
+    }
+    const sidEl = target.closest("[data-sid]");
+    if (sidEl && host.contains(sidEl)) {
+      const src = sidEl.dataset.sid || "";
+      if (src) openWarehouseConfig(src);
+    }
+  });
+
+  host.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target || !host.contains(target)) return;
+    const sidEl = target.closest('[data-sid][role="button"]');
+    if (sidEl && host.contains(sidEl)) {
+      ev.preventDefault();
+      const src = sidEl.dataset.sid || "";
+      if (src) openWarehouseConfig(src);
+    }
+  });
+
+  host.addEventListener("mouseover", (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    if (!target || !host.contains(target)) return;
+    const barEl = target.closest(".wh-bar");
+    if (barEl && host.contains(barEl)) {
+      const tipEl = host.querySelector("#whHbTip");
+      if (tipEl) {
+        const srcName = barEl.dataset.sname || "";
+        const dStr = barEl.dataset.date || "";
+        const cnt = Number(barEl.dataset.cnt || 0);
+        const lvl = Number(barEl.dataset.lvl || 0);
+        const msg = lvl === 3 ? "待处理 / 同步预警" : (cnt > 0 ? `新增 ${cnt.toLocaleString()} 条` : "当日无新入库");
+        tipEl.textContent = `${srcName} · ${dStr}：${msg}`;
+      }
+    }
+    const petal = target.closest(".wh-petal");
+    if (petal && host.contains(petal)) {
+      const idx = Number(petal.dataset.idx);
+      const meta = Number.isFinite(idx) ? _whArcMeta[idx] : null;
+      _applyWarehouseFocus(host, petal.dataset.sid || null, meta);
+      return;
+    }
+    const sidEl = target.closest(".wh-leg-row, .wh-hb-tile");
+    if (sidEl && host.contains(sidEl)) {
+      _applyWarehouseFocus(host, sidEl.dataset.sid || null, null);
+      return;
+    }
+    _applyWarehouseFocus(host, null, null);
+    if (!barEl) {
+      const tipEl = host.querySelector("#whHbTip");
+      if (tipEl) tipEl.textContent = "悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界";
+    }
+  });
+
+  host.addEventListener("mouseleave", () => {
+    _applyWarehouseFocus(host, null, null);
+    const tipEl = host.querySelector("#whHbTip");
+    if (tipEl) tipEl.textContent = "悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界";
+  });
+}
+
+function _warehouseResolveChannel(src) {
+  const chState = STATE.channels || {};
+  const active = (chState.channels || []).find(c => c.source === src);
+  if (active) return active;
+  const bm = (chState.builtin_modules || []).find(m => m.source === src);
+  if (bm) return { ...bm, is_plugin: false };
+  const pl = (chState.plugins || []).find(p => p.source_namespace === src);
+  if (pl) {
+    return {
+      source: pl.source_namespace,
+      plugin_id: pl.id,
+      product_name: pl.name || pl.source_namespace,
+      icon: pl.icon || "plug",
+      is_plugin: true,
+      builtin_official: Boolean(pl.builtin_promoted),
+      toggleable: false,
+      enabled: Boolean(pl.enabled),
+      ui_views: Array.isArray(pl.ui_views) ? pl.ui_views : ["raw_stream"],
+      settings_schema: Array.isArray(pl.settings_schema) ? pl.settings_schema : [],
+      actions: Array.isArray(pl.actions) ? pl.actions : [],
+      config: pl.config || {},
+      last_run: pl.last_run || null,
+    };
+  }
+  return null;
+}
+
+function _warehouseResolvePluginSyncAction(ch) {
+  const acts = Array.isArray(ch && ch.actions) ? ch.actions : [];
+  const exact = acts.find(a => a && (a.id === "sync_now" || a.id === "sync"));
+  if (exact && exact.id) return String(exact.id);
+  const partial = acts.find(a => a && typeof a.id === "string" && a.id.toLowerCase().includes("sync"));
+  if (partial && partial.id) return String(partial.id);
+  return acts.length && acts[0] && acts[0].id ? String(acts[0].id) : "sync";
+}
+
+async function _warehouseSyncOne(ch) {
+  if (!ch) return { ok: false, detail: "未找到数据源配置" };
+  if (
+    ch.source === "calendar.local"
+    && typeof hasNativeActionBridge === "function"
+    && hasNativeActionBridge()
+    && typeof syncCalendarViaNativeEventKit === "function"
+  ) {
+    try {
+      await syncCalendarViaNativeEventKit(ch.plugin_id || "", true);
+      return { ok: true, detail: "" };
+    } catch (err) {
+      return { ok: false, detail: String((err && err.message) || err || "日历同步失败") };
+    }
+  }
+  if (ch.is_plugin && ch.plugin_id) {
+    const actionId = _warehouseResolvePluginSyncAction(ch);
+    try {
+      const r = await fetch(`/api/plugins/${encodeURIComponent(ch.plugin_id)}/action/${encodeURIComponent(actionId)}`, { method: "POST" });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.ok === false) {
+        const notes = Array.isArray(data.notes) ? data.notes.map(x => String(x || "").trim()).filter(Boolean) : [];
+        const detail = notes[0] || String(data.detail || data.stderr || `HTTP ${r.status}`);
+        return { ok: false, detail };
+      }
+      return { ok: true, detail: "" };
+    } catch (err) {
+      return { ok: false, detail: String((err && err.message) || err || "插件同步失败") };
+    }
+  }
+  if (ch.collector_name) {
+    try {
+      const r = await fetch("/api/channels/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ collector: ch.collector_name, since_days: 14.0 }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) return { ok: false, detail: String(data.detail || `HTTP ${r.status}`) };
+      return { ok: true, detail: "" };
+    } catch (err) {
+      return { ok: false, detail: String((err && err.message) || err || "同步失败") };
+    }
+  }
+  return { ok: false, detail: "该数据源暂不支持手动触发同步" };
+}
+
+async function syncAllWarehouseConnectors() {
+  showToast("正在同步已启用的数据源…");
+  const sources = (STATE.warehouse && STATE.warehouse.sources) || [];
+  const tasks = [];
+  sources.forEach(s => {
+    if (!s.enabled) return;
+    const ch = _warehouseResolveChannel(s.source);
+    if (!ch || (!ch.is_plugin && !ch.collector_name && ch.source !== "calendar.local")) return;
+    tasks.push(_warehouseSyncOne(ch).then(res => ({ source: s.source, label: _whSourceLabel(s), ...res })));
+  });
+  const results = await Promise.all(tasks);
+  await loadWarehouse(true);
+  const failed = results.filter(r => !r.ok);
+  if (failed.length === 0) {
+    showToast("全部已启用数据源同步完成");
+  } else if (failed.length < results.length) {
+    showToast(`部分同步完成，${failed.length} 个数据源异常（如 ${failed[0].label}）`);
+  } else {
+    showToast(`同步未完成：${failed[0].detail || "请检查数据源配置或权限"}`);
+  }
+}
+
+function renderWarehouse() {
+  const el = document.getElementById("tab-warehouse");
+  if (!el) return;
+  _bindWarehouseEvents(el);
+
+  if (STATE.warehouseError && !STATE.warehouse) {
+    el.innerHTML = `
+      <div class="wh-page">
+        <div class="empty md-surface-card">
+          <strong>上下文仓加载失败</strong>
+          <div style="margin-top:6px;color:var(--muted);">${esc(STATE.warehouseError)}</div>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" style="margin-top:12px;" data-wh-action="retry">重试</button>
+        </div>
+      </div>`;
+    return;
+  }
+  const wh = STATE.warehouse;
+  if (!wh) {
+    el.innerHTML = `<div class="wh-page"><div class="empty md-surface-card">正在聚合本机上下文仓…</div></div>`;
+    return;
+  }
+
+  const isDark = _whIsDarkTheme();
+  const cols = _whPalette();
+  const seam = isDark ? "#1E1F20" : "#FFFFFF";
+  const guide = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.055)";
+  const warnCol = isDark ? "#F6C873" : "#9A5B13";
+  const sources = wh.sources || [];
+  const scaleMode = STATE.warehouseScaleMode === "linear" ? "linear" : "balanced";
+  const totalEvents = Number(wh.total_events || 0);
+  const effEvents = Number(wh.effective_events || 0);
+  const totalChars = Number(wh.total_chars || 0);
+  const overallRate = Math.round(Number(wh.effective_rate || 0) * 100);
+  const booksEq = totalChars >= 10000 ? (totalChars / 100000).toFixed(1) : "0.0";
+  const streakDays = Number(wh.streak_days || 0);
+  const weekNew = Number(wh.week_new_events || 0);
+  const distilledMemories = Number(wh.distilled_memories || 0);
+
+  // Build 2-ring Sunburst SVG for sources that have at least 1 event
+  const activeRingSources = sources.filter(s => s.total > 0);
+  const cx = 144, cy = 144;
+  const guidesHtml = [72, 108, 134].map((r, i) =>
+    `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${guide}" stroke-width="1" stroke-dasharray="${i === 2 ? "2 3" : "none"}" />`
+  ).join("");
+
+  _whArcMeta = [];
+  let petalsHtml = "";
+  if (activeRingSources.length > 0 && totalEvents > 0) {
+    const weights = activeRingSources.map(s =>
+      scaleMode === "balanced" ? Math.pow(Math.max(1, s.total), 0.34) : Math.max(s.total, totalEvents * 0.008)
+    );
+    const sumW = weights.reduce((a, b) => a + b, 0) || 1;
+    let ang = -8;
+    activeRingSources.forEach((s, idx) => {
+      const srcIdx = sources.indexOf(s);
+      const col = cols[srcIdx % cols.length];
+      const span = (weights[idx] / sumW) * 360;
+      const a0 = ang;
+      const a1 = ang + span;
+      const rate = s.total > 0 ? (s.effective / s.total) : 0;
+      const effSpan = span * rate;
+      const lbl = _whSourceLabel(s);
+
+      // Ring 1 (Inner): Total Ingested
+      const idxInner = _whArcMeta.length;
+      _whArcMeta.push({
+        k: `${lbl} · 总入仓`,
+        v: `${_whFmtCount(s.total)} 条`,
+        s: `有效 ${_whFmtCount(s.effective)} 条（${Math.round(rate * 100)}%）`,
+      });
+      petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxInner}" d="${_whRingArc(cx, cy, 66, 104, a0, a1)}" fill="${col}" fill-opacity="0.88" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+
+      // Ring 2A (Outer Solid): Effective Context
+      if (effSpan > 0.4) {
+        const idxEff = _whArcMeta.length;
+        _whArcMeta.push({
+          k: `${lbl} · 有效 Context`,
+          v: `${_whFmtCount(s.effective)} 条`,
+          s: `有效率 ${Math.round(rate * 100)}% · AI 可直接召回`,
+        });
+        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxEff}" d="${_whRingArc(cx, cy, 108, 132, a0, a0 + effSpan)}" fill="${col}" fill-opacity="0.98" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+      }
+
+      // Ring 2B (Outer Faint): Local-only / Expired / Short Noise
+      if (span - effSpan > 0.4) {
+        const filtered = Math.max(0, s.total - s.effective);
+        const reasons = [];
+        if (s.local_only > 0) reasons.push(`仅本机 ${_whFmtCount(s.local_only)}`);
+        if (s.expired > 0) reasons.push(`已过期 ${_whFmtCount(s.expired)}`);
+        if (s.filtered_short > 0) reasons.push(`短噪音 ${_whFmtCount(s.filtered_short)}`);
+        const idxFlt = _whArcMeta.length;
+        _whArcMeta.push({
+          k: `${lbl} · 未生效/隔离`,
+          v: `${_whFmtCount(filtered)} 条`,
+          s: reasons.length ? reasons.join(" · ") : "未进入 AI 有效召回池",
+        });
+        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxFlt}" d="${_whRingArc(cx, cy, 108, 126, a0 + effSpan, a1)}" fill="${col}" fill-opacity="0.22" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+      }
+      ang = a1;
+    });
+  } else {
+    petalsHtml = `<circle cx="${cx}" cy="${cy}" r="96" fill="none" stroke="${guide}" stroke-width="26" />`;
+  }
+
+  const warnSources = sources.filter(s => s.health_state === "warn");
+  const warnBannerHtml = warnSources.length ? `
+    <div class="wh-warn-bar">
+      <span><strong>${esc(_whSourceLabel(warnSources[0]))}</strong> · ${esc(warnSources[0].health_message || warnSources[0].health_label)}</span>
+      <button type="button" data-wh-action="open-config" data-source="${esc(warnSources[0].source)}">处理 →</button>
+    </div>
+  ` : "";
+
+  const legendRowsHtml = sources.map((s, idx) => {
+    const col = cols[idx % cols.length];
+    const rate = s.total > 0 ? Math.round(Number(s.effective_rate || 0) * 100) : 0;
+    const rateCls = rate < 30 ? "wh-lr-rate low" : "wh-lr-rate";
+    return `
+      <div class="wh-leg-row" data-sid="${esc(s.source)}" role="button" tabindex="0">
+        <span class="wh-sw-dot" style="background:${col};"></span>
+        <span class="wh-lr-name">${esc(_whSourceLabel(s))}</span>
+        <span class="wh-lr-eff">${esc(_whFmtCount(s.effective))} 条</span>
+        <span class="wh-lr-tot">${esc(_whFmtCount(s.total))}</span>
+        <span class="${rateCls}">${s.total > 0 ? `${rate}%` : "—"}</span>
+      </div>`;
+  }).join("");
+
+  const hbTilesHtml = sources.map((s, idx) => {
+    const col = cols[idx % cols.length];
+    const rate = s.total > 0 ? Math.round(Number(s.effective_rate || 0) * 100) : 0;
+    const sLabel = _whSourceLabel(s);
+    const barsHtml = (s.days_30 || []).map(d => {
+      const bg = d.level === 3 ? warnCol : (d.level >= 1 ? col : "");
+      const op = d.level === 1 ? "0.38" : "0.90";
+      const st = bg ? `background:${bg};opacity:${op};` : "";
+      return `<span class="wh-bar" data-sname="${esc(sLabel)}" data-date="${esc(d.date)}" data-cnt="${Number(d.count || 0)}" data-lvl="${Number(d.level || 0)}" style="${st}"></span>`;
+    }).join("");
+    const stCls = s.health_state === "warn" ? "wh-ht-st warn" : (s.health_state === "paused" ? "wh-ht-st paused" : "wh-ht-st");
+    const rightSub = s.im_summary
+      ? `已放行 ${s.im_summary.allowed_sessions}/${s.im_summary.total_sessions}`
+      : (s.total > 0 ? `${rate}% 有效` : "待同步");
+    return `
+      <div class="wh-hb-tile" data-sid="${esc(s.source)}" role="button" tabindex="0">
+        <div class="wh-ht-r1">
+          <span class="wh-ht-id"><span class="wh-sw-dot" style="background:${col};"></span><span>${esc(sLabel)}</span></span>
+          <span class="${stCls}">${esc(s.health_label || "就绪")}</span>
+        </div>
+        <div class="wh-bars" aria-label="${esc(sLabel)} 近 30 天心跳">${barsHtml}</div>
+        <div class="wh-ht-sub">
+          <span>有效 ${esc(_whFmtCount(s.effective))} 条</span>
+          <span>${esc(rightSub)}</span>
+        </div>
+      </div>`;
+  }).join("");
+
+  const prideParts = [];
+  if (totalChars >= 10000) prideParts.push(`≈ ${booksEq} 本书的信息量`);
+  if (streakDays > 0) prideParts.push(`连续沉淀 ${streakDays} 天`);
+  const prideHeadline = prideParts.length
+    ? prideParts.join(" · ")
+    : "本机个人上下文仓已就绪";
+
+  const html = `
+    <div class="wh-page">
+      <div class="wh-head">
+        <div>
+          <h1 class="wh-h1">上下文仓</h1>
+          <div class="wh-sub">本机已沉淀 ${esc(_whFmtChars(totalChars))} · 共 ${esc(effEvents.toLocaleString())} 条有效 Context 可直接被 Agent 召回</div>
+        </div>
+        <div class="wh-acts">
+          <div class="md-seg" role="tablist" aria-label="旭日图比例视角">
+            <button type="button" class="md-seg-btn ${scaleMode === "balanced" ? "on" : ""}" data-wh-action="set-scale" data-scale="balanced">均衡视角</button>
+            <button type="button" class="md-seg-btn ${scaleMode === "linear" ? "on" : ""}" data-wh-action="set-scale" data-scale="linear">严格占比</button>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">管理插件</button>
+          <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
+        </div>
+      </div>
+
+      <div class="md-surface-card wh-hero-card">
+        <div class="wh-sun-grid">
+          <div class="wh-viz-box">
+            <svg viewBox="0 0 288 288" id="whSunburstSvg" aria-label="上下文仓双环旭日图">${guidesHtml}${petalsHtml}</svg>
+            <div class="wh-orb">
+              <div class="wh-orb-k" id="whOrbK">有效 Context</div>
+              <div class="wh-orb-v" id="whOrbV">${esc(_whFmtCount(effEvents))} 条</div>
+              <div class="wh-orb-s" id="whOrbS">${totalEvents > 0 ? `有效率 ${overallRate}%` : "等待采集"}</div>
+            </div>
+          </div>
+
+          <div class="wh-sun-right">
+            <div>
+              <div class="wh-pride-h">${esc(prideHeadline)}</div>
+              <div class="wh-pride-pills">
+                <span class="wh-ppill ok">近 7 天新增 +${esc(_whFmtCount(weekNew))} 条</span>
+                <span class="wh-ppill">已提炼 ${esc(distilledMemories.toLocaleString())} 条记忆</span>
+                <span class="wh-ppill">100% 仅存本机</span>
+              </div>
+            </div>
+
+            <div class="wh-ring-key">
+              <span class="wh-rk-item"><span class="wh-rk-bar"></span>内环：原始总入仓</span>
+              <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环实色：有效 Context</span>
+              <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>外环淡色：仅本机 / 过期 / 短噪音</span>
+            </div>
+
+            <div class="wh-leg-tbl">
+              <div class="wh-leg-hd">
+                <span></span>
+                <span>数据源</span>
+                <span style="text-align:right;">有效条数</span>
+                <span style="text-align:right;">原始总计</span>
+                <span style="text-align:right;">有效率</span>
+              </div>
+              ${legendRowsHtml}
+            </div>
+            ${warnBannerHtml}
+          </div>
+        </div>
+      </div>
+
+      <div class="md-surface-card wh-hb-outer">
+        <div class="wh-hb-top">
+          <span class="wh-hb-h">30 天连接器心跳仪</span>
+          <span class="wh-hb-tip" id="whHbTip">悬停卡片联动上方旭日环 · 点击任一数据源调整采集开关与隐私边界</span>
+        </div>
+        <div class="wh-hb-grid">${hbTilesHtml}</div>
+      </div>
+    </div>`;
+
+  patchInnerHtmlPreservingState(el, html);
+}
+
+// ---- Lightweight Connector Config Modal (Normal Mode — Zero Raw Content / Zero Raw Text) ----
+function _bindWarehouseConfigEvents() {
+  const modal = document.getElementById("whConfigModal");
+  if (!modal || modal.dataset.whCfgBound === "1") return;
+  modal.dataset.whCfgBound = "1";
+  let whImComposing = false;
+  modal.addEventListener("compositionstart", (ev) => {
+    if (ev.target instanceof Element && ev.target.id === "whImSearchInput") whImComposing = true;
+  });
+  modal.addEventListener("compositionend", (ev) => {
+    if (ev.target instanceof Element && ev.target.id === "whImSearchInput") {
+      whImComposing = false;
+      STATE.warehouseImSearch = ev.target.value || "";
+      _renderWarehouseConfigModal();
+    }
+  });
+  modal.addEventListener("click", async (ev) => {
+    if (ev.target === modal) {
+      closeWarehouseConfig();
+      return;
+    }
+    const btn = ev.target instanceof Element ? ev.target.closest("[data-wh-cfg-action]") : null;
+    if (!btn || !modal.contains(btn)) return;
+    const act = btn.dataset.whCfgAction;
+    const src = STATE.warehouseConfigSource || btn.dataset.source || "";
+    if (act === "close") {
+      closeWarehouseConfig();
+    } else if (act === "toggle-builtin") {
+      const nextEnabled = btn.dataset.next === "1";
+      const r = await fetch("/api/channels/builtin-modules", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ source: src, enabled: nextEnabled }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(`切换失败：${data.detail || `HTTP ${r.status}`}`);
+        return;
+      }
+      showToast(nextEnabled ? "已开启数据源采集" : "已暂停数据源采集");
+      await loadWarehouse(true);
+    } else if (act === "toggle-plugin") {
+      const pid = btn.dataset.pluginId || "";
+      const nextEnabled = btn.dataset.next === "1";
+      if (!pid) return;
+      const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/enable`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(`切换失败：${data.detail || `HTTP ${r.status}`}`);
+        return;
+      }
+      showToast(nextEnabled ? "已启用该连接器" : "已暂停该连接器");
+      await loadWarehouse(true);
+    } else if (act === "sync-one") {
+      const ch = _warehouseResolveChannel(src);
+      const res = await _warehouseSyncOne(ch);
+      await loadWarehouse(true);
+      showToast(res.ok ? "同步完成" : `同步失败：${res.detail || "请检查连接器配置或权限"}`);
+    } else if (act === "toggle-im-session") {
+      const sid = btn.dataset.sessionId || "";
+      const nextAllow = btn.dataset.next === "1";
+      if (!sid) return;
+      const pmap = (((STATE.channels || {}).chat_allowlist || {}).project_map) || {};
+      const existingProj = pmap[sid] || null;
+      const r = await fetch("/api/channels/chat/allowlist", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          session_id: sid,
+          allow: nextAllow,
+          tier: nextAllow ? "shareable" : "local_only",
+          source: src || null,
+          project: existingProj,
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(`更新会话权限失败：${data.detail || `HTTP ${r.status}`}`);
+        return;
+      }
+      showToast(nextAllow ? "已放行该会话给 AI" : "已恢复为仅本机隔离");
+      await loadWarehouse(true);
+    } else if (act === "voice-import") {
+      const inp = modal.querySelector("#whVoiceUploadInput");
+      if (inp) inp.click();
+    } else if (act === "open-perm") {
+      const permKey = btn.dataset.perm || "calendar";
+      closeWarehouseConfig();
+      if (typeof openPermissionPrimer === "function") openPermissionPrimer(permKey);
+    } else if (act === "save-plugin-cfg") {
+      const pid = btn.dataset.pluginId || "";
+      if (!pid) return;
+      const payload = {};
+      modal.querySelectorAll("[data-wh-cfg-field]").forEach(inp => {
+        const k = inp.dataset.whCfgField;
+        const kind = inp.dataset.whCfgType || "text";
+        if (!k) return;
+        if (kind === "boolean") {
+          payload[k] = Boolean(inp.checked);
+        } else if (kind === "string_list") {
+          payload[k] = String(inp.value || "").split(/[,，\n]/).map(x => x.trim()).filter(Boolean);
+        } else if (kind === "text") {
+          if (inp.getAttribute("data-wh-cfg-array") === "1") {
+            payload[k] = String(inp.value || "").split("\n").map(x => x.trim()).filter(Boolean);
+          } else {
+            payload[k] = String(inp.value ?? "");
+          }
+        } else if (kind === "select") {
+          payload[k] = String(inp.value ?? "");
+        } else if (kind === "number" || kind === "integer") {
+          const raw = String(inp.value ?? "").trim();
+          if (raw !== "") {
+            const n = Number(raw);
+            if (Number.isFinite(n)) payload[k] = kind === "integer" ? Math.round(n) : n;
+          }
+        } else {
+          payload[k] = String(inp.value || "").trim();
+        }
+      });
+      const r = await fetch(`/api/plugins/${encodeURIComponent(pid)}/config`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ config: payload }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        showToast("已保存同步配置");
+        await loadWarehouse(true);
+      } else {
+        showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
+      }
+    }
+  });
+  modal.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (t instanceof Element && t.id === "whImSearchInput") {
+      if (ev.isComposing || whImComposing) return;
+      STATE.warehouseImSearch = t.value || "";
+      _renderWarehouseConfigModal();
+    }
+  });
+  modal.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t instanceof Element && t.id === "whVoiceUploadInput" && typeof uploadVoiceFile === "function") {
+      uploadVoiceFile(t).then(() => loadWarehouse(true));
+    }
+  });
+}
+
+function openWarehouseConfig(source) {
+  _bindWarehouseConfigEvents();
+  STATE.warehouseConfigSource = source;
+  STATE.warehouseImSearch = "";
+  const modal = document.getElementById("whConfigModal");
+  if (!modal) return;
+  _renderWarehouseConfigModal();
+  modal.classList.remove("hidden");
+}
+
+function closeWarehouseConfig() {
+  STATE.warehouseConfigSource = null;
+  const modal = document.getElementById("whConfigModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function _renderWarehouseConfigModal() {
+  const modal = document.getElementById("whConfigModal");
+  const body = document.getElementById("whConfigModalBody");
+  const titleEl = document.getElementById("whConfigModalTitle");
+  const src = STATE.warehouseConfigSource;
+  if (!modal || !body || !src) return;
+
+  const whSources = (STATE.warehouse && STATE.warehouse.sources) || [];
+  const ws = whSources.find(x => x.source === src);
+  const ch = _warehouseResolveChannel(src);
+  const label = ws ? _whSourceLabel(ws) : (ch ? channelSidebarName(ch) : src);
+  if (titleEl) titleEl.textContent = label;
+
+  const enabled = ws ? ws.enabled : (ch ? ch.enabled !== false : true);
+  const isOfficial = ws ? (!ws.is_plugin || ws.builtin_official) : true;
+  const rate = ws && ws.total > 0 ? Math.round(Number(ws.effective_rate || 0) * 100) : 0;
+  const isIm = Boolean((ws && (ws.ui_views || []).includes("im_threads")) || (ch && (ch.ui_views || []).includes("im_threads")));
+  const canToggleBuiltin = Boolean(ch && ch.toggleable);
+  const canTogglePlugin = Boolean(!canToggleBuiltin && ch && ch.is_plugin && ch.plugin_id && !ch.builtin_official);
+  const schema = (ch && Array.isArray(ch.settings_schema)) ? ch.settings_schema : [];
+  const cfgObj = (ch && ch.config) || {};
+
+  let bodySection = "";
+  if (isIm) {
+    const alCfg = (STATE.channels && STATE.channels.chat_allowlist) || {};
+    const allowSet = new Set((alCfg.allow_sessions || []).map(x => String(x)));
+    const pmap = alCfg.project_map || {};
+    const q = (STATE.warehouseImSearch || "").trim().toLowerCase();
+    const sessions = ((STATE.channels && STATE.channels.im_sessions) || [])
+      .filter(s => s.source === src)
+      .filter(s => {
+        if (!q) return true;
+        const disp = _cleanInlineDisplayText(s.session_name) || s.display_name || s.title || s.session_id || "";
+        return String(disp).toLowerCase().includes(q) || String(pmap[s.session_id] || s.project || "").toLowerCase().includes(q);
+      });
+    const allowedCnt = sessions.filter(s => allowSet.has(s.session_id) || s.privacy_tier !== "local_only").length;
+    bodySection = `
+      <div class="wh-cfg-sec">
+        <div class="wh-cfg-sec-hd">
+          <span>AI 放行名单（仅控制边界，不展示聊天正文）</span>
+          <span class="muted">已放行 ${allowedCnt} / ${sessions.length}</span>
+        </div>
+        <input id="whImSearchInput" type="text" class="wh-cfg-search" value="${esc(STATE.warehouseImSearch || "")}" placeholder="搜索联系人或群聊名称…" />
+        <div class="wh-im-allow-list">
+          ${sessions.length ? sessions.slice(0, 60).map(s => {
+            const on = allowSet.has(s.session_id) || s.privacy_tier !== "local_only";
+            const sName = _cleanInlineDisplayText(s.session_name) || s.display_name || s.title || s.session_id;
+            const proj = pmap[s.session_id] || s.project || "";
+            const kindLbl = s.is_group ? "群聊" : "私聊";
+            return `
+              <div class="wh-im-row">
+                <div class="wh-im-row-l">
+                  <div class="wh-im-name">${esc(sName)}</div>
+                  <div class="wh-im-meta">${kindLbl} · ${Number(s.message_count || 0)} 条${proj ? ` · ${esc(proj)}` : ""}</div>
+                </div>
+                <button type="button" class="md-switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-wh-cfg-action="toggle-im-session" data-session-id="${esc(s.session_id)}" data-next="${on ? "0" : "1"}" aria-label="切换 ${esc(sName)} AI 放行"></button>
+              </div>`;
+          }).join("") : `<div class="muted" style="padding:12px 0;text-align:center;">暂无匹配的会话</div>`}
+          ${sessions.length > 60 ? `<div class="muted" style="padding:8px 2px 2px;font-size:11.5px;text-align:center;">已展示前 60 个会话（共 ${sessions.length} 个），可输入关键词筛选</div>` : ""}
+        </div>
+      </div>`;
+  } else if (src === "voice") {
+    bodySection = `
+      <div class="wh-cfg-sec">
+        <div class="wh-cfg-sec-hd"><span>音频采集与离线转写</span></div>
+        ${ws && ws.health_message ? `<div class="wh-warn-bar"><span>${esc(ws.health_message)}</span></div>` : ""}
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-t">手动导入本地音频</div>
+            <div class="settings-row-s">支持 m4a / mp3 / wav，导入后在本地离线转写并入仓</div>
+          </div>
+          <div>
+            <input id="whVoiceUploadInput" type="file" accept="audio/*" class="hidden" />
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="voice-import">+ 导入音频</button>
+          </div>
+        </div>
+      </div>`;
+  } else if (src === "calendar.local") {
+    bodySection = `
+      <div class="wh-cfg-sec">
+        <div class="wh-cfg-sec-hd"><span>系统日历与提醒权限</span></div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-t">macOS 日历与提醒授权</div>
+            <div class="settings-row-s">仅只读同步有效日程与提醒事项，绝不修改系统日历</div>
+          </div>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="open-perm" data-perm="calendar">检查权限</button>
+        </div>
+      </div>`;
+  } else if (schema.length > 0 && ch && ch.plugin_id) {
+    bodySection = `
+      <div class="wh-cfg-sec">
+        <div class="wh-cfg-sec-hd">
+          <span>同步配置</span>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-cfg-action="save-plugin-cfg" data-plugin-id="${esc(ch.plugin_id)}">保存配置</button>
+        </div>
+        ${schema.map(f => {
+          const key = f.key || "";
+          const ftype = f.type || "text";
+          const val = cfgObj[key] !== undefined ? cfgObj[key] : f.default;
+          if (ftype === "boolean") {
+            return `
+              <div class="settings-row">
+                <div>
+                  <div class="settings-row-t">${esc(f.label || key)}</div>
+                  ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
+                </div>
+                <input type="checkbox" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="boolean" ${val ? "checked" : ""} />
+              </div>`;
+          }
+          if (ftype === "select" && Array.isArray(f.options)) {
+            const optsHtml = f.options.map(o => {
+              const ov = typeof o === "object" && o !== null ? String(o.value ?? "") : String(o ?? "");
+              const ol = typeof o === "object" && o !== null ? String(o.label ?? ov) : ov;
+              return `<option value="${esc(ov)}" ${String(val ?? "") === ov ? "selected" : ""}>${esc(ol)}</option>`;
+            }).join("");
+            return `
+              <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+                <div class="settings-row-t">${esc(f.label || key)}</div>
+                ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
+                <select data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="select">${optsHtml}</select>
+              </div>`;
+          }
+          if (ftype === "string_list") {
+            const strVal = Array.isArray(val) ? val.join(", ") : String(val ?? "");
+            return `
+              <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+                <div class="settings-row-t">${esc(f.label || key)}</div>
+                ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
+                <input type="text" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="string_list" value="${esc(strVal)}" placeholder="多个值用逗号分隔" />
+              </div>`;
+          }
+          if (ftype === "text" && (Array.isArray(val) || Array.isArray(f.default))) {
+            const linesVal = Array.isArray(val) ? val.join("\n") : String(val ?? "");
+            return `
+              <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+                <div class="settings-row-t">${esc(f.label || key)}</div>
+                ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
+                <textarea rows="3" data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="text" data-wh-cfg-array="1" placeholder="每行一项">${esc(linesVal)}</textarea>
+              </div>`;
+          }
+          const isSecret = ftype === "password" || Boolean(f.secret) || /(token|secret|password|api_key|apikey|cookie)/i.test(key);
+          const inputType = (ftype === "number" || ftype === "integer") ? "number" : (isSecret ? "password" : "text");
+          const strVal = val == null ? "" : (Array.isArray(val) ? val.join(", ") : String(val));
+          return `
+            <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:6px;">
+              <div class="settings-row-t">${esc(f.label || key)}</div>
+              ${f.description ? `<div class="settings-row-s">${esc(f.description)}</div>` : ""}
+              <input type="${inputType}" ${isSecret ? 'autocomplete="off"' : ""} data-wh-cfg-field="${esc(key)}" data-wh-cfg-type="${esc(ftype)}" value="${esc(strVal)}" />
+            </div>`;
+        }).join("")}
+      </div>`;
+  } else {
+    bodySection = `
+      <div class="wh-cfg-sec">
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-t">后台自动增量同步</div>
+            <div class="settings-row-s">已索引内容全部保存在本机数据库，符合隐私边界的有效 Context 将按需供 Agent 召回。</div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  const html = `
+    <div class="wh-cfg-top">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="origin-badge ${isOfficial ? "first-party" : "community"}">${isOfficial ? "官方" : "社区"}</span>
+        <span class="muted">${esc(ws ? ws.health_label : "就绪")}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        ${canToggleBuiltin ? `
+          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-builtin" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="开启或暂停采集"></button>
+        ` : (canTogglePlugin ? `
+          <button type="button" class="md-switch ${enabled ? "on" : ""}" role="switch" aria-checked="${enabled ? "true" : "false"}" data-wh-cfg-action="toggle-plugin" data-plugin-id="${esc(ch.plugin_id)}" data-source="${esc(src)}" data-next="${enabled ? "0" : "1"}" aria-label="启用或暂停连接器"></button>
+        ` : "")}
+        <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-cfg-action="sync-one" data-source="${esc(src)}">立即同步</button>
+      </div>
+    </div>
+    <div class="wh-cfg-kpis">
+      <div class="wh-cfg-kv"><div class="wh-cfg-k">有效 Context</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.effective : 0))} 条</div></div>
+      <div class="wh-cfg-kv"><div class="wh-cfg-k">原始入仓</div><div class="wh-cfg-v">${esc(_whFmtCount(ws ? ws.total : 0))} 条</div></div>
+      <div class="wh-cfg-kv"><div class="wh-cfg-k">有效率</div><div class="wh-cfg-v">${ws && ws.total > 0 ? `${rate}%` : "—"}</div></div>
+    </div>
+    ${bodySection}
+  `;
+  patchInnerHtmlPreservingState(body, html);
+}
+
+// ==================== Debug Mode Only: L0 Raw Ingestion Inspector ====================
+function _selectDebugRawSource(source) {
+  if (!source) return;
+  STATE.debugRawSource = source;
+  STATE.selectedChannel = source;
+  STATE.showChatConfig = false;
+  renderDebugRawInspector();
+  const selCh = ((STATE.channels || {}).channels || []).find(c => c.source === source);
+  const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
+  if (isIm) {
+    autoSelectFirstPluginSession(source);
+    loadConnectorFeeds(source);
+  } else if (source === "ai_chat" && typeof loadAIChatSessions === "function") {
+    loadAIChatSessions();
+  } else {
+    loadSourceRawStream(source);
+  }
+}
+
+function renderDebugRawInspector() {
+  const host = document.getElementById("tab-debug-raw");
+  if (!host) return;
+  if (host.dataset.dbgRawBound !== "1") {
+    host.dataset.dbgRawBound = "1";
+    host.addEventListener("click", (ev) => {
+      const btn = ev.target instanceof Element ? ev.target.closest("[data-dbg-raw-src]") : null;
+      if (!btn || !host.contains(btn)) return;
+      _selectDebugRawSource(btn.dataset.dbgRawSrc || "");
+    });
+  }
+
+  const allCh = ((STATE.channels && STATE.channels.channels) || []).filter(c => (
+    c.source && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned"
+  ));
+  if (!allCh.length) {
+    host.innerHTML = `<div class="empty md-surface-card">正在加载数据源列表…</div>`;
+    return;
+  }
+  const activeSrc = (STATE.debugRawSource && allCh.some(c => c.source === STATE.debugRawSource))
+    ? STATE.debugRawSource
+    : ((STATE.selectedChannel && allCh.some(c => c.source === STATE.selectedChannel))
+        ? STATE.selectedChannel
+        : allCh[0].source);
+
+  const selCh = allCh.find(c => c.source === activeSrc);
+  const isIm = Boolean(selCh && selCh.is_plugin && (selCh.ui_views || []).includes("im_threads"));
+  const streamStale = isIm
+    ? (sessionsForSource(activeSrc).length > 0 && !STATE.previewLoading && (!STATE.previewSessionId || !sessionsForSource(activeSrc).some(s => s.session_id === STATE.previewSessionId)))
+    : (activeSrc === "ai_chat"
+        ? (!STATE.aiSessionsData && !STATE.aiSessionLoading)
+        : (STATE.rawStreamSource !== activeSrc && !STATE.rawStreamLoading));
+  const needsInitialLoad = STATE.debugRawSource !== activeSrc || streamStale;
+  STATE.debugRawSource = activeSrc;
+  STATE.selectedChannel = activeSrc;
+
+  const chipsHtml = allCh.map(c => {
+    const lbl = typeof channelSidebarName === "function" ? channelSidebarName(c) : (c.product_name || c.source);
+    const cnt = Number((c.counts || {}).total || 0);
+    return `<button type="button" class="md-chip ${c.source === activeSrc ? "on" : ""}" data-dbg-raw-src="${esc(c.source)}">${esc(lbl)} ${fmtCompact(cnt)}</button>`;
+  }).join("");
+
+  if (!host.querySelector("#tab-debug-raw-stage")) {
+    host.innerHTML = `
+      <div class="dbg-raw-bar" id="dbgRawBar">${chipsHtml}</div>
+      <div class="dbg-raw-stage" id="tab-debug-raw-stage"></div>`;
+  } else {
+    const bar = host.querySelector("#dbgRawBar");
+    if (bar) bar.innerHTML = chipsHtml;
+  }
+
+  renderChannels();
+  if (needsInitialLoad) {
+    if (isIm) {
+      autoSelectFirstPluginSession(activeSrc);
+      loadConnectorFeeds(activeSrc);
+    } else if (activeSrc === "ai_chat" && typeof loadAIChatSessions === "function") {
+      loadAIChatSessions();
+    } else {
+      loadSourceRawStream(activeSrc);
+    }
+  }
 }
 

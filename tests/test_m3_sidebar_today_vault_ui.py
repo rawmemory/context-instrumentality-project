@@ -253,6 +253,7 @@ setTimeout(() => {
     projCleared,
     footHasEngineReady: footText.includes('本地引擎就绪'),
     footHasFeedback: footText.includes('反馈'),
+    footHasSettings: footText.includes('设置'),
     footHasDebug: footText.includes('调试'),
     atlasFilteredCall: w.__atlasCalls.some((u) => u.includes('project=alpha-core')),
   }));
@@ -268,8 +269,7 @@ setTimeout(() => {
     assert out["cmdkBefore"] is True and out["cmdkAfter"] is False
     assert out["moreExpanded0"] == "false" and out["morePanelHidden0"] is True
     assert out["moreExpanded1"] == "true" and out["morePanelHidden1"] is False
-    assert "连接器市场" in out["moreSubLabels"] and "项目档案" in out["moreSubLabels"]
-    assert len(out["moreSubLabels"]) >= 5
+    assert out["moreSubLabels"] == ["上下文仓", "项目档案"]
     assert out["collapsedAgain"] is True
     assert out["autoExpandedOnChannel"] == "true" and out["autoPanelHiddenOnChannel"] is False
     assert out["manualCollapseOnChannel"] is True
@@ -280,7 +280,9 @@ setTimeout(() => {
     assert out["hasClearBtn"] is True
     assert out["projCleared"] == ""
     assert out["footHasEngineReady"] is True
-    assert out["footHasFeedback"] is True and out["footHasDebug"] is True
+    assert out["footHasFeedback"] is True
+    assert out["footHasSettings"] is True
+    assert out["footHasDebug"] is False, "Debug entry belongs inside Settings modal, not the sidebar footer"
     assert out["atlasFilteredCall"] is True
 
 
