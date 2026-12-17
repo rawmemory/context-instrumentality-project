@@ -1607,7 +1607,7 @@ def _make_generic_json_caller(
             "prompt_tokens": int(usage.get("input_tokens") or 0),
             "completion_tokens": int(usage.get("output_tokens") or 0),
             "thoughts_tokens": int(usage.get("thinking_tokens") or 0),
-            "cached_tokens": 0,
+            "cached_tokens": int(usage.get("cached_input_tokens") or 0),
         }
 
     model_suffix = f":{light_model}" if light_model else ""

@@ -38,8 +38,10 @@ from .curation_rules import _safe_model_token
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _default_codex_reasoning_effort,
     _is_model_flag_error,
     _run_subprocess_with_pgkill,
+    _safe_effort_token,
     _unwrap_cli_response_text,
     detect_dream_runners,
     is_capture_privacy_paused,
@@ -1036,9 +1038,12 @@ def _build_vault_cli_invocation(
             "--ephemeral",
             "--sandbox",
             "read-only" if read_only else "workspace-write",
+            "--json",
         ]
         if mdl:
             argv.extend(["-m", mdl])
+        codex_eff = _safe_effort_token("codex", eff) or _default_codex_reasoning_effort(mdl)
+        argv.extend(["-c", f"model_reasoning_effort={codex_eff}"])
         argv.append("-")
         return argv, prompt_text
     if runner_kind == "gemini":

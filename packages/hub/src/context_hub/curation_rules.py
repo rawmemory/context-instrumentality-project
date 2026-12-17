@@ -165,7 +165,7 @@ _DEFAULT_SKILL_MODEL_POLICY: dict[str, Any] = {
     "runner_models": {
         "claude": {"lightweight": "haiku", "strong": "", "effort": ""},
         "gemini": {"lightweight": "gemini-2.5-flash", "strong": "", "effort": ""},
-        "codex": {"lightweight": "gpt-5.4-mini", "strong": "", "effort": ""},
+        "codex": {"lightweight": "gpt-5.4-mini", "strong": "", "effort": "low"},
         "agy": {"lightweight": "auto", "strong": "", "effort": "low"},
     },
     "escalation_policy": {
@@ -277,7 +277,7 @@ def _sanitize_skill_model_policy(raw_policy: Any) -> dict[str, Any]:
                     base_spec["strong"] = _safe_model_token(spec.get("strong"))
                 if "effort" in spec:
                     eff = str(spec.get("effort") or "").strip().lower()
-                    base_spec["effort"] = eff if eff in {"none", "low", "medium", "high"} else ""
+                    base_spec["effort"] = eff if eff in {"none", "minimal", "low", "medium", "high"} else ""
             out["runner_models"][rk] = base_spec
 
     esc_raw = raw_policy.get("escalation_policy")

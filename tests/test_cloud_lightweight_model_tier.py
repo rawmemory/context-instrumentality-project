@@ -68,10 +68,10 @@ def test_dream_config_defaults_and_skill_model_policy_override(tmp_path: Path) -
     assert DEFAULT_DREAM_CONFIG["model_tier"] == "skill_auto"
     assert cfg["model_tier"] == "skill_auto"
 
-    # Default Skill policy routes claude -> haiku, gemini -> gemini-2.5-flash, codex -> gpt-5.4-mini
+    # Default Skill policy routes claude -> haiku, gemini -> gemini-2.5-flash, codex -> gpt-5.4-mini (effort=low)
     assert resolve_cli_model_for_stage("claude", stage="single", config=cfg, data_dir=tmp_path) == ("haiku", None)
     assert resolve_cli_model_for_stage("gemini", stage="single", config=cfg, data_dir=tmp_path) == ("gemini-2.5-flash", None)
-    assert resolve_cli_model_for_stage("codex", stage="single", config=cfg, data_dir=tmp_path) == ("gpt-5.4-mini", None)
+    assert resolve_cli_model_for_stage("codex", stage="single", config=cfg, data_dir=tmp_path) == ("gpt-5.4-mini", "low")
 
     # Editing context-curator/SKILL.md immediately updates model selection with ZERO code changes!
     custom_skill = """---
@@ -161,7 +161,9 @@ def test_cli_invocation_flags_usage_extraction_and_model_fallback(tmp_path: Path
     argv_x, _ = _build_cli_invocation(
         "codex", executable="/bin/codex", prompt_text="hi", mcp_config_path=mcp_p, timeout_seconds=60, model="gpt-5.4-mini"
     )
+    assert "--json" in argv_x
     assert "-m" in argv_x and argv_x[argv_x.index("-m") + 1] == "gpt-5.4-mini" and argv_x[-1] == "-"
+    assert "-c" in argv_x and argv_x[argv_x.index("-c") + 1] == "model_reasoning_effort=low"
 
     argv_g, _ = _build_cli_invocation(
         "gemini", executable="/bin/gemini", prompt_text="hi", mcp_config_path=mcp_p, timeout_seconds=60, model="gemini-2.5-flash"
