@@ -262,9 +262,15 @@ def create_workbench_app(
             )
             plugin_mgr.start_background_scheduler(workbench_url=wb_url)
             knowledge_scheduler.start()
+            cv_router = getattr(_app.state, "ch_vault_router", None)
+            if cv_router is not None and hasattr(cv_router, "schedule_warehouse_warmup"):
+                cv_router.schedule_warehouse_warmup()
         try:
             yield
         finally:
+            cv_router = getattr(_app.state, "ch_vault_router", None)
+            if cv_router is not None and hasattr(cv_router, "shutdown_background_tasks"):
+                cv_router.shutdown_background_tasks()
             knowledge_scheduler.stop()
             plugin_mgr.stop_background_scheduler()
 
@@ -310,6 +316,7 @@ def create_workbench_app(
         vault_allow_insecure_http_for_test=vault_allow_insecure_http_for_test,
         vault_allow_private_network_for_test=vault_allow_private_network_for_test,
     )
+    app.state.ch_vault_router = ch_vault_router
     app.state.vault_store = getattr(ch_vault_router, "vault_store", None)
     app.state.vault_broker = getattr(ch_vault_router, "vault_broker", None)
     app.include_router(ch_vault_router)

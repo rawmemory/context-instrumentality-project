@@ -115,6 +115,7 @@ const STATE = {
   selectedChannel: "browser",
   warehouse: null,
   warehouseLoading: false,
+  warehouseRevalidating: false,
   warehouseError: "",
   warehouseScaleMode: "balanced",
   warehouseWindow: "auto",

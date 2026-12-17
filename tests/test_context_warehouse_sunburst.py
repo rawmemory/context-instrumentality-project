@@ -478,3 +478,587 @@ const dom = new JSDOM(data.html, {
     assert out["debugRawHidden"] is False
     assert out["debugRawChips"] == 3
     assert out["debugStageCleared"] is True
+
+
+def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path) -> None:
+    """REC-290: Verify covering indexes (zero full scans), <50ms hot & SWR latency, embedded channels_status, and safe warmup/shutdown."""
+    from context_hub.models import MemoryCurationIn
+
+    store = HubStore(tmp_path)
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    now_ms = int(time.time() * 1000)
+    day_ms = 86_400_000
+
+    # Seed one real event + 1 active L3 memory so distilled_memories > 0 is verified too
+    ev_seed = store.ingest_event(
+        _make_event(
+            source="ai_chat",
+            source_id="seed-mem-ev",
+            text="Substantive architectural decision for covering index verification.",
+            t_start=now_ms - 60_000,
+        )
+    )
+    store.save_manual_memory(
+        MemoryCurationIn(
+            kind="fact",
+            title="Covering index invariant",
+            body="Warehouse queries must use covering indexes without full-table scans.",
+            scope="global",
+            evidence_ids=[ev_seed["event"]["id"]],
+        ),
+        author="owner",
+        allow_local_only=True,
+    )
+
+    # Bulk-insert 4,000 realistic rows with multi-KB body_text directly into SQLite (no ANALYZE)
+    conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+    sources = ["ai_chat", "browser", "clipboard", "window", "voice", "calendar.local", "dev.github", "notes.obsidian"]
+    big_body = "B" * 2400
+    bulk_rows = []
+    for i in range(4000):
+        src = sources[i % len(sources)]
+        t_val = now_ms - ((i + 1) * 900_000)
+        is_browser = src == "browser"
+        body = big_body if is_browser else ("Substantive context payload number " + str(i))
+        bulk_rows.append(
+            (
+                f"ev_bulk_{i}",
+                src,
+                "browser-mv3" if is_browser else src,
+                f"sid_bulk_{i}",
+                "page_visit" if is_browser else "note",
+                t_val,
+                t_val,
+                t_val,
+                "user",
+                "",
+                "shareable" if (i % 5) else "local_only",
+                f"title {i}",
+                body,
+                len(body),
+                "{}",
+                0,
+                1,
+                t_val,
+                t_val,
+                None,
+            )
+        )
+    conn.executemany(
+        """INSERT INTO raw_events
+           (id, source, connector, source_id, kind, t_start, t_end, t_observed,
+            actor, project, privacy_tier, title, body_text, body_char_len,
+            event_json, deleted, revision, created_at, updated_at, valid_until)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        bulk_rows,
+    )
+    conn.commit()
+
+    # 1. Verify EXPLAIN QUERY PLAN for ALL warehouse & browser-breakdown queries WITHOUT ANALYZE
+    q1_plan = " ".join(
+        str(r[3])
+        for r in conn.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT source, COUNT(*),
+                      SUM(CASE WHEN privacy_tier != 'local_only' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN privacy_tier = 'local_only' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN privacy_tier != 'local_only'
+                                AND valid_until IS NOT NULL AND valid_until <= ? THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN privacy_tier != 'local_only'
+                                AND (valid_until IS NULL OR valid_until > ?)
+                                AND (COALESCE(body_char_len, 0) >= 15
+                                     OR (source = 'calendar.local' AND COALESCE(body_char_len, 0) >= 2))
+                          THEN 1 ELSE 0 END),
+                      SUM(COALESCE(body_char_len, 0))
+               FROM raw_events
+               WHERE deleted = 0
+               GROUP BY source""",
+            (now_ms, now_ms),
+        ).fetchall()
+    )
+    assert "COVERING INDEX idx_raw_warehouse_stats" in q1_plan, q1_plan
+
+    q2_plan = " ".join(
+        str(r[3])
+        for r in conn.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT source, date(t_start / 1000, 'unixepoch', 'localtime') AS day_str, COUNT(*) AS cnt
+               FROM raw_events
+               WHERE deleted = 0 AND t_start >= ? AND t_start <= ?
+               GROUP BY source, day_str""",
+            (now_ms - 90 * day_ms, now_ms + day_ms),
+        ).fetchall()
+    )
+    assert "SEARCH raw_events USING COVERING INDEX idx_raw_active_time_source" in q2_plan, q2_plan
+
+    q2b_plan = " ".join(
+        str(r[3])
+        for r in conn.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT source, strftime('%Y-%m-%d %H', t_start / 1000, 'unixepoch', 'localtime') AS hour_str, COUNT(*) AS cnt
+               FROM raw_events
+               WHERE deleted = 0 AND t_start >= ? AND t_start <= ?
+               GROUP BY source, hour_str""",
+            (now_ms - 7 * day_ms, now_ms),
+        ).fetchall()
+    )
+    assert "SEARCH raw_events USING COVERING INDEX idx_raw_active_time_source" in q2b_plan, q2b_plan
+
+    q_browser_plan = " ".join(
+        str(r[3])
+        for r in conn.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT kind, connector, COUNT(*), MAX(t_start),
+                      SUM(CASE WHEN kind IN ('page_visit', 'page_read', 'page_pin')
+                                AND COALESCE(body_char_len, 0) >= 300 THEN 1 ELSE 0 END)
+               FROM raw_events
+               WHERE deleted = 0 AND source = 'browser'
+               GROUP BY kind, connector"""
+        ).fetchall()
+    )
+    assert "COVERING INDEX idx_raw_active_browser_breakdown_cov" in q_browser_plan, q_browser_plan
+    conn.close()
+
+    with TestClient(app) as client:
+        # 2. Cold compute embeds channels_status by default and fixes distilled_memories count
+        r_cold = client.get("/api/channels/warehouse-summary")
+        assert r_cold.status_code == 200
+        p_cold = r_cold.json()
+        assert p_cold["total_events"] == 4001
+        assert p_cold["distilled_memories"] == 1
+        assert p_cold["cache_state"] == "fresh"
+        assert p_cold["revalidating"] is False
+        assert isinstance(p_cold.get("channels_status"), dict)
+        assert isinstance(p_cold["channels_status"].get("channels"), list)
+
+        # include_channels=false omits embedded channels_status while still hitting hot cache (<50ms)
+        t0 = time.perf_counter()
+        r_hot = client.get("/api/channels/warehouse-summary?include_channels=false")
+        dt_hot_ms = (time.perf_counter() - t0) * 1000.0
+        assert r_hot.status_code == 200
+        p_hot = r_hot.json()
+        assert p_hot["cache_state"] == "fresh"
+        assert p_hot["revalidating"] is False
+        assert "channels_status" not in p_hot
+        assert dt_hot_ms < 50.0, f"Hot warehouse-summary took {dt_hot_ms:.2f}ms (expected <50ms)"
+
+        # 3. Simulate background collector write -> SWR serves stale immediately (<50ms) and refreshes asynchronously
+        conn_bg = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+        conn_bg.execute(
+            """INSERT INTO raw_events
+               (id, source, connector, source_id, kind, t_start, t_end, t_observed,
+                actor, project, privacy_tier, title, body_text, body_char_len,
+                event_json, deleted, revision, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "ev_swr_live_1",
+                "ai_chat",
+                "ai_chat",
+                "sid_swr_live_1",
+                "note",
+                now_ms,
+                now_ms,
+                now_ms,
+                "user",
+                "",
+                "shareable",
+                "SWR live write",
+                "Substantive background event written while cache is warm.",
+                56,
+                "{}",
+                0,
+                1,
+                now_ms,
+                now_ms,
+            ),
+        )
+        conn_bg.commit()
+        conn_bg.close()
+
+        t0 = time.perf_counter()
+        r_swr = client.get("/api/channels/warehouse-summary")
+        dt_swr_ms = (time.perf_counter() - t0) * 1000.0
+        assert r_swr.status_code == 200
+        p_swr = r_swr.json()
+        assert p_swr["cache_state"] == "stale"
+        assert p_swr["revalidating"] is True
+        assert p_swr["total_events"] == 4001
+        assert dt_swr_ms < 50.0, f"SWR stale warehouse-summary took {dt_swr_ms:.2f}ms (expected <50ms)"
+
+        # Wait briefly for single-flight background refresh thread to publish the fresh snapshot
+        deadline = time.monotonic() + 3.0
+        p_after = p_swr
+        while time.monotonic() < deadline:
+            p_after = client.get("/api/channels/warehouse-summary").json()
+            if p_after["cache_state"] == "fresh" and p_after["total_events"] == 4002:
+                break
+            time.sleep(0.05)
+        assert p_after["cache_state"] == "fresh"
+        assert p_after["revalidating"] is False
+        assert p_after["total_events"] == 4002
+
+        # 4. Explicit user config mutation hard-invalidates cache (even without ?refresh=true)
+        r_toggle = client.post("/api/channels/builtin-modules", json={"source": "dev.github", "enabled": False})
+        assert r_toggle.status_code == 200
+        p_after_cfg = client.get("/api/channels/warehouse-summary").json()
+        assert p_after_cfg["cache_state"] == "fresh"
+        gh = next(s for s in p_after_cfg["sources"] if s["source"] == "dev.github")
+        assert gh["enabled"] is False
+        assert gh["health_state"] == "paused"
+
+    # 5. Startup warmup hook populates cache asynchronously and shutdown joins cleanly with zero dangling threads
+    app_warm = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    cv_router = app_warm.state.ch_vault_router
+    cv_router.schedule_warehouse_warmup(delay_sec=0.0)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        with cv_router.warehouse_cache["lock"]:
+            if cv_router.warehouse_cache["payload"] is not None:
+                break
+        time.sleep(0.05)
+    with cv_router.warehouse_cache["lock"]:
+        assert cv_router.warehouse_cache["payload"] is not None
+        assert cv_router.warehouse_cache["payload"]["total_events"] == 4002
+    cv_router.shutdown_background_tasks(timeout=2.0)
+    with cv_router.warehouse_cache["lock"]:
+        assert cv_router.warehouse_cache["bg_thread"] is None
+        assert cv_router.warehouse_cache["warmup_thread"] is None
+
+
+def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Path) -> None:
+    """REC-291: Sanitize raw English collector/debug logs into natural Chinese guidance while staying 100% platform-neutral."""
+    from context_eval.workbench_channels_vault import _humanize_warehouse_alert
+
+    # 1. Unit checks across raw English collector log patterns
+    lbl_ic, msg_ic = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio waiting for iCloud metadata (sensevoice-small): created=0, existing=0, skipped_errors=0, icloud_pending_download=12",
+    )
+    assert lbl_ic == "待下载"
+    assert "iCloud" in msg_ic and "访达" in msg_ic and "12" in msg_ic
+    for raw_frag in ("Audio waiting", "sensevoice-small", "created=0", "existing=0", "skipped_errors"):
+        assert raw_frag not in msg_ic
+
+    lbl_acc, msg_acc = _humanize_warehouse_alert("clipboard", "同步异常", "Accessibility permission missing")
+    assert lbl_acc == "缺少系统权限"
+    assert "辅助功能" in msg_acc and "Accessibility" not in msg_acc
+
+    lbl_auth, msg_auth = _humanize_warehouse_alert("dev.github", "同步异常", "HTTP 401 unauthorized: token expired")
+    assert lbl_auth == "需登录授权"
+    assert "授权" in msg_auth and "401" not in msg_auth
+
+    lbl_to, msg_to = _humanize_warehouse_alert("dev.github", "同步异常", "Request timed out after 30s")
+    assert lbl_to == "同步超时"
+    assert "超时" in msg_to and "timed out" not in msg_to
+
+    lbl_lock, msg_lock = _humanize_warehouse_alert("browser", "同步异常", "sqlite3.OperationalError: database is locked")
+    assert lbl_lock == "暂时繁忙"
+    assert "繁忙" in msg_lock and "sqlite3" not in msg_lock
+
+    lbl_tb, msg_tb = _humanize_warehouse_alert("browser", "同步异常", "Traceback (most recent call last): ValueError: bad row")
+    assert "Traceback" not in msg_tb and "ValueError" not in msg_tb and "异常" in msg_tb
+
+    # Already-natural Chinese guidance is preserved verbatim
+    lbl_zh, msg_zh = _humanize_warehouse_alert("notes.obsidian", "同步异常", "本地知识库目录不存在，请重新选择路径")
+    assert msg_zh == "本地知识库目录不存在，请重新选择路径"
+
+    # 2. End-to-end API response carries sanitized health_display_message while preserving raw health_message for diagnostics
+    HubStore(tmp_path)
+    now_ms = int(time.time() * 1000)
+    conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+    conn.execute(
+        "INSERT OR REPLACE INTO collector_status (collector, source, status, message, updated_at) VALUES (?, ?, ?, ?, ?)",
+        (
+            "audio",
+            "voice",
+            "degraded",
+            "Audio waiting for iCloud metadata (sensevoice-small): created=0, existing=0, skipped_errors=0, icloud_pending_download=7",
+            now_ms - 500,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    with TestClient(app) as client:
+        payload = client.get("/api/channels/warehouse-summary?refresh=true").json()
+    voice_row = next(s for s in payload["sources"] if s["source"] == "voice")
+    assert voice_row["health_state"] == "warn"
+    assert voice_row["health_label"] == "待下载"
+    assert "访达" in voice_row["health_display_message"] and "7" in voice_row["health_display_message"]
+    assert "created=0" not in voice_row["health_display_message"]
+    assert "sensevoice-small" not in voice_row["health_display_message"]
+
+
+def test_rec290_291_warehouse_skeleton_instant_paint_monochrome_and_ui_jsdom(tmp_path: Path) -> None:
+    """REC-290 + REC-291 JSDOM & CSS verification: skeleton, zero duplicate /status call, instant paint, monochrome palette, control hierarchy, chevron affordance, integer books & Chinese alerts."""
+    css_path = _REPO_ROOT / "packages" / "eval" / "src" / "context_eval" / "workbench_assets" / "workbench.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert "--md-sys-color-skeleton-base:" in css
+    assert "--md-sys-color-skeleton-highlight:" in css
+    assert "@keyframes rm-sk-shimmer" in css
+    assert ".wh-skeleton-card" in css or ".wh-sk-donut" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
+    rm_idx = css.rfind("@media (prefers-reduced-motion: reduce)")
+    assert ".rm-sk" in css[rm_idx:] and "animation: none;" in css[rm_idx:]
+
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    html = TestClient(app).get("/").text
+    data_file = tmp_path / "payload_290_291.json"
+    data_file.write_text(json.dumps({"html": html}), encoding="utf-8")
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf-8'));
+
+const embeddedChannels = {
+  channels: [
+    { source: 'ai_chat', product_name: 'AI 对话', enabled: true, toggleable: true, is_plugin: false, builtin_official: true, collector_name: 'ai_chat', ui_views: ['ai_chat'], counts: { total: 80, shareable: 80, local_only: 0 } },
+    { source: 'voice', product_name: '语音记录', enabled: true, toggleable: true, is_plugin: false, builtin_official: true, collector_name: 'audio', ui_views: ['raw_stream'], counts: { total: 12, shareable: 10, local_only: 2 } }
+  ],
+  builtin_modules: [],
+  plugins: [],
+  doctors: {},
+  chat_allowlist: { allow_sessions: [], project_map: {} },
+  im_sessions: []
+};
+
+const warehousePayload = {
+  total_events: 120,
+  effective_events: 90,
+  effective_rate: 0.75,
+  local_only_events: 20,
+  total_chars: 106690000,
+  effective_chars: 90000000,
+  streak_days: 15,
+  week_new_events: 34,
+  distilled_memories: 22,
+  cache_state: 'fresh',
+  revalidating: false,
+  channels_status: embeddedChannels,
+  sources: [
+    {
+      source: 'ai_chat', product_name: 'AI 对话', icon: 'ai_chat',
+      is_plugin: false, builtin_official: true, enabled: true, category: 'core', ui_views: ['ai_chat'],
+      total: 80, effective: 76, effective_rate: 0.95, local_only: 0, expired: 0, filtered_short: 4,
+      total_chars: 80000000, effective_chars: 75000000, health_state: 'live', health_label: '实时', health_message: '',
+      active_days_30: 25, days_30: Array.from({length: 30}, (_, i) => ({date: `2026-12-${String(i+1).padStart(2,'0')}`, count: 2, level: 2})),
+      im_summary: null
+    },
+    {
+      source: 'voice', product_name: '语音记录', icon: 'voice',
+      is_plugin: false, builtin_official: true, enabled: true, category: 'core', ui_views: ['raw_stream'],
+      total: 40, effective: 14, effective_rate: 0.35, local_only: 20, expired: 0, filtered_short: 6,
+      total_chars: 26690000, effective_chars: 15000000, health_state: 'warn', health_label: '待下载',
+      health_message: 'Audio waiting for iCloud metadata (sensevoice-small): created=0, existing=0, skipped_errors=0, icloud_pending_download=9',
+      health_display_message: '',
+      active_days_30: 10, days_30: Array.from({length: 30}, (_, i) => ({date: `2026-12-${String(i+1).padStart(2,'0')}`, count: i < 28 ? 1 : 0, level: i < 28 ? 1 : 3})),
+      im_summary: null
+    }
+  ]
+};
+
+let holdWarehouseResolve = null;
+let holdNextWarehouse = false;
+const warehouseCalls = [];
+const statusCallsAfterBoot = [];
+let trackStatusCalls = false;
+
+const dom = new JSDOM(data.html, {
+  url: 'http://127.0.0.1:8765/#today',
+  runScripts: 'dangerously',
+  pretendToBeVisual: true,
+  beforeParse(win) {
+    win.__errs = [];
+    win.addEventListener('error', (e) => win.__errs.push(String(e.message || e.error || e)));
+    win.addEventListener('unhandledrejection', (e) => win.__errs.push(String(e.reason || e)));
+    win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+    win.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    win.cancelAnimationFrame = (id) => clearTimeout(id);
+    win.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/api/channels/warehouse-summary')) {
+        warehouseCalls.push(u);
+        if (holdNextWarehouse) {
+          holdNextWarehouse = false;
+          await new Promise((resolve) => { holdWarehouseResolve = resolve; });
+        }
+        return { ok: true, status: 200, json: async () => warehousePayload, text: async () => JSON.stringify(warehousePayload) };
+      }
+      if (u.includes('/api/channels/status')) {
+        if (trackStatusCalls) statusCallsAfterBoot.push(u);
+        return { ok: true, status: 200, json: async () => embeddedChannels, text: async () => JSON.stringify(embeddedChannels) };
+      }
+      let body = { ok: true };
+      if (u.includes('/api/timeline/memory')) body = { items: [], summary: {} };
+      else if (u.includes('/api/memory/atlas')) body = { memories: [], decisions: [], summary: {}, user_profile: {}, project_profiles: {} };
+      else if (u.includes('/api/plugins')) body = { ok: true, plugins: [], registries: [] };
+      else if (u.includes('/api/agents/status')) body = { clients: [] };
+      else if (u.includes('/api/vault/status')) body = { unlocked: false };
+      else if (u.includes('/api/channels/chat/feeds')) body = { items: [] };
+      return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+  }
+});
+
+function hexToMaxChannelSpread(hex) {
+  const m = String(hex || '').trim().match(/^#([0-9a-f]{6})$/i);
+  if (!m) return 999;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return Math.max(r, g, b) - Math.min(r, g, b);
+}
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 180));
+  const w = dom.window;
+  const doc = w.document;
+  const st = w.eval('STATE');
+
+  // 1. Cold load on #warehouse shows layout-faithful skeleton (NOT legacy plain text box) and NEVER calls /api/channels/status
+  st.warehouse = null;
+  st.channels = null;
+  trackStatusCalls = true;
+  holdNextWarehouse = true;
+  w.switchTab('warehouse');
+
+  const tabWh = doc.getElementById('tab-warehouse');
+  const coldHasSkeletonCard = Boolean(tabWh.querySelector('.wh-skeleton-card'));
+  const coldHasDonutSkeleton = Boolean(tabWh.querySelector('.wh-sk-donut'));
+  const coldSkCount = tabWh.querySelectorAll('.rm-sk').length;
+  const coldHasStageNote = Boolean(doc.getElementById('whSkStageNote'));
+  const coldHasLegacyPlainBox = (tabWh.textContent || '').includes('正在聚合本机数据源');
+
+  // Release cold fetch
+  holdWarehouseResolve();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const channelsHydratedFromSummary = Boolean(st.channels && Array.isArray(st.channels.channels) && st.channels.channels.length === 2);
+  const duplicateStatusCalls = statusCallsAfterBoot.length;
+
+  // 2. REC-291 Visual & Copy checks in Light mode
+  const lightPetalFills = Array.from(doc.querySelectorAll('#whSunburstSvg .wh-petal')).map(el => el.getAttribute('fill'));
+  const lightMaxSpread = Math.max(...lightPetalFills.map(hexToMaxChannelSpread));
+  const actsScaleButtons = doc.querySelectorAll('#tab-warehouse .wh-acts [data-wh-action="set-scale"]').length;
+  const actsButtonsText = Array.from(doc.querySelectorAll('#tab-warehouse .wh-acts button')).map(b => b.textContent.trim());
+  const vizScaleButtons = doc.querySelectorAll('#tab-warehouse .wh-viz-col [data-wh-action="set-scale"]').length;
+  const vizMetricCells = doc.querySelectorAll('#tab-warehouse .wh-viz-metrics .wh-vm-cell').length;
+  const rowCount = doc.querySelectorAll('#tab-warehouse .wh-row').length;
+  const chevCount = doc.querySelectorAll('#tab-warehouse .wh-row .wh-row-chev').length;
+  const subText = doc.querySelector('#tab-warehouse .wh-sub')?.textContent || '';
+  const warnText = doc.querySelector('#tab-warehouse .wh-warn-bar .wh-warn-txt')?.textContent || '';
+  const warnBtnText = doc.querySelector('#tab-warehouse .wh-warn-bar button')?.textContent?.trim() || '';
+
+  // Open voice config modal -> warning inside modal MUST also be sanitized Chinese
+  w.openWarehouseConfig('voice');
+  const modalWarnText = doc.querySelector('#whConfigModalBody .wh-warn-bar')?.textContent || '';
+  w.closeWarehouseConfig();
+
+  // 3. Dark theme monochrome palette check
+  st.theme = 'dark';
+  w.applyTheme();
+  const darkPetalFills = Array.from(doc.querySelectorAll('#whSunburstSvg .wh-petal')).map(el => el.getAttribute('fill'));
+  const darkMaxSpread = Math.max(...darkPetalFills.map(hexToMaxChannelSpread));
+  const paletteChangedOnThemeSwitch = lightPetalFills[0] !== darkPetalFills[0];
+
+  // 4. Instant paint on re-entering #warehouse while revalidation is in flight (NEVER flashes back to skeleton)
+  w.switchTab('today');
+  holdNextWarehouse = true;
+  w.switchTab('warehouse');
+  const instantHasHeroNotSkeleton = Boolean(tabWh.querySelector('.wh-hero-card')) && !tabWh.querySelector('.wh-skeleton-card');
+  const instantHasRevalidatingBadge = Boolean(tabWh.querySelector('.wh-revalidating-badge'));
+  holdWarehouseResolve();
+  await new Promise((r) => setTimeout(r, 40));
+  const badgeClearedAfterReval = !tabWh.querySelector('.wh-revalidating-badge');
+
+  console.log(JSON.stringify({
+    errs: w.__errs,
+    coldHasSkeletonCard,
+    coldHasDonutSkeleton,
+    coldSkCount,
+    coldHasStageNote,
+    coldHasLegacyPlainBox,
+    channelsHydratedFromSummary,
+    duplicateStatusCalls,
+    warehouseCallCount: warehouseCalls.length,
+    lightMaxSpread,
+    darkMaxSpread,
+    paletteChangedOnThemeSwitch,
+    actsScaleButtons,
+    actsButtonsText,
+    vizScaleButtons,
+    vizMetricCells,
+    rowCount,
+    chevCount,
+    subText,
+    warnText,
+    warnBtnText,
+    modalWarnText,
+    instantHasHeroNotSkeleton,
+    instantHasRevalidatingBadge,
+    badgeClearedAfterReval,
+  }));
+  process.exit(0);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    script_file = tmp_path / "run_wh_290_291.js"
+    script_file.write_text(script, encoding="utf-8")
+    env = dict(os.environ)
+    env["NODE_PATH"] = str(_find_jsdom_node_modules())
+    proc = subprocess.run(
+        ["node", str(script_file), str(data_file)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"node failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert out["errs"] == [], f"JSDOM errors: {out['errs']}"
+    assert out["coldHasSkeletonCard"] is True
+    assert out["coldHasDonutSkeleton"] is True
+    assert out["coldSkCount"] >= 20
+    assert out["coldHasStageNote"] is True
+    assert out["coldHasLegacyPlainBox"] is False
+    assert out["channelsHydratedFromSummary"] is True
+    assert out["duplicateStatusCalls"] == 0, f"Expected 0 redundant /api/channels/status calls, got {out['duplicateStatusCalls']}"
+    assert out["warehouseCallCount"] == 2
+
+    # Restrained monochrome cool-neutral palette in both Light and Dark themes (no saturated rainbow/red/amber/green petals)
+    assert out["lightMaxSpread"] <= 28, f"Light palette too saturated: max RGB spread={out['lightMaxSpread']}"
+    assert out["darkMaxSpread"] <= 28, f"Dark palette too saturated: max RGB spread={out['darkMaxSpread']}"
+    assert out["paletteChangedOnThemeSwitch"] is True
+
+    # Control hierarchy: scale toggle relocated under Sunburst legend; global bar strictly global actions
+    assert out["actsScaleButtons"] == 0
+    assert out["actsButtonsText"] == ["管理插件", "全部同步"]
+    assert out["vizScaleButtons"] == 2
+    assert out["vizMetricCells"] == 4
+
+    # Row click affordance chevron
+    assert out["rowCount"] == 2
+    assert out["chevCount"] == 2
+
+    # Clean integer book conversion (no 1066.9 decimal)
+    assert "1,067 本书" in out["subText"]
+    assert ".9 本书" not in out["subText"]
+
+    # Chinese alert sanitization in both banner and config modal (zero raw English logs)
+    assert "iCloud" in out["warnText"] and "访达" in out["warnText"] and "9" in out["warnText"]
+    assert out["warnBtnText"] == "查看处理 →"
+    for bad in ("Audio waiting", "sensevoice-small", "created=0", "existing=0"):
+        assert bad not in out["warnText"]
+        assert bad not in out["modalWarnText"]
+    assert "访达" in out["modalWarnText"]
+
+    # Instant paint & subtle revalidating badge on tab switch back
+    assert out["instantHasHeroNotSkeleton"] is True
+    assert out["instantHasRevalidatingBadge"] is True
+    assert out["badgeClearedAfterReval"] is True
+

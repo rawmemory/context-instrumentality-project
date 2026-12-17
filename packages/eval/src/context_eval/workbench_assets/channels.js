@@ -1221,7 +1221,14 @@ function renderChannels() {
   }
   _bindChannelsEvents(el);
   const data = STATE.channels;
-  if (!data) { el.innerHTML = `<div class="canvas-pad"><div class="empty md-surface-card">加载来源状态中…</div></div>`; return; }
+  if (!data) {
+    el.innerHTML = `
+      <div class="split-pane">
+        <div class="mid-col"><div class="mid-scroll">${_rmSkeletonListHtml(6)}</div></div>
+        <div class="detail-col"><div class="detail-scroll">${_rmSkeletonDetailHtml("正在加载数据源状态…")}</div></div>
+      </div>`;
+    return;
+  }
 
   const all = data.channels || [];
   const isReserved = c => c.category === "reserved" || c.category === "planned";
@@ -1412,7 +1419,7 @@ function renderChannels() {
 
         <div class="detail-scroll">
           ${STATE.previewLoading
-            ? `<div class="empty">加载对话内容中…</div>`
+            ? _rmSkeletonDetailHtml("正在加载对话内容…")
             : (msgs.length
                 ? `<div class="ch-im-stream-wrap">
                     <div class="ch-im-stream">
@@ -4055,14 +4062,14 @@ function renderAIChatWorkspace(ch) {
       </div>
       <div class="detail-scroll">
         ${STATE.aiSessionLoading && !turns.length
-          ? `<div class="empty">加载对话上下文中…</div>`
+          ? _rmSkeletonDetailHtml("正在加载对话上下文…")
           : (turns.length
               ? `<div class="ai-thread">${threadBlocks.join("")}</div>`
               : `<div class="empty">该会话暂无可展示的对话消息</div>`)}
       </div>
     `;
   } else if (STATE.aiSessionLoading && !sessions.length) {
-    rightHtml = `<div class="detail-scroll"><div class="empty md-surface-card" style="max-width:520px;margin:36px auto;"><strong>正在整理 AI 对话会话…</strong>首次按会话分组可能需要数秒，完成后即可秒级浏览与搜索。</div></div>`;
+    rightHtml = `<div class="detail-scroll">${_rmSkeletonDetailHtml("正在整理 AI 对话会话… 首次按会话分组完成后即可秒级浏览")}</div>`;
   } else {
     const hasAiFilters = Boolean((STATE.aiQuery || "").trim() || (STATE.aiProviderFilter && STATE.aiProviderFilter !== "all") || (STATE.aiPrivacyFilter && STATE.aiPrivacyFilter !== "all"));
     rightHtml = hasAiFilters
@@ -4122,7 +4129,7 @@ function renderAIChatWorkspace(ch) {
         </div>
         <div class="mid-scroll">
           ${STATE.aiSessionLoading && !sessions.length
-            ? `<div class="empty" style="padding:36px 16px;">按会话整理对话中…</div>`
+            ? _rmSkeletonListHtml(6)
             : (sessions.length
                 ? sessions.map(s => {
                     const on = cur && cur.session_id === s.session_id && !STATE.showChatConfig;
@@ -4594,7 +4601,7 @@ function renderClipboardWorkspace(ch) {
         : "");
 
   const listHtml = STATE.rawStreamLoading && !items.length
-    ? `<div class="empty" style="padding:36px 16px;">加载剪贴板记录中…</div>`
+    ? _rmSkeletonListHtml(6)
     : (items.length
         ? items.map(it => {
             const on = cur && cur.id === it.id && !STATE.showChatConfig;
@@ -4768,7 +4775,7 @@ function renderToolConnectorStatusPage(ch) {
       ${rawErr
         ? _renderRawStreamErrorHtml(src, rawErr, { compact: true })
         : (STATE.rawStreamLoading && sameSource && !recentItems.length
-            ? `<div class="empty" style="padding:22px 12px;">加载最近活动索引中…</div>`
+            ? _rmSkeletonListHtml(4)
             : (recentItems.length
                 ? `<div class="ch-tool-recent-list">
                     ${recentItems.map(it => {
@@ -5076,7 +5083,7 @@ function renderRawStreamPluginWorkspace(ch) {
   }
 
   const listHtml = STATE.rawStreamLoading && !items.length
-    ? `<div class="empty" style="padding:36px 16px;">加载记录中…</div>`
+    ? _rmSkeletonListHtml(6)
     : (items.length
         ? items.map(it => {
             const on = cur && cur.id === it.id && !STATE.showChatConfig;
@@ -5245,9 +5252,45 @@ function renderRawStreamPluginWorkspace(ch) {
   `;
 }
 
-// ==================== Context Warehouse: Native Morandi 2-Ring Sunburst + 30-Day Heartbeat Trackers ====================
-const _WH_MORANDI_DARK = ["#8EB8D6", "#7FBAB2", "#81C995", "#94A3B8", "#B5A8D6", "#D99BA8", "#C8B88A", "#F6C873", "#A3B8A0", "#C4A6B8"];
-const _WH_MORANDI_LIGHT = ["#335C75", "#2B655F", "#18794E", "#64748B", "#5B4A82", "#8F3A4B", "#7C6A3E", "#9A5B13", "#4F6D52", "#7E576E"];
+// ==================== Unified Skeleton Helpers (REC-290) ====================
+function _rmSkeletonListHtml(count) {
+  const n = Math.max(2, Number(count || 5));
+  const widths = [72, 58, 80, 64, 70, 52, 76];
+  const subWidths = [46, 62, 40, 54, 48, 58, 42];
+  let out = `<div class="rm-sk-list" aria-busy="true" aria-label="正在加载列表">`;
+  for (let i = 0; i < n; i++) {
+    out += `
+      <div class="rm-sk-list-item">
+        <span class="rm-sk" style="height:12px;width:${widths[i % widths.length]}%;"></span>
+        <span class="rm-sk" style="height:10px;width:${subWidths[i % subWidths.length]}%;"></span>
+      </div>`;
+  }
+  out += `</div>`;
+  return out;
+}
+
+function _rmSkeletonDetailHtml(caption) {
+  return `
+    <div class="rm-sk-detail" aria-busy="true" aria-label="正在加载内容">
+      ${caption ? `<div class="rm-sk-detail-caption">${esc(caption)}</div>` : ""}
+      <span class="rm-sk" style="height:18px;width:44%;"></span>
+      <span class="rm-sk" style="height:12px;width:88%;"></span>
+      <span class="rm-sk" style="height:12px;width:76%;"></span>
+      <span class="rm-sk" style="height:12px;width:62%;"></span>
+      <span class="rm-sk rm-sk--card" style="height:96px;width:100%;margin-top:6px;"></span>
+    </div>`;
+}
+
+// ==================== Context Warehouse: Refined Monochrome 2-Ring Sunburst + Adaptive Pulse Trackers ====================
+// Restrained neutral architectural lightness steps (Light & Dark); red/amber reserved strictly for alerts, green for live/delta.
+const _WH_NEUTRAL_DARK = [
+  "#E4E6EA", "#C4C8D0", "#A5ABB5", "#89909C", "#707784",
+  "#5C636F", "#4B515C", "#3E434D", "#B3B8C2", "#7D8490",
+];
+const _WH_NEUTRAL_LIGHT = [
+  "#1F2329", "#3B414B", "#555D6A", "#6F7885", "#8A93A0",
+  "#A3ABB6", "#B8BFC9", "#CBD0D8", "#47515E", "#7B8492",
+];
 
 function _whIsDarkTheme() {
   if (STATE.theme === "dark") return true;
@@ -5260,7 +5303,7 @@ function _whIsDarkTheme() {
 }
 
 function _whPalette() {
-  return _whIsDarkTheme() ? _WH_MORANDI_DARK : _WH_MORANDI_LIGHT;
+  return _whIsDarkTheme() ? _WH_NEUTRAL_DARK : _WH_NEUTRAL_LIGHT;
 }
 
 function _whFmtCount(n) {
@@ -5275,6 +5318,74 @@ function _whFmtChars(n) {
   if (v >= 100000000) return `${(v / 100000000).toFixed(2)} 亿字`;
   if (v >= 10000) return `${(v / 10000).toFixed(1)} 万字`;
   return `${v.toLocaleString()} 字`;
+}
+
+function _whFormatBooks(totalChars) {
+  const v = Number(totalChars || 0);
+  if (v < 50000) return "";
+  const books = Math.max(1, Math.round(v / 100000));
+  return `≈ ${books.toLocaleString()} 本书`;
+}
+
+function _whHumanizeAlert(sourceObj) {
+  if (!sourceObj) return "最近一次同步出现异常，点击查看配置与排查引导";
+  const src = String(sourceObj.source || "");
+  const preferred = String(sourceObj.health_display_message || "").trim();
+  const raw = preferred || String(sourceObj.health_message || "").trim();
+  const low = raw.toLowerCase();
+
+  // Defense-in-depth client sanitization: never leak raw English collector/debug logs to the UI.
+  if (
+    low.includes("waiting for icloud")
+    || low.includes("icloud metadata")
+    || low.includes("icloud_pending_download")
+    || low.includes("icloud_audio_pending")
+  ) {
+    const m = raw.match(/icloud_(?:pending_download|audio_pending)\s*=\s*(\d+)/i);
+    if (m && Number(m[1]) > 0) {
+      return `有 ${Number(m[1]).toLocaleString()} 份待下载的 iCloud 录音清单，打开访达下载后自动同步`;
+    }
+    return "有待下载的 iCloud 录音清单，打开访达下载后自动同步";
+  }
+  if (low.includes("accessibility")) {
+    return "需要开启系统辅助功能权限，前往授权后即可恢复同步";
+  }
+  if ((low.includes("calendar") || low.includes("eventkit") || low.includes("reminders"))
+      && (low.includes("permission") || low.includes("denied") || low.includes("not authorized"))) {
+    return "缺少系统日历与提醒权限，前往授权后即可自动同步";
+  }
+  if (/(full disk|operation not permitted|permission denied|not authorized|\btcc\b|\beperm\b|\beacces\b)/i.test(raw)) {
+    return "缺少系统读取权限，点击查看授权引导";
+  }
+  if (/(auth_required|unauthorized|http 401|status 401|not logged in|token expired|invalid token|gh auth|login required|credential)/i.test(raw)) {
+    return "连接授权已失效或未登录，点击重新授权";
+  }
+  if (src === "voice" && /(existing-transcripts-only|skipped_no_asr|sensevoice|whisper|\basr\b)/i.test(raw)) {
+    return "离线语音转写组件尚未就绪，点击查看配置与下载";
+  }
+  if (/(cli_missing|command not found|no such file or directory|not installed)/i.test(raw)) {
+    return "缺少本地依赖工具或目录配置，点击前往检查";
+  }
+  if (/(timeout|timed out)/i.test(raw)) {
+    return "最近一次同步超时，点击重试或检查来源状态";
+  }
+  if (/(database is locked|sqlite.*busy)/i.test(raw)) {
+    return "本机数据短暂繁忙，稍后将自动重试同步";
+  }
+  if (/(connection refused|econnrefused|name or service not known)/i.test(raw)) {
+    return "本地或网络连接中断，请检查服务状态后重试";
+  }
+  if (!raw) {
+    return String(sourceObj.health_label || "最近一次同步未完成，点击查看配置排查");
+  }
+  const cjkCnt = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
+  const asciiCnt = (raw.match(/[A-Za-z]/g) || []).length;
+  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending)\s*=\s*\d+/i.test(raw)
+    || /\b(?:traceback|exception:|errno)\b/i.test(raw);
+  if (hasDebugNoise || (cjkCnt < 3 && asciiCnt >= 8)) {
+    return "最近一次同步出现异常，点击查看配置与排查引导";
+  }
+  return raw;
 }
 
 function _whPolar(cx, cy, r, deg) {
@@ -5302,31 +5413,87 @@ function _whSourceLabel(s) {
   return String(s.product_name || s.source || "");
 }
 
+let _whLoadSeq = 0;
+let _whSlowTimer = null;
+let _whSwrTimer = null;
+let _whSlowVisible = false;
+let _whHydratedFromSkeleton = false;
+
 async function loadWarehouse(forceRefresh, opts) {
   const skipChannels = Boolean(opts && opts.skipChannelsFetch);
+  const isFollowUp = Boolean(opts && opts.isSwrFollowUp);
+  const hadSnapshot = Boolean(STATE.warehouse);
+  const seq = ++_whLoadSeq;
+  if (_whSlowTimer) { clearTimeout(_whSlowTimer); _whSlowTimer = null; }
+  if (_whSwrTimer) { clearTimeout(_whSwrTimer); _whSwrTimer = null; }
+
   STATE.warehouseLoading = true;
+  STATE.warehouseRevalidating = hadSnapshot;
   STATE.warehouseError = "";
-  if (!STATE.warehouse) renderWarehouse();
+  _whSlowVisible = false;
+
+  // Instant paint: when snapshot exists, keep showing it immediately with subtle revalidating cue;
+  // when cold, paint layout-faithful shimmering skeleton and arm a 2s subtle stage note.
+  if (STATE.tab === "warehouse") renderWarehouse();
+  if (!hadSnapshot) {
+    _whSlowTimer = setTimeout(() => {
+      if (_whLoadSeq !== seq || STATE.warehouse) return;
+      _whSlowVisible = true;
+      const noteEl = document.getElementById("whSkStageNote");
+      if (noteEl) noteEl.classList.add("is-visible");
+    }, 2000);
+  }
+
   try {
-    const qs = forceRefresh ? "?refresh=true" : "";
-    const needChannels = !skipChannels && (!STATE.channels || forceRefresh);
-    const [whRes, chRes] = await Promise.all([
-      fetch(`/api/channels/warehouse-summary${qs}`).then(r => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      }),
-      needChannels
-        ? fetch(`/api/channels/status${qs}`).then(r => r.ok ? r.json() : null).catch(() => null)
-        : Promise.resolve(null),
-    ]);
+    const needChannels = !skipChannels && (!STATE.channels || Boolean(forceRefresh));
+    const params = [];
+    if (forceRefresh) params.push("refresh=true");
+    params.push(needChannels ? "include_channels=true" : "include_channels=false");
+    const qs = `?${params.join("&")}`;
+
+    const whRes = await fetch(`/api/channels/warehouse-summary${qs}`).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    });
+    if (seq !== _whLoadSeq) return;
+    if (!hadSnapshot && whRes) _whHydratedFromSkeleton = true;
     STATE.warehouse = whRes;
-    if (chRes) STATE.channels = chRes;
+    if (whRes && whRes.channels_status) {
+      STATE.channels = whRes.channels_status;
+    } else if (needChannels) {
+      // Compatibility fallback only if an older/mock server omitted embedded channels_status
+      const chQs = forceRefresh ? "?refresh=true" : "";
+      const chRes = await fetch(`/api/channels/status${chQs}`).then(r => r.ok ? r.json() : null).catch(() => null);
+      if (seq === _whLoadSeq && chRes) STATE.channels = chRes;
+    }
+
+    // If backend SWR served a stale snapshot immediately while refreshing in the background,
+    // schedule one quiet follow-up fetch so numbers update seamlessly without user action.
+    if (whRes && whRes.revalidating === true && !isFollowUp && !forceRefresh && STATE.tab === "warehouse") {
+      _whSwrTimer = setTimeout(() => {
+        _whSwrTimer = null;
+        if (STATE.tab === "warehouse" && !STATE.warehouseLoading) {
+          loadWarehouse(false, { skipChannelsFetch: true, isSwrFollowUp: true });
+        }
+      }, 650);
+    }
   } catch (err) {
-    STATE.warehouseError = String((err && err.message) || err || "加载数据源失败");
+    if (seq !== _whLoadSeq) return;
+    const msg = String((err && err.message) || err || "加载数据源失败");
+    if (hadSnapshot) {
+      if (typeof showToast === "function") showToast("刷新数据源失败，已保留上次视图");
+    } else {
+      STATE.warehouseError = msg;
+    }
   } finally {
-    STATE.warehouseLoading = false;
-    if (STATE.tab === "warehouse") renderWarehouse();
-    if (STATE.warehouseConfigSource) _renderWarehouseConfigModal();
+    if (_whSlowTimer) { clearTimeout(_whSlowTimer); _whSlowTimer = null; }
+    if (seq === _whLoadSeq) {
+      STATE.warehouseLoading = false;
+      STATE.warehouseRevalidating = false;
+      if (STATE.tab === "warehouse") renderWarehouse();
+      if (STATE.warehouseConfigSource) _renderWarehouseConfigModal();
+      _whHydratedFromSkeleton = false;
+    }
   }
 }
 
@@ -5571,6 +5738,87 @@ async function syncAllWarehouseConnectors() {
   }
 }
 
+function _renderWarehouseSkeletonHtml(showSlowNote) {
+  const rowWidths = [74, 62, 82, 56, 68, 76];
+  const barHeights = [6, 12, 18, 9, 15, 20, 11, 7, 16, 13, 19, 8];
+  const skRowsHtml = rowWidths.map((w, rIdx) => {
+    const bars = barHeights.map((h, bIdx) => {
+      const hh = 5 + ((h + rIdx * 3 + bIdx * 2) % 16);
+      return `<span class="rm-sk" style="height:${hh}px;"></span>`;
+    }).join("");
+    return `
+      <div class="wh-sk-row">
+        <div class="wh-row-id">
+          <span class="rm-sk rm-sk--circle" style="width:7px;height:7px;flex:none;"></span>
+          <div class="wh-row-id-txt" style="flex:1;gap:5px;">
+            <span class="rm-sk" style="height:12px;width:${w}%;"></span>
+            <span class="rm-sk" style="height:9px;width:${Math.max(36, w - 26)}%;"></span>
+          </div>
+        </div>
+        <div class="wh-sk-bars">${bars}</div>
+        <div style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:12px;width:62px;"></span></div>
+        <div class="wh-sk-rate" style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:12px;width:30px;"></span></div>
+        <div></div>
+      </div>`;
+  }).join("");
+
+  return `
+    <div class="wh-page" aria-busy="true" aria-label="正在加载数据源总览">
+      <div class="wh-head">
+        <div class="wh-head-l">
+          <h1 class="wh-h1">数据源</h1>
+          <div style="margin-top:7px;"><span class="rm-sk" style="height:13px;width:270px;max-width:72vw;"></span></div>
+        </div>
+        <div class="wh-acts">
+          <span class="rm-sk rm-sk--pill" style="width:76px;height:28px;"></span>
+          <span class="rm-sk rm-sk--pill" style="width:76px;height:28px;"></span>
+        </div>
+      </div>
+
+      <div class="md-surface-card wh-hero-card wh-skeleton-card">
+        <div class="wh-sun-grid">
+          <div class="wh-viz-col">
+            <div class="wh-viz-box">
+              <div class="wh-sk-donut">
+                <span class="rm-sk rm-sk--circle wh-sk-donut-outer"></span>
+                <div class="wh-sk-donut-hole">
+                  <span class="rm-sk" style="height:10px;width:58px;"></span>
+                  <span class="rm-sk" style="height:22px;width:82px;"></span>
+                  <span class="rm-sk" style="height:10px;width:66px;"></span>
+                </div>
+              </div>
+            </div>
+            <div class="wh-viz-controls">
+              <span class="rm-sk rm-sk--pill" style="height:12px;width:196px;"></span>
+              <span class="rm-sk" style="height:28px;width:154px;border-radius:10px;"></span>
+            </div>
+            <div class="wh-viz-metrics">
+              <div class="wh-vm-cell"><span class="rm-sk" style="height:10px;width:48px;"></span><span class="rm-sk" style="height:15px;width:64px;margin-top:4px;"></span></div>
+              <div class="wh-vm-cell"><span class="rm-sk" style="height:10px;width:54px;"></span><span class="rm-sk" style="height:15px;width:72px;margin-top:4px;"></span></div>
+              <div class="wh-vm-cell"><span class="rm-sk" style="height:10px;width:54px;"></span><span class="rm-sk" style="height:15px;width:58px;margin-top:4px;"></span></div>
+              <div class="wh-vm-cell"><span class="rm-sk" style="height:10px;width:48px;"></span><span class="rm-sk" style="height:15px;width:54px;margin-top:4px;"></span></div>
+            </div>
+          </div>
+
+          <div class="wh-sun-right">
+            <div class="wh-list-hd">
+              <span class="rm-sk" style="height:11px;width:48px;"></span>
+              <div class="wh-hb-hd">
+                <span class="rm-sk" style="height:11px;width:82px;"></span>
+                <span class="rm-sk" style="height:16px;width:96px;border-radius:6px;"></span>
+              </div>
+              <div style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:11px;width:54px;"></span></div>
+              <div class="wh-list-hd-rate" style="display:flex;justify-content:flex-end;"><span class="rm-sk" style="height:11px;width:32px;"></span></div>
+              <div></div>
+            </div>
+            <div class="wh-rows">${skRowsHtml}</div>
+            <div id="whSkStageNote" class="rm-sk-stage-note ${showSlowNote ? "is-visible" : ""}">正在聚合本机索引与近 30 天脉搏…</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+}
+
 function renderWarehouse() {
   const el = document.getElementById("tab-warehouse");
   if (!el) return;
@@ -5579,24 +5827,30 @@ function renderWarehouse() {
   if (STATE.warehouseError && !STATE.warehouse) {
     el.innerHTML = `
       <div class="wh-page">
-        <div class="empty md-surface-card">
-          <strong>数据源加载失败</strong>
-          <div style="margin-top:6px;color:var(--muted);">${esc(STATE.warehouseError)}</div>
-          <button type="button" class="md-btn md-btn--tonal md-btn--compact" style="margin-top:12px;" data-wh-action="retry">重试</button>
+        <div class="wh-head">
+          <div class="wh-head-l">
+            <h1 class="wh-h1">数据源</h1>
+            <div class="wh-sub">暂时未能读取本机数据源总览</div>
+          </div>
+        </div>
+        <div class="md-surface-card wh-err-card" role="alert">
+          <div class="wh-err-title">数据源加载未完成</div>
+          <div class="wh-err-sub">本地服务短暂繁忙或连接中断，请点击下方重试恢复视图。</div>
+          <button type="button" class="md-btn md-btn--tonal md-btn--compact" style="margin-top:10px;" data-wh-action="retry">重新加载</button>
         </div>
       </div>`;
     return;
   }
   const wh = STATE.warehouse;
   if (!wh) {
-    el.innerHTML = `<div class="wh-page"><div class="empty md-surface-card">正在聚合本机数据源…</div></div>`;
+    el.innerHTML = _renderWarehouseSkeletonHtml(_whSlowVisible);
     return;
   }
 
   const isDark = _whIsDarkTheme();
   const cols = _whPalette();
   const seam = isDark ? "#1E1F20" : "#FFFFFF";
-  const guide = isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.055)";
+  const guide = isDark ? "rgba(255,255,255,0.055)" : "rgba(0,0,0,0.05)";
   const warnCol = isDark ? "#F6C873" : "#9A5B13";
   const sources = wh.sources || [];
   const scaleMode = STATE.warehouseScaleMode === "linear" ? "linear" : "balanced";
@@ -5604,15 +5858,15 @@ function renderWarehouse() {
   const effEvents = Number(wh.effective_events || 0);
   const totalChars = Number(wh.total_chars || 0);
   const overallRate = Math.round(Number(wh.effective_rate || 0) * 100);
-  const booksEq = totalChars >= 10000 ? (totalChars / 100000).toFixed(1) : "0.0";
+  const booksText = _whFormatBooks(totalChars);
   const streakDays = Number(wh.streak_days || 0);
   const weekNew = Number(wh.week_new_events || 0);
   const distilledMemories = Number(wh.distilled_memories || 0);
 
-  // Build 2-ring Sunburst SVG for sources that have at least 1 event
+  // Build refined 2-ring monochrome Sunburst SVG for sources that have at least 1 event
   const activeRingSources = sources.filter(s => s.total > 0);
   const cx = 144, cy = 144;
-  const guidesHtml = [72, 108, 134].map((r, i) =>
+  const guidesHtml = [84, 107, 134].map((r, i) =>
     `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${guide}" stroke-width="1" stroke-dasharray="${i === 2 ? "2 3" : "none"}" />`
   ).join("");
 
@@ -5634,16 +5888,16 @@ function renderWarehouse() {
       const effSpan = span * rate;
       const lbl = _whSourceLabel(s);
 
-      // Ring 1 (Inner): Total Ingested
+      // Ring 1 (Inner): Total Ingested (refined 20px band)
       const idxInner = _whArcMeta.length;
       _whArcMeta.push({
         k: `${lbl} · 总入仓`,
         v: `${_whFmtCount(s.total)} 条`,
         s: `有效 ${_whFmtCount(s.effective)} 条（${Math.round(rate * 100)}%）`,
       });
-      petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxInner}" d="${_whRingArc(cx, cy, 66, 104, a0, a1)}" fill="${col}" fill-opacity="0.88" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+      petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxInner}" d="${_whRingArc(cx, cy, 84, 104, a0, a1)}" fill="${col}" fill-opacity="0.72" stroke="${seam}" stroke-width="2" stroke-linejoin="round" />`;
 
-      // Ring 2A (Outer Solid): Effective Context
+      // Ring 2A (Outer Solid): Effective Context (refined 18px band)
       if (effSpan > 0.4) {
         const idxEff = _whArcMeta.length;
         _whArcMeta.push({
@@ -5651,10 +5905,10 @@ function renderWarehouse() {
           v: `${_whFmtCount(s.effective)} 条`,
           s: `有效率 ${Math.round(rate * 100)}% · AI 可直接召回`,
         });
-        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxEff}" d="${_whRingArc(cx, cy, 108, 132, a0, a0 + effSpan)}" fill="${col}" fill-opacity="0.98" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxEff}" d="${_whRingArc(cx, cy, 110, 128, a0, a0 + effSpan)}" fill="${col}" fill-opacity="0.96" stroke="${seam}" stroke-width="2" stroke-linejoin="round" />`;
       }
 
-      // Ring 2B (Outer Faint): Local-only / Expired / Short Noise
+      // Ring 2B (Outer Faint): Local-only / Expired / Short Noise (stepped 12px band)
       if (span - effSpan > 0.4) {
         const filtered = Math.max(0, s.total - s.effective);
         const reasons = [];
@@ -5667,19 +5921,19 @@ function renderWarehouse() {
           v: `${_whFmtCount(filtered)} 条`,
           s: reasons.length ? reasons.join(" · ") : "未进入 AI 有效召回池",
         });
-        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxFlt}" d="${_whRingArc(cx, cy, 108, 126, a0 + effSpan, a1)}" fill="${col}" fill-opacity="0.22" stroke="${seam}" stroke-width="1.4" stroke-linejoin="round" />`;
+        petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxFlt}" d="${_whRingArc(cx, cy, 110, 122, a0 + effSpan, a1)}" fill="${col}" fill-opacity="0.20" stroke="${seam}" stroke-width="2" stroke-linejoin="round" />`;
       }
       ang = a1;
     });
   } else {
-    petalsHtml = `<circle cx="${cx}" cy="${cy}" r="96" fill="none" stroke="${guide}" stroke-width="26" />`;
+    petalsHtml = `<circle cx="${cx}" cy="${cy}" r="106" fill="none" stroke="${guide}" stroke-width="20" />`;
   }
 
   const warnSources = sources.filter(s => s.health_state === "warn");
   const warnBannerHtml = warnSources.length ? `
-    <div class="wh-warn-bar">
-      <span class="wh-warn-txt"><strong>${esc(_whSourceLabel(warnSources[0]))}</strong> · ${esc(warnSources[0].health_message || warnSources[0].health_label)}</span>
-      <button type="button" data-wh-action="open-config" data-source="${esc(warnSources[0].source)}">处理 →</button>
+    <div class="wh-warn-bar" role="status">
+      <span class="wh-warn-txt"><strong>${esc(_whSourceLabel(warnSources[0]))}</strong> · ${esc(_whHumanizeAlert(warnSources[0]))}</span>
+      <button type="button" data-wh-action="open-config" data-source="${esc(warnSources[0].source)}">查看处理 →</button>
     </div>
   ` : "";
 
@@ -5715,23 +5969,26 @@ function renderWarehouse() {
         const norm = maxSlotCnt <= 1 ? 0.68 : (Math.log1p(cnt) / Math.log1p(maxSlotCnt));
         hPx = Math.round(6 + norm * 16);
         bg = col;
-        op = (0.48 + norm * 0.50).toFixed(2);
+        op = (0.42 + norm * 0.54).toFixed(2);
         pillCls = "wh-bar-pill is-active";
       }
       const st = `height:${hPx}px;${bg ? `background:${bg};opacity:${op};` : ""}`;
       const sLbl = d.label || d.key || "";
       return `<span class="wh-bar" data-sname="${esc(sLabel)}" data-label="${esc(sLbl)}" data-cnt="${cnt}" data-lvl="${lvl}"><span class="${pillCls}" style="${st}"></span></span>`;
     }).join("");
-    const stCls = s.health_state === "warn" ? "wh-row-st warn" : (s.health_state === "paused" ? "wh-row-st paused" : "wh-row-st");
+    const isLive = s.health_state === "live";
+    const stCls = s.health_state === "warn"
+      ? "wh-row-st warn"
+      : (s.health_state === "paused" ? "wh-row-st paused" : (isLive ? "wh-row-st live" : "wh-row-st"));
     const rateCls = rate < 30 ? "wh-row-rate low" : "wh-row-rate";
     const metaExtra = s.im_summary ? ` · 已放行 ${s.im_summary.allowed_sessions}/${s.im_summary.total_sessions}` : "";
     return `
-      <div class="wh-row" data-sid="${esc(s.source)}" role="button" tabindex="0">
+      <div class="wh-row" data-sid="${esc(s.source)}" role="button" tabindex="0" aria-label="配置 ${esc(sLabel)}">
         <div class="wh-row-id">
           <span class="wh-sw-dot" style="background:${col};"></span>
           <div class="wh-row-id-txt">
             <div class="wh-row-name">${esc(sLabel)}</div>
-            <div class="${stCls}">${esc(s.health_label || "就绪")}${esc(metaExtra)}</div>
+            <div class="${stCls}">${isLive ? `<span class="wh-live-dot" aria-hidden="true"></span>` : ""}<span>${esc(s.health_label || "就绪")}${esc(metaExtra)}</span></div>
           </div>
         </div>
         <div class="wh-bars" aria-label="${esc(sLabel)} ${esc(winLabel)}">${barsHtml}</div>
@@ -5741,34 +5998,37 @@ function renderWarehouse() {
           <span class="wh-rn-tot">${esc(_whFmtCount(s.total))}</span>
         </div>
         <div class="${rateCls}">${s.total > 0 ? `${rate}%` : "—"}</div>
+        <span class="wh-row-chev" aria-hidden="true">›</span>
       </div>`;
   }).join("");
 
+  // Decluttered single-line editorial subtitle (integer books, calm cadence)
   const subParts = [];
-  subParts.push(`本机沉淀 ${esc(_whFmtChars(totalChars))}${totalChars >= 10000 ? `（≈ ${esc(booksEq)} 本书）` : ""}`);
+  subParts.push(`本机沉淀 ${esc(_whFmtChars(totalChars))}${booksText ? `（${esc(booksText)}）` : ""}`);
   if (streakDays > 0) subParts.push(`连续 ${esc(String(streakDays))} 天`);
-  if (weekNew > 0) subParts.push(`<span class="wh-sub-ok">近 7 天 +${esc(_whFmtCount(weekNew))} 条</span>`);
-  if (distilledMemories > 0) subParts.push(`已提炼 ${esc(distilledMemories.toLocaleString())} 条记忆`);
   subParts.push("100% 仅存本机");
+
+  const revalBadgeHtml = STATE.warehouseRevalidating
+    ? `<span class="wh-revalidating-badge" aria-live="polite"><span class="wh-revalidating-dot" aria-hidden="true"></span>同步中</span>`
+    : "";
 
   const html = `
     <div class="wh-page">
       <div class="wh-head">
-        <div>
-          <h1 class="wh-h1">数据源</h1>
+        <div class="wh-head-l">
+          <div class="wh-title-row">
+            <h1 class="wh-h1">数据源</h1>
+            ${revalBadgeHtml}
+          </div>
           <div class="wh-sub">${subParts.join(" · ")}</div>
         </div>
         <div class="wh-acts">
-          <div class="md-seg" role="tablist" aria-label="旭日图比例视角">
-            <button type="button" class="md-seg-btn ${scaleMode === "balanced" ? "on" : ""}" data-wh-action="set-scale" data-scale="balanced">均衡视角</button>
-            <button type="button" class="md-seg-btn ${scaleMode === "linear" ? "on" : ""}" data-wh-action="set-scale" data-scale="linear">严格占比</button>
-          </div>
           <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-action="open-plugins">管理插件</button>
           <button type="button" class="md-btn md-btn--filled md-btn--compact" data-wh-action="sync-all">全部同步</button>
         </div>
       </div>
 
-      <div class="md-surface-card wh-hero-card">
+      <div class="md-surface-card wh-hero-card ${_whHydratedFromSkeleton ? "is-hydrated" : ""}">
         <div class="wh-sun-grid">
           <div class="wh-viz-col">
             <div class="wh-viz-box">
@@ -5776,13 +6036,39 @@ function renderWarehouse() {
               <div class="wh-orb">
                 <div class="wh-orb-k" id="whOrbK">有效 Context</div>
                 <div class="wh-orb-v" id="whOrbV">${esc(_whFmtCount(effEvents))} 条</div>
-                <div class="wh-orb-s" id="whOrbS">${totalEvents > 0 ? `有效率 ${overallRate}%` : "等待采集"}</div>
+                <div class="wh-orb-s ${totalEvents > 0 ? "is-ok" : ""}" id="whOrbS">${totalEvents > 0 ? `有效率 ${overallRate}%` : "等待采集"}</div>
               </div>
             </div>
-            <div class="wh-ring-key">
-              <span class="wh-rk-item"><span class="wh-rk-bar"></span>内环 总入仓</span>
-              <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环 有效</span>
-              <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>淡色 隔离/降噪</span>
+
+            <div class="wh-viz-controls">
+              <div class="wh-ring-key">
+                <span class="wh-rk-item"><span class="wh-rk-bar" style="background:${cols[0]};"></span>内环 总入仓</span>
+                <span class="wh-rk-item"><span class="wh-rk-bar eff" style="background:${cols[0]};"></span>外环 有效</span>
+                <span class="wh-rk-item"><span class="wh-rk-bar flt" style="background:${cols[0]};"></span>浅色 隔离</span>
+              </div>
+              <div class="md-seg wh-scale-seg" role="tablist" aria-label="旭日图比例视角">
+                <button type="button" class="md-seg-btn ${scaleMode === "balanced" ? "on" : ""}" data-wh-action="set-scale" data-scale="balanced">均衡视角</button>
+                <button type="button" class="md-seg-btn ${scaleMode === "linear" ? "on" : ""}" data-wh-action="set-scale" data-scale="linear">严格占比</button>
+              </div>
+            </div>
+
+            <div class="wh-viz-metrics" aria-label="核心沉淀指标">
+              <div class="wh-vm-cell">
+                <span class="wh-vm-k">近 7 天新增</span>
+                <span class="wh-vm-v ${weekNew > 0 ? "is-ok" : ""}">${weekNew > 0 ? `+${esc(_whFmtCount(weekNew))} 条` : "0 条"}</span>
+              </div>
+              <div class="wh-vm-cell">
+                <span class="wh-vm-k">已提炼记忆</span>
+                <span class="wh-vm-v">${esc(distilledMemories.toLocaleString())} 条</span>
+              </div>
+              <div class="wh-vm-cell">
+                <span class="wh-vm-k">总入仓条目</span>
+                <span class="wh-vm-v">${esc(_whFmtCount(totalEvents))} 条</span>
+              </div>
+              <div class="wh-vm-cell">
+                <span class="wh-vm-k">活跃数据源</span>
+                <span class="wh-vm-v">${activeRingSources.length} / ${sources.length}</span>
+              </div>
             </div>
           </div>
 
@@ -5797,12 +6083,13 @@ function renderWarehouse() {
                   <button type="button" class="wh-win-btn ${activeWin === "30d" ? "on" : ""}" data-wh-action="set-win" data-win="30d">30天</button>
                 </div>
               </div>
-              <span style="text-align:right;">有效 / 总计</span>
-              <span style="text-align:right;">有效率</span>
+              <span class="wh-list-hd-num">有效 / 总计</span>
+              <span class="wh-list-hd-rate">有效率</span>
+              <span aria-hidden="true"></span>
             </div>
             <div class="wh-rows">${unifiedRowsHtml}</div>
             ${warnBannerHtml}
-            <div class="wh-foot-hint">悬停圆环或单日心跳查看详情 · 点击任一数据源调整采集开关与隐私边界</div>
+            <div class="wh-foot-hint">悬停圆环或脉搏查看明细 · 点击任一数据源管理采集开关与隐私边界</div>
           </div>
         </div>
       </div>
@@ -6045,7 +6332,7 @@ function _renderWarehouseConfigModal() {
     bodySection = `
       <div class="wh-cfg-sec">
         <div class="wh-cfg-sec-hd"><span>音频采集与离线转写</span></div>
-        ${ws && ws.health_message ? `<div class="wh-warn-bar"><span>${esc(ws.health_message)}</span></div>` : ""}
+        ${ws && (ws.health_display_message || ws.health_message) ? `<div class="wh-warn-bar"><span>${esc(_whHumanizeAlert(ws))}</span></div>` : ""}
         <div class="settings-row">
           <div>
             <div class="settings-row-t">手动导入本地音频</div>
@@ -6204,7 +6491,13 @@ function renderDebugRawInspector() {
     c.source && c.source !== "vault" && c.category !== "reserved" && c.category !== "planned"
   ));
   if (!allCh.length) {
-    host.innerHTML = `<div class="empty md-surface-card">正在加载数据源列表…</div>`;
+    host.innerHTML = `
+      <div class="rm-sk-chips" aria-busy="true">
+        <span class="rm-sk rm-sk--pill" style="width:82px;height:28px;"></span>
+        <span class="rm-sk rm-sk--pill" style="width:94px;height:28px;"></span>
+        <span class="rm-sk rm-sk--pill" style="width:76px;height:28px;"></span>
+      </div>
+      <div class="md-surface-card">${_rmSkeletonListHtml(5)}</div>`;
     return;
   }
   const activeSrc = (STATE.debugRawSource && allCh.some(c => c.source === STATE.debugRawSource))
