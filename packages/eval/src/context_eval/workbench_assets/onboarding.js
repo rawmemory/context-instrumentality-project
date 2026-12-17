@@ -199,6 +199,25 @@ async function _obDiscoverAgentMemories(force = false) {
   return ai.data;
 }
 
+async function _obRefreshDiscoverDataSilently() {
+  const ai = ONBOARDING_STATE.agentImport;
+  try {
+    const res = await fetch("/api/v1/connect/agent-memories/discover");
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) return;
+    ai.data = data;
+    ai.loaded = true;
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    const nextSel = {};
+    for (const s of sources) {
+      if (s && s.source_key && Number(s.new_entry_count || 0) > 0 && ai.selected && ai.selected[s.source_key]) {
+        nextSel[s.source_key] = true;
+      }
+    }
+    ai.selected = nextSel;
+  } catch (_) {}
+}
+
 async function _obImportSelectedAgentMemories() {
   const ai = ONBOARDING_STATE.agentImport;
   if (!ai || ai.importing) return;
@@ -227,19 +246,27 @@ async function _obImportSelectedAgentMemories() {
     const added = Number(sum.added || 0);
     const skipped = Number(sum.skipped || 0);
     const conflict = Number(sum.conflict || 0);
+    const failed = Number(sum.failed || 0);
     if (added > 0 || skipped > 0) {
       ai.selected = {};
     }
     const parts = [`新增 ${added} 条`];
     if (skipped > 0) parts.push(`跳过 ${skipped} 条`);
     if (conflict > 0) parts.push(`${conflict} 条待核对`);
+    if (failed > 0) parts.push(`失败 ${failed} 条`);
     ONBOARDING_STATE.extractStatusText = `已导入其他 AI 记忆：${parts.join(" · ")}（原文件未被修改）`;
-    await _obFetchLatestPreviewMemories();
-    await loadOnboardingState(true);
+    await Promise.all([
+      _obFetchLatestPreviewMemories(),
+      loadOnboardingState(true),
+      _obRefreshDiscoverDataSilently(),
+    ]);
     if (typeof loadMemoryLibrary === "function") loadMemoryLibrary({ silent: true });
     if (typeof loadTodayPulse === "function") loadTodayPulse(true);
     if (typeof loadTimeline === "function") loadTimeline();
-    showToast(added > 0 ? `已导入 ${added} 条长期记忆` : "所选记忆已同步完成");
+    const toastMsg = failed > 0
+      ? `导入完成：新增 ${added} 条 · 失败 ${failed} 条`
+      : (added > 0 ? `已导入 ${added} 条长期记忆` : "所选记忆已同步完成");
+    showToast(toastMsg);
   } catch (err) {
     ai.error = String((err && err.message) || err || "导入失败");
     showToast("导入失败：" + ai.error);
@@ -682,8 +709,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     .map(([k]) => k);
   const selectedNewCount = impSources
     .filter((s) => s && ai.selected && ai.selected[s.source_key])
-    .reduce((acc, s) => acc + Number(s.new_entry_count || s.entry_count || 0), 0);
+    .reduce((acc, s) => acc + Number(s.new_entry_count || 0), 0);
   const hasExternalSources = impSources.length > 0;
+  const hasImportError = Boolean(ai.error && !hasExternalSources);
   const hasUnimportedExternal = Number(impTotals.new_entries || 0) > 0;
   const hasEvents = totalEvCnt > 0;
   const previews = ONBOARDING_STATE.previewMemories || [];
@@ -691,7 +719,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     || (Number(sum.active_decisions || 0) > 0)
     || (previews.length > 0)
     || Boolean(ai.result && Number((ai.result.summary || {}).added || 0) > 0);
-  const isBlankEnvironment = !ai.loading && !hasExternalSources && !hasEvents && !hasMemories;
+  const isBlankEnvironment = !ai.loading && !hasImportError && !hasExternalSources && !hasEvents && !hasMemories;
 
   let mainFlowHtml = "";
 
@@ -733,7 +761,7 @@ function _obRenderStep4Html(sum, totalEvCnt) {
         ${ai.error ? `<div class="ob-err-inline">${esc(ai.error)}</div>` : ""}
         ${impSum ? `
           <div class="ob-imp-done-strip">
-            <span>✓ 本轮导入完成：新增 <strong>${fmtNum(impSum.added || 0)}</strong> 条${Number(impSum.skipped || 0) > 0 ? ` · 跳过 ${fmtNum(impSum.skipped)} 条` : ""}${Number(impSum.conflict || 0) > 0 ? ` · 待核对 ${fmtNum(impSum.conflict)} 条` : ""}</span>
+            <span>✓ 本轮导入完成：新增 <strong>${fmtNum(impSum.added || 0)}</strong> 条${Number(impSum.skipped || 0) > 0 ? ` · 跳过 ${fmtNum(impSum.skipped)} 条` : ""}${Number(impSum.conflict || 0) > 0 ? ` · 待核对 ${fmtNum(impSum.conflict)} 条` : ""}${Number(impSum.failed || 0) > 0 ? ` · 失败 ${fmtNum(impSum.failed)} 条` : ""}</span>
           </div>
         ` : ""}
         <div class="ob-imp-list">
@@ -793,14 +821,35 @@ function _obRenderStep4Html(sum, totalEvCnt) {
           </div>
           <button type="button" class="skc-text-link" data-ob-action="open-skills" data-skill-id="context-curator">自定义整理规则 →</button>
         </div>
+        ${hasImportError ? `<div class="ob-err-inline" data-testid="onboarding-discover-error">暂未能扫描其他 AI 已有记忆：${esc(ai.error)}</div>` : ""}
         <div class="ob-cold-foot">
           <span class="ob-status-txt">${esc(ONBOARDING_STATE.extractStatusText || `已准备好 ${fmtNum(totalEvCnt)} 条本机记录，点击即可零配置启动首轮提炼`)}</span>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            ${ai.loading ? `<span class="chip">正在检查其他 AI 旧记忆…</span>` : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-agent-memories">再扫其他 AI 记忆</button>`}
+            ${ai.loading ? `<span class="chip">正在检查其他 AI 旧记忆…</span>` : `<button type="button" class="md-btn md-btn--text md-btn--compact" data-ob-action="rescan-agent-memories">${hasImportError ? "重试扫描其他 AI 记忆" : "再扫其他 AI 记忆"}</button>`}
             <button type="button" class="md-btn ${extractBtnCls} md-btn--compact" data-ob-action="run-first-extract" ${ONBOARDING_STATE.extractRunning ? "disabled" : ""}>
               ${ONBOARDING_STATE.extractRunning ? "提炼中…" : "一键提炼首批记忆"}
             </button>
           </div>
+        </div>
+      </div>
+    `;
+  } else if (hasImportError && !hasMemories) {
+    // Discovery failed on a machine with no local events: surface error & retry cleanly (never claim machine is blank)
+    mainFlowHtml = `
+      <div class="ob-cold-card" data-testid="onboarding-step4-discover-error">
+        <div class="ob-cold-head">
+          <div>
+            <div class="ob-cold-title-row">
+              <strong>暂未能扫描其他 AI 的已有记忆</strong>
+              <span class="chip">可稍后重试</span>
+            </div>
+            <p class="ob-cold-desc">这不影响正常使用 Raw Memory。你可以点击重试扫描，或直接进入工作台，之后随时可在「接入 AI → 导入已有记忆」中再次扫描。</p>
+          </div>
+        </div>
+        <div class="ob-err-inline" data-testid="onboarding-discover-error">${esc(ai.error)}</div>
+        <div class="ob-cold-foot">
+          <span class="ob-status-txt">所有扫描均为本机只读操作，不会修改你的原始文件</span>
+          <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-ob-action="rescan-step4">重试扫描</button>
         </div>
       </div>
     `;
@@ -879,9 +928,9 @@ function _obRenderStep4Html(sum, totalEvCnt) {
     </div>
   `;
 
-  const finishPrimary = isBlankEnvironment || hasMemories;
+  const finishPrimary = isBlankEnvironment || hasImportError || hasMemories;
   const finishBtnClass = finishPrimary ? "md-btn--filled" : "md-btn--tonal";
-  const finishBtnLabel = isBlankEnvironment ? "进入工作台 →" : "完成引导，进入工作台 →";
+  const finishBtnLabel = (isBlankEnvironment || hasImportError) ? "进入工作台 →" : "完成引导，进入工作台 →";
 
   return {
     bodyHtml: `

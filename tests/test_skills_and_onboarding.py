@@ -307,6 +307,8 @@ def test_rec282_zero_input_onboarding_cold_start_return_bar_perms_and_clients_js
     assert (jsdom_dir / "jsdom").is_dir(), "Install jsdom with npm ci in extensions/browser"
 
     ob_js = (repo_root / "packages" / "eval" / "src" / "context_eval" / "workbench_assets" / "onboarding.js").read_text(encoding="utf-8")
+    wb_css = (repo_root / "packages" / "eval" / "src" / "context_eval" / "workbench_assets" / "workbench.css").read_text(encoding="utf-8")
+    assert "body.native-macos .ob-return-bar {\n    padding-top: 22px;\n  }" in wb_css
     for forbidden in (
         "20 秒手动写",
         "立刻生成我的首批记忆",
@@ -376,7 +378,11 @@ async function runScenario(opts) {
           };
         }
         if (u.includes('/api/v1/connect/agent-memories/discover')) {
-          return { ok: true, status: 200, json: async () => opts.discover };
+          if (opts.discoverError) {
+            return { ok: false, status: 500, json: async () => ({ detail: opts.discoverError }) };
+          }
+          const payload = (importBodies.length > 0 && opts.discoverAfterImport) ? opts.discoverAfterImport : opts.discover;
+          return { ok: true, status: 200, json: async () => payload };
         }
         if (u.includes('/api/v1/connect/agent-memories/import')) {
           importBodies.push(JSON.parse(String(init.body || '{}')));
@@ -384,7 +390,7 @@ async function runScenario(opts) {
             ok: true, status: 200,
             json: async () => ({
               ok: true,
-              summary: { added: 2, skipped: 0, conflict: 0, failed: 0 },
+              summary: opts.importSummary || { added: 2, skipped: 0, conflict: 0, failed: 0 },
               results: [],
             }),
           };
@@ -488,13 +494,27 @@ async function runScenario(opts) {
   const hasImportCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-import"]'));
   const hasExtractCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-extract"]'));
   const hasReadyCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-ready"]'));
+  const hasDiscoverErrorCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-discover-error"]'));
+  const discoverErrorText = (obEl.querySelector('[data-testid="onboarding-discover-error"]') || {}).textContent || '';
   const hasTestPromptBtn = Boolean(obEl.querySelector('[data-ob-action="copy-test-prompt"]'));
 
   let previewVisibleAfterImport = false;
+  let importDoneText = '';
+  let importRowTextAfter = '';
+  let importBtnTextWhenRecheckingImported = '';
   if (opts.clickImport && hasImportCard) {
     obEl.querySelector('[data-ob-action="import-agent-memories"]').click();
-    await tick(80);
+    await tick(90);
     previewVisibleAfterImport = Boolean(obEl.querySelector('[data-testid="onboarding-memory-preview"]'));
+    importDoneText = (obEl.querySelector('.ob-imp-done-strip') || {}).textContent || '';
+    importRowTextAfter = (obEl.querySelector('.ob-imp-row-sub') || {}).textContent || '';
+    const cb = obEl.querySelector('input[data-ob-imp-source]');
+    if (cb) {
+      cb.checked = true;
+      cb.dispatchEvent(new w.Event('change', { bubbles: true }));
+      await tick(20);
+      importBtnTextWhenRecheckingImported = (obEl.querySelector('[data-ob-action="import-agent-memories"]') || {}).textContent?.trim() || '';
+    }
   }
   if (opts.clickExtract && hasExtractCard) {
     obEl.querySelector('[data-ob-action="run-first-extract"]').click();
@@ -525,10 +545,15 @@ async function runScenario(opts) {
     hasImportCard,
     hasExtractCard,
     hasReadyCard,
+    hasDiscoverErrorCard,
+    discoverErrorText,
     hasTestPromptBtn,
     importBodies,
     dreamBodies,
     previewVisibleAfterImport,
+    importDoneText,
+    importRowTextAfter,
+    importBtnTextWhenRecheckingImported,
     copiedTexts,
   };
 }
@@ -554,6 +579,13 @@ async function runScenario(opts) {
       sources: [{ source_key: 'agsrc_1', agent_id: 'claude_code', agent_name: 'Claude Code', tier_label: '长期记忆', title: '个人偏好', display_path: '~/.claude/memory/prefs.md', entry_count: 3, new_entry_count: 2 }],
       totals: { agents_with_memories: 1, sources: 1, entries: 3, new_entries: 2 },
     },
+    discoverAfterImport: {
+      ok: true,
+      agents: [{ agent_id: 'claude_code', agent_name: 'Claude Code', source_count: 1, entry_count: 3, new_entry_count: 0 }],
+      sources: [{ source_key: 'agsrc_1', agent_id: 'claude_code', agent_name: 'Claude Code', tier_label: '长期记忆', title: '个人偏好', display_path: '~/.claude/memory/prefs.md', entry_count: 3, new_entry_count: 0 }],
+      totals: { agents_with_memories: 1, sources: 1, entries: 3, new_entries: 0 },
+    },
+    importSummary: { added: 2, skipped: 0, conflict: 0, failed: 1 },
     clickImport: true,
   });
 
@@ -571,7 +603,13 @@ async function runScenario(opts) {
     clickCopyPrompt: true,
   });
 
-  console.log(JSON.stringify({ importScenario, extractScenario, blankScenario }));
+  const discoverErrorScenario = await runScenario({
+    clients: sixDetectedPlusOne,
+    summary: { active_memories: 0, active_decisions: 0, total_events: 0, ai_chat_events: 0, connected_agents: 0, skills_count: 5 },
+    discoverError: '扫描超时，请重试',
+  });
+
+  console.log(JSON.stringify({ importScenario, extractScenario, blankScenario, discoverErrorScenario }));
   process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -580,7 +618,7 @@ async function runScenario(opts) {
     assert proc.returncode == 0, f"REC-282 JSDOM failed:\n{proc.stdout}\n{proc.stderr}"
     out = json.loads(proc.stdout.strip().splitlines()[-1])
 
-    for name in ("importScenario", "extractScenario", "blankScenario"):
+    for name in ("importScenario", "extractScenario", "blankScenario", "discoverErrorScenario"):
         sc = out[name]
         assert sc["errs"] == [], f"{name} runtime errors: {sc['errs']}"
         assert sc["stepTextInputs"] == {"1": 0, "2": 0, "3": 0, "4": 0}, f"{name} unexpectedly rendered text inputs: {sc['stepTextInputs']}"
@@ -603,12 +641,15 @@ async function runScenario(opts) {
     # Step 3 shows ALL 6 detected clients without slice(0, 4) truncation
     assert imp["step3ClientCardsCount"] == 6
     assert imp["step3ExpandedCount"] == 7
-    # Step 4 Priority Path A (REC-265 one-click import) + secondary extract strip
+    # Step 4 Priority Path A (REC-265 one-click import) + secondary extract strip + failed count + live refreshed status
     assert imp["hasImportCard"] is True
     assert imp["hasExtractCard"] is True
     assert imp["hasReadyCard"] is False
     assert imp["importBodies"] == [{"authorized": True, "source_keys": ["agsrc_1"]}]
     assert imp["previewVisibleAfterImport"] is True
+    assert "失败 1 条" in imp["importDoneText"]
+    assert "已导入（共 3 条）" in imp["importRowTextAfter"]
+    assert imp["importBtnTextWhenRecheckingImported"] == "导入所选来源（1 份）"
 
     # Step 4 Priority Path B (zero-input extraction from local history)
     ext = out["extractScenario"]
@@ -622,7 +663,14 @@ async function runScenario(opts) {
     assert blk["hasImportCard"] is False
     assert blk["hasExtractCard"] is False
     assert blk["hasReadyCard"] is True
+    assert blk["hasDiscoverErrorCard"] is False
     assert blk["hasTestPromptBtn"] is True
     assert len(blk["copiedTexts"]) == 1
     assert "Raw Memory" in blk["copiedTexts"][0]
+
+    # Step 4 Discovery Error surfaces retry card instead of falsely claiming machine is blank
+    derr = out["discoverErrorScenario"]
+    assert derr["hasReadyCard"] is False
+    assert derr["hasDiscoverErrorCard"] is True
+    assert "扫描超时，请重试" in derr["discoverErrorText"]
 

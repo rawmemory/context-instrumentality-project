@@ -844,7 +844,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                 if !newIds.isEmpty {
                     for nid in newIds { seenPopupIds.insert(nid) }
                     showApprovalPanel()
-                } else if res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil {
+                } else if !isDeciding && res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil {
                     dismissPanel()
                 }
             } else {
@@ -1091,9 +1091,9 @@ final class VaultApprovalCoordinator: ObservableObject {
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         p.contentViewController = host
-        let fit = host.sizeThatFits(in: NSSize(width: 360, height: CGFloat.greatestFiniteMagnitude))
+        let fit = host.sizeThatFits(in: NSSize(width: 340, height: CGFloat.greatestFiniteMagnitude))
         if fit.width > 0 && fit.height > 0 {
-            p.setContentSize(fit)
+            p.setContentSize(NSSize(width: min(fit.width, 340), height: fit.height))
         }
         let mouseLoc = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
@@ -1177,11 +1177,16 @@ final class VaultApprovalCoordinator: ObservableObject {
         // and the owner actually needs to copy & paste the credential manually.
         if req.mode == "blind_grant",
            res.needsManualCopy,
+           panel != nil,
            let gid = res.grantId,
            !gid.isEmpty,
            let peek = await fetchOwnerGrantPeek(grantId: gid, passphrase: pw),
            !peek.fields.isEmpty
         {
+            // Re-check panel after async peek so decrypted fields are never orphaned if user dismissed mid-flight.
+            guard panel != nil else { return }
+            copyAutoDismissWorkItem?.cancel()
+            copyAutoDismissWorkItem = nil
             approvedGrantOrigin = peek.boundOrigin
             approvedGrantFields = peek.fields
             copiedFieldKey = ""
@@ -1227,28 +1232,44 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
     }
 
+    func finishApprovedGrantFallback() {
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
+        copyAutoDismissPending = false
+        if pendingRequests.isEmpty {
+            dismissPanel()
+        } else {
+            approvedGrantOrigin = ""
+            approvedGrantFields = []
+            copiedFieldKey = ""
+            copiedFieldKeys = []
+        }
+    }
+
     func copyConcealedField(_ f: VaultConcealedField) {
         VaultConcealedClipboard.copyConcealed(f.value, clearAfterSeconds: 20.0)
         copiedFieldKey = f.key
         copiedFieldKeys.insert(f.key)
 
         copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
         let allCopied = approvedGrantFields.count <= 1
             || approvedGrantFields.allSatisfy { copiedFieldKeys.contains($0.key) }
-        let dismissDelay: TimeInterval = allCopied ? 0.85 : 1.5
+
+        if !allCopied {
+            // Multi-field grant with remaining uncopied fields: yield focus back to the previous app
+            // so the user can paste immediately while keeping the floating panel open for remaining fields.
+            copyAutoDismissPending = false
+            yieldMainAppFocusWhileKeepingPanelFloating()
+            return
+        }
+
         copyAutoDismissPending = true
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.copyAutoDismissWorkItem = nil
             self.copyAutoDismissPending = false
-            if self.pendingRequests.isEmpty {
-                self.dismissPanel()
-            } else {
-                self.approvedGrantOrigin = ""
-                self.approvedGrantFields = []
-                self.copiedFieldKey = ""
-                self.copiedFieldKeys = []
-            }
+            self.finishApprovedGrantFallback()
             self.showBriefApprovalHud(
                 message: "已复制，请直接粘贴",
                 detail: "20 秒后自动从剪贴板清除",
@@ -1256,7 +1277,7 @@ final class VaultApprovalCoordinator: ObservableObject {
             )
         }
         copyAutoDismissWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + dismissDelay, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: workItem)
     }
 
     func cancelCopyAutoDismiss() {
@@ -2323,7 +2344,7 @@ private struct VaultApprovalPanelView: View {
                 }
                 Spacer(minLength: 4)
                 Button {
-                    coordinator.dismissPanel()
+                    coordinator.finishApprovedGrantFallback()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -2372,7 +2393,7 @@ private struct VaultApprovalPanelView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(palette.okInk)
-                    Text("已复制，正在切回原应用…")
+                    Text(coordinator.pendingRequests.isEmpty ? "已复制，正在切回原应用…" : "已复制，正在切换至下一条请求…")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.okInk)
                     Spacer(minLength: 4)
@@ -2388,6 +2409,26 @@ private struct VaultApprovalPanelView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(palette.okFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else if !coordinator.copiedFieldKeys.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.okInk)
+                    Text("已复制，粘贴后可继续复制其余字段")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.okInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("关闭") {
+                        coordinator.finishApprovedGrantFallback()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.okFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else {
                 HStack {
                     Text("未检测到浏览器扩展，已切换为快捷粘贴")
@@ -2396,7 +2437,7 @@ private struct VaultApprovalPanelView: View {
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     Button("关闭") {
-                        coordinator.dismissPanel()
+                        coordinator.finishApprovedGrantFallback()
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5, weight: .medium))
@@ -2514,6 +2555,7 @@ private struct VaultApprovalHudView: View {
                     lineWidth: 1
                 )
         )
-        .fixedSize(horizontal: true, vertical: true)
+        .frame(maxWidth: 340, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

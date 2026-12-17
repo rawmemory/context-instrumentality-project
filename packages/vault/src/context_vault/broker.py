@@ -1170,7 +1170,7 @@ class VaultApprovalBroker:
                 if not rk:
                     continue
                 for fk in rec_entry.get("fields") or {}:
-                    grant_field_kinds[str(fk)] = rk
+                    grant_field_kinds.setdefault(str(fk), rk)
             created_grant = _ActiveBlindGrant(
                 grant_id=grant_id,
                 grant_token=grant_token,
@@ -1531,7 +1531,7 @@ class VaultApprovalBroker:
                 rk = str(rec_entry.get("kind") or "").strip()
                 if rk:
                     for fk in rec_entry.get("fields") or {}:
-                        enqueue_field_kinds[str(fk)] = rk
+                        enqueue_field_kinds.setdefault(str(fk), rk)
         else:
             subj = (subject_id or "self").strip()
             bundle = self.vault.build_autofill_bundle(passphrase, subj, masked=False, actor=f"{actor}->{norm_origin}")
@@ -1551,7 +1551,7 @@ class VaultApprovalBroker:
                         rk = str(rec_entry.get("kind") or "").strip()
                         if rk:
                             for fk in rec_entry.get("fields") or {}:
-                                enqueue_field_kinds[str(fk)] = rk
+                                enqueue_field_kinds.setdefault(str(fk), rk)
 
         if not fill_fields:
             raise KeyError("No matching autofill fields found for this subject/record_id")

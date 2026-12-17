@@ -12072,7 +12072,7 @@
     -webkit-app-region: no-drag;
   }
   body.native-macos .ob-return-bar {
-    padding-top: 14px;
+    padding-top: 22px;
   }
   .ob-return-inner {
     max-width: 960px;

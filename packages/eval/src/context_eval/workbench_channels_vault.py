@@ -2211,14 +2211,18 @@ def build_channels_and_vault_router(
     ext_pairing_path = vault_dir_path / "extension_pairing.json"
     ext_pair_lock = threading.Lock()
     ext_pair_pending: dict[str, dict[str, Any]] = {}
-    ext_activity: dict[str, Any] = {"last_seen_ms": 0}
+    ext_activity: dict[str, Any] = {"last_seen_ms": 0, "origin": ""}
     _EXTENSION_ONLINE_WINDOW_MS = 900_000
     _EXT_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.IGNORECASE)
 
-    def _mark_extension_seen() -> None:
+    def _mark_extension_seen(origin: str) -> None:
+        clean_origin = (origin or "").strip().lower()
+        if not clean_origin:
+            return
         now_val = now_ms()
         with ext_pair_lock:
             ext_activity["last_seen_ms"] = now_val
+            ext_activity["origin"] = clean_origin
 
     def _note_paired_extension_activity(request: Request) -> None:
         origin_hdr = (request.headers.get("origin") or "").strip()
@@ -2226,19 +2230,26 @@ def build_channels_and_vault_router(
             return
         pairing = _load_extension_pairing()
         if pairing.get("paired") and origin_hdr.lower() == str(pairing.get("extension_origin") or "").lower():
-            _mark_extension_seen()
+            _mark_extension_seen(origin_hdr)
 
     def _extension_autofill_status() -> dict[str, Any]:
         pairing = _load_extension_pairing()
         paired = bool(pairing.get("paired"))
+        paired_origin = str(pairing.get("extension_origin") or "").strip().lower()
         now_val = now_ms()
         with ext_pair_lock:
             last_seen = int(ext_activity.get("last_seen_ms") or 0)
-        online = bool(paired and last_seen > 0 and (now_val - last_seen) <= _EXTENSION_ONLINE_WINDOW_MS)
+            seen_origin = str(ext_activity.get("origin") or "").strip().lower()
+        origin_matches = bool(paired and paired_origin and seen_origin == paired_origin)
+        online = bool(
+            origin_matches
+            and last_seen > 0
+            and (now_val - last_seen) <= _EXTENSION_ONLINE_WINDOW_MS
+        )
         return {
             "extension_paired": paired,
             "extension_online": online,
-            "extension_last_seen_ms": last_seen if paired else 0,
+            "extension_last_seen_ms": last_seen if origin_matches else 0,
         }
 
     def _load_extension_pairing() -> dict[str, Any]:
@@ -2309,7 +2320,7 @@ def build_channels_and_vault_router(
                 status_code=403,
                 detail="Invalid X-RawMemory-Extension-Token header (pairing_required).",
             )
-        _mark_extension_seen()
+        _mark_extension_seen(origin_hdr)
         return origin_hdr
     broker = VaultApprovalBroker(
         vault,
@@ -6595,7 +6606,7 @@ def build_channels_and_vault_router(
                 got_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
                 token_valid = hmac.compare_digest(got_hash, str(pairing["token_sha256"]))
             if matched_origin and token_valid:
-                _mark_extension_seen()
+                _mark_extension_seen(origin_hdr)
             return {
                 "paired": bool(pairing.get("paired")),
                 "matched_origin": matched_origin,
@@ -6648,6 +6659,8 @@ def build_channels_and_vault_router(
             atomic_write_json(ext_pairing_path, record)
             with contextlib.suppress(OSError):
                 os.chmod(ext_pairing_path, 0o600)
+            ext_activity["last_seen_ms"] = 0
+            ext_activity["origin"] = ""
             entry["status"] = "approved"
             entry["claim_token"] = ext_token
             entry["expires_at"] = now_val + 120_000
@@ -6688,7 +6701,7 @@ def build_channels_and_vault_router(
             ext_origin = str(entry["extension_origin"])
             label = str(entry["label"])
             ext_pair_pending.pop(body.pair_id, None)
-        _mark_extension_seen()
+        _mark_extension_seen(ext_origin)
         return {
             "ok": True,
             "status": "paired",
@@ -6702,6 +6715,7 @@ def build_channels_and_vault_router(
         with ext_pair_lock:
             ext_pair_pending.clear()
             ext_activity["last_seen_ms"] = 0
+            ext_activity["origin"] = ""
         with contextlib.suppress(OSError):
             if ext_pairing_path.exists():
                 ext_pairing_path.unlink()

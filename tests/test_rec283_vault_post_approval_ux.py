@@ -211,7 +211,60 @@ def test_rec283_backend_autofill_routing_and_semantic_field_labels(tmp_path: Pat
     assert r_dec4.json()["autofill_available"] is True
     assert r_dec4.json()["needs_manual_copy"] is False
 
-    # 4. Revoking pairing immediately turns off autofill_available
+    # 4. Re-pairing (same or different extension) BEFORE /pair/claim MUST immediately clear stale online status!
+    ext_origin_b = "chrome-extension://cccccccccccccccccccccccccccccccc"
+    p_start_b = client2.post(
+        "/api/vault/extension/pair/start",
+        json={"label": "Read for Agent B"},
+        headers={"Origin": ext_origin_b},
+    )
+    assert p_start_b.status_code == 200
+    pair_id_b = p_start_b.json()["pair_id"]
+    p_app_b = client2.post(
+        "/api/vault/extension/pair/approve",
+        json={"pair_id": pair_id_b, "approve": True, "passphrase": pw},
+    )
+    assert p_app_b.status_code == 200
+
+    # Before Extension B claims, online MUST be False (stale activity from Extension A must NOT leak!)
+    st_repair_unclaimed = client2.get("/api/vault/status").json()
+    assert st_repair_unclaimed["extension_pairing"]["paired"] is True
+    assert st_repair_unclaimed["extension_pairing"]["online"] is False
+    # Old Extension A hitting /api/v2/health must NOT mark Extension B online
+    assert client2.get("/api/v2/health", headers={"Origin": ext_origin}).status_code == 200
+    assert client2.get("/api/vault/status").json()["extension_pairing"]["online"] is False
+
+    r_req_repair = client2.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "antigravity",
+            "record_id": ids["cred"],
+            "fields": ["password"],
+            "purpose": "Login before new extension claims",
+            "target_origin": "https://example.com/login",
+        },
+    )
+    r_dec_repair = client2.post(
+        f"/api/vault/requests/{r_req_repair.json()['request']['id']}/decide",
+        json={"approve": True, "passphrase": pw, "decider": "native_macos_owner"},
+    )
+    assert r_dec_repair.status_code == 200
+    assert r_dec_repair.json()["extension_paired"] is True
+    assert r_dec_repair.json()["extension_online"] is False
+    assert r_dec_repair.json()["autofill_available"] is False
+    assert r_dec_repair.json()["needs_manual_copy"] is True
+
+    # Once Extension B claims, it becomes online cleanly
+    p_claim_b = client2.post(
+        "/api/vault/extension/pair/claim",
+        json={"pair_id": pair_id_b},
+        headers={"Origin": ext_origin_b},
+    )
+    assert p_claim_b.status_code == 200
+    assert client2.get("/api/vault/status").json()["extension_pairing"]["online"] is True
+
+    # 5. Revoking pairing immediately turns off autofill_available
     assert client2.delete("/api/vault/extension/pair").status_code == 200
     r_req5 = client2.post(
         "/api/vault/requests",
@@ -232,7 +285,38 @@ def test_rec283_backend_autofill_routing_and_semantic_field_labels(tmp_path: Pat
     assert r_dec5.json()["autofill_available"] is False
     assert r_dec5.json()["needs_manual_copy"] is True
 
-    # 5. Non-manual modes (blind_exec, blind_grant with auto_dispatch=False) report needs_manual_copy=False
+    # 6. First-match field_kinds consistency when subject has multiple records sharing "value"
+    vault.put_record(
+        pw,
+        kind="note",
+        subject_id="self",
+        label="Later Note With Value",
+        secret_payload={"value": "some-note-body"},
+    )
+    r_req_multi = client2.post(
+        "/api/vault/requests",
+        json={
+            "mode": "blind_grant",
+            "agent_name": "codex",
+            "subject_id": "self",
+            "fields": ["value"],
+            "purpose": "Use primary value field",
+            "target_origin": "https://example.com/api",
+        },
+    )
+    r_dec_multi = client2.post(
+        f"/api/vault/requests/{r_req_multi.json()['request']['id']}/decide",
+        json={"approve": True, "passphrase": pw, "decider": "native_macos_owner"},
+    )
+    r_peek_multi = client2.post(
+        f"/api/vault/grants/{r_dec_multi.json()['grant_id']}/owner-peek",
+        json={"passphrase": pw},
+    )
+    assert r_peek_multi.status_code == 200
+    assert r_peek_multi.json()["field_kinds"]["value"] == "api_key"
+    assert r_peek_multi.json()["field_labels"]["value"] == "API Key"
+
+    # 7. Non-manual modes (blind_exec, blind_grant with auto_dispatch=False) report needs_manual_copy=False
     r_exec = client2.post(
         "/api/vault/requests",
         json={
@@ -288,7 +372,9 @@ def test_rec283_swift_post_approval_ux_zero_jargon_auto_dismiss_and_semantic_cop
     ):
         assert forbidden not in src, f"Forbidden jargon `{forbidden}` found in VaultApprovalManager.swift"
 
-    # 2. Smart post-approval routing & non-blocking HUD
+    # 2. Smart post-approval routing, watcher race guard & bounded non-blocking HUD
+    assert "!isDeciding && res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil" in src
+    assert "guard panel != nil else { return }" in src
     assert "res.needsManualCopy" in src
     assert "res.autofillAvailable" in src
     assert '"已授权，正在自动填入"' in src
@@ -296,10 +382,17 @@ def test_rec283_swift_post_approval_ux_zero_jargon_auto_dismiss_and_semantic_cop
     assert "p.ignoresMouseEvents = true" in src
     assert "styleMask: [.borderless, .nonactivatingPanel]" in src
     assert "struct VaultApprovalHudView: View" in src
+    hud_start = src.index("private struct VaultApprovalHudView: View")
+    hud_src = src[hud_start:]
+    assert ".frame(maxWidth: 340" in hud_src
+    assert ".fixedSize(horizontal: true, vertical: true)" not in hud_src
+    assert ".fixedSize(horizontal: false, vertical: true)" in hud_src
 
     # 3. Plain-language manual copy fallback title, subtitle, and semantic copy buttons
     assert '"已授权，请粘贴到 \\(host)"' in src
     assert '"点击复制后直接粘贴即可，20 秒后自动从剪贴板清除（明文不会提供给 AI）"' in src
+    assert '"已复制，粘贴后可继续复制其余字段"' in src
+    assert '"已复制，正在切换至下一条请求…"' in src
     for semantic_btn in (
         '"复制登录密码"',
         '"复制登录账号"',
@@ -310,8 +403,12 @@ def test_rec283_swift_post_approval_ux_zero_jargon_auto_dismiss_and_semantic_cop
     ):
         assert semantic_btn in src, f"Missing semantic copy label {semantic_btn} in VaultApprovalManager.swift"
 
-    # 4. Copy action preserves 20s concealed clipboard auto-clear AND triggers smooth auto-dismiss with focus restore
+    # 4. Copy action preserves 20s concealed clipboard auto-clear, yields focus without auto-dismissing mid multi-field copy,
+    #    and advances queued requests via finishApprovedGrantFallback()
     assert "VaultConcealedClipboard.copyConcealed(f.value, clearAfterSeconds: 20.0)" in src
     assert "copyAutoDismissWorkItem" in src
+    assert "func finishApprovedGrantFallback()" in src
+    assert "coordinator.finishApprovedGrantFallback()" in src
+    assert "if !allCopied {" in src
     assert "func cancelCopyAutoDismiss()" in src
-    assert "self.dismissPanel()" in src
+    assert "self.finishApprovedGrantFallback()" in src
