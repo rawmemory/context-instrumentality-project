@@ -38,6 +38,7 @@ from .curation_rules import _safe_model_token
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _analyze_codex_flag_rejection,
     _default_codex_reasoning_effort,
     _is_model_flag_error,
     _run_subprocess_with_pgkill,
@@ -993,6 +994,8 @@ def _build_vault_cli_invocation(
     timeout_seconds: int,
     model: str | None = None,
     effort: str | None = None,
+    _include_codex_effort: bool = True,
+    _include_codex_json: bool = True,
 ) -> tuple[list[str], str | None]:
     mdl = _safe_model_token(model)
     eff = (effort or "").strip().lower()
@@ -1038,12 +1041,14 @@ def _build_vault_cli_invocation(
             "--ephemeral",
             "--sandbox",
             "read-only" if read_only else "workspace-write",
-            "--json",
         ]
+        if _include_codex_json:
+            argv.append("--json")
         if mdl:
             argv.extend(["-m", mdl])
-        codex_eff = _safe_effort_token("codex", eff) or _default_codex_reasoning_effort(mdl)
-        argv.extend(["-c", f"model_reasoning_effort={codex_eff}"])
+        if _include_codex_effort:
+            codex_eff = _safe_effort_token("codex", eff) or _default_codex_reasoning_effort(mdl)
+            argv.extend(["-c", f"model_reasoning_effort={codex_eff}"])
         argv.append("-")
         return argv, prompt_text
     if runner_kind == "gemini":
@@ -2289,14 +2294,38 @@ class KnowledgeVaultManager:
                     env=_cli_subprocess_env(),
                     timeout_seconds=timeout_seconds,
                 )
-                if not timed_out and rc != 0 and (v_model or v_effort) and _is_model_flag_error(stderr_txt, stdout):
-                    argv_fb, stdin_fb = _build_vault_cli_invocation(
-                        kind,
-                        executable=exe_path,
-                        prompt_text=prompt,
-                        read_only=read_only,
-                        timeout_seconds=timeout_seconds,
-                    )
+                if (
+                    not timed_out
+                    and rc != 0
+                    and (v_model or v_effort or kind == "codex")
+                    and _is_model_flag_error(stderr_txt, stdout)
+                ):
+                    if kind == "codex":
+                        fb_model, fb_effort, inc_eff, inc_json = _analyze_codex_flag_rejection(
+                            stderr_txt,
+                            stdout,
+                            current_model=v_model,
+                            current_effort=v_effort,
+                        )
+                        argv_fb, stdin_fb = _build_vault_cli_invocation(
+                            kind,
+                            executable=exe_path,
+                            prompt_text=prompt,
+                            read_only=read_only,
+                            timeout_seconds=timeout_seconds,
+                            model=fb_model or None,
+                            effort=fb_effort or None,
+                            _include_codex_effort=inc_eff,
+                            _include_codex_json=inc_json,
+                        )
+                    else:
+                        argv_fb, stdin_fb = _build_vault_cli_invocation(
+                            kind,
+                            executable=exe_path,
+                            prompt_text=prompt,
+                            read_only=read_only,
+                            timeout_seconds=timeout_seconds,
+                        )
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,

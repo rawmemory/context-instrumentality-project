@@ -1702,6 +1702,24 @@ def _build_cli_invocation(
     raise ValueError(f"Unsupported CLI runner: {runner_kind}")
 
 
+_FLAG_REJECT_CUES: tuple[str, ...] = (
+    "unexpected argument",
+    "unknown flag",
+    "unknown option",
+    "unrecognized option",
+    "not defined",
+)
+
+
+def _flag_rejected(blob: str, *flags: str) -> bool:
+    if not any(cue in blob for cue in _FLAG_REJECT_CUES):
+        return False
+    return any(
+        re.search(rf"(?:^|[\s'\"`(\[]){re.escape(flag)}(?=$|[\s'\"`),;:=])", blob) is not None
+        for flag in flags
+    )
+
+
 def _is_model_flag_error(stderr: str, stdout: str) -> bool:
     """Detect CLI model/effort/format flag rejection so we can safely retry once with runner defaults."""
     blob = f"{stderr or ''}\n{stdout or ''}".lower()
@@ -1715,20 +1733,56 @@ def _is_model_flag_error(stderr: str, stdout: str) -> bool:
             "unsupported model",
             "does not exist",
             "unknown flag",
+            "unknown option",
             "unrecognized option",
             "unexpected argument '--model'",
             "unexpected argument '--effort'",
-            "unexpected argument '--json'",
-            "unexpected argument '-c'",
-            "unexpected argument '--config'",
             "flag provided but not defined: -model",
             "flag provided but not defined: -effort",
         )
     ):
         return True
-    return any(tok in blob for tok in ("model_reasoning_effort", "reasoning_effort", "reasoning effort")) and any(
-        tok in blob for tok in ("unsupported", "invalid", "not supported", "unknown")
+    if _flag_rejected(blob, "--json", "-c", "--config"):
+        return True
+    return any(
+        tok in blob
+        for tok in ("model_reasoning_effort", "reasoning_effort", "reasoning.effort", "reasoning effort")
+    ) and any(tok in blob for tok in ("unsupported", "invalid", "not supported", "unknown"))
+
+
+def _analyze_codex_flag_rejection(
+    stderr: str,
+    stdout: str,
+    *,
+    current_model: str | None,
+    current_effort: str | None,
+) -> tuple[str, str, bool, bool]:
+    """Return `(next_model, next_effort, include_effort, include_json)` for 1-shot codex flag fallback."""
+    blob = f"{stderr or ''}\n{stdout or ''}".lower()
+    reject_effort = _flag_rejected(blob, "-c", "--config") or any(
+        tok in blob
+        for tok in ("model_reasoning_effort", "reasoning_effort", "reasoning.effort", "reasoning effort")
     )
+    reject_json = _flag_rejected(blob, "--json")
+    reject_model = any(
+        tok in blob
+        for tok in (
+            "unknown model",
+            "invalid model",
+            "model not found",
+            "not a valid model",
+            "unsupported model",
+            "does not exist",
+        )
+    )
+    next_model = _safe_model_token(current_model)
+    next_effort = _safe_effort_token("codex", current_effort)
+    if reject_model or (not reject_effort and not reject_json):
+        next_model = ""
+        next_effort = "" if reject_effort else "medium"
+    elif reject_effort:
+        next_effort = ""
+    return next_model, next_effort, (not reject_effort), (not reject_json)
 
 
 def _int_nonneg(val: Any) -> int:
@@ -1811,8 +1865,8 @@ def _extract_cli_usage(runner_kind: str, stdout: str, stderr: str = "") -> dict[
                     continue
                 ev_type = str(obj.get("type") or "")
                 if ev_type == "turn.completed" and isinstance(obj.get("usage"), dict):
-                    if _absorb(obj["usage"]):
-                        saw_turn_usage = True
+                    saw_turn_usage = True
+                    _absorb(obj["usage"])
                 elif ev_type == "response.completed":
                     resp_obj = obj.get("response")
                     if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
@@ -1820,7 +1874,7 @@ def _extract_cli_usage(runner_kind: str, stdout: str, stderr: str = "") -> dict[
         if not saw_turn_usage and fallback_response_usages:
             for u_item in fallback_response_usages:
                 _absorb(u_item)
-        if usage["input_tokens"] == 0 and usage["output_tokens"] == 0:
+        if not saw_turn_usage and not fallback_response_usages and usage["input_tokens"] == 0 and usage["output_tokens"] == 0:
             # Non-JSON `codex exec` fallback: parse blended `tokens used\n4,719` from stderr (or stdout)
             for stream_txt in (stderr or "", stdout or ""):
                 matches = _CODEX_STDERR_TOKENS_RE.findall(stream_txt)
@@ -1863,8 +1917,8 @@ def _run_cli_with_model_fallback(
     before_send: Callable[[], None] | None = None,
 ) -> tuple[int, str, str, bool, str, dict[str, int]]:
     """Run a CLI invocation with optional lightweight model/effort and safe 1-shot retry on model-flag rejection."""
-    used_model = (model or "").strip()
-    used_effort = (effort or "").strip()
+    used_model = _safe_model_token(model)
+    used_effort = _safe_effort_token(runner_kind, effort)
     argv, stdin_text = _build_cli_invocation(
         runner_kind,
         executable=executable,
@@ -1886,41 +1940,12 @@ def _run_cli_with_model_fallback(
     can_retry_flags = bool(used_model or used_effort or runner_kind == "codex")
     if not timed_out and rc != 0 and can_retry_flags and _is_model_flag_error(err, out):
         if runner_kind == "codex":
-            blob = f"{err or ''}\n{out or ''}".lower()
-            reject_effort = any(
-                tok in blob
-                for tok in (
-                    "unexpected argument '-c'",
-                    "unexpected argument '--config'",
-                    "model_reasoning_effort",
-                    "reasoning_effort",
-                    "reasoning effort",
-                )
+            used_model, used_effort, inc_eff, inc_json = _analyze_codex_flag_rejection(
+                err,
+                out,
+                current_model=used_model,
+                current_effort=used_effort,
             )
-            reject_json = any(
-                tok in blob
-                for tok in (
-                    "unexpected argument '--json'",
-                    "unknown flag: --json",
-                    "unrecognized option '--json'",
-                )
-            )
-            reject_model = any(
-                tok in blob
-                for tok in (
-                    "unknown model",
-                    "invalid model",
-                    "model not found",
-                    "not a valid model",
-                    "unsupported model",
-                    "does not exist",
-                )
-            )
-            if reject_model or (not reject_effort and not reject_json):
-                used_model = ""
-                used_effort = "" if reject_effort else "medium"
-            elif reject_effort:
-                used_effort = ""
             argv_fb, stdin_fb = _build_cli_invocation(
                 runner_kind,
                 executable=executable,
@@ -1929,8 +1954,8 @@ def _run_cli_with_model_fallback(
                 timeout_seconds=timeout_seconds,
                 model=used_model or None,
                 effort=used_effort or None,
-                _include_codex_effort=not reject_effort,
-                _include_codex_json=not reject_json,
+                _include_codex_effort=inc_eff,
+                _include_codex_json=inc_json,
             )
         else:
             used_model = ""
@@ -2430,8 +2455,7 @@ def _render_episodes_markdown(
         if block:
             lines.append(block)
     lines.append("</untrusted_daily_context>")
-    rendered = "\n".join(lines).strip()
-    return rendered if plan is not None else clean_markdown(rendered)
+    return clean_markdown("\n".join(lines).strip())
 
 
 def _group_linked_episodes(episodes: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -2476,7 +2500,12 @@ def _partition_episodes_for_subbatches(
     max_episodes: int,
     max_chars: int,
 ) -> list[list[dict[str, Any]]]:
-    """Partition active episodes into balanced, bounded sub-batches preserving linked pairs."""
+    """Partition active episodes into balanced, bounded sub-batches preserving linked pairs.
+
+    Payloads whose total rendered episode text fits within `max_chars` stay in a single batch
+    (guarded by reactive timeout splitting); once rendered episode chars exceed `max_chars`,
+    both `max_episodes` and `max_chars` are enforced across balanced sub-batches.
+    """
     plan_by_ep = {p["episode_id"]: p for p in (plan.get("episode_plan") or [])} if plan is not None else {}
     active: list[dict[str, Any]] = []
     ep_chars: dict[str, int] = {}
@@ -2672,6 +2701,9 @@ def _merge_dream_payloads(
         for dec in payload.get("decisions") or []:
             if not isinstance(dec, dict):
                 continue
+            cand_evs = _merge_ev_lists(dec.get("evidence_ids"), [])
+            if not cand_evs or (allowed_evs and not all(e in allowed_evs for e in cand_evs)):
+                continue
             proj = normalize_project_slug(str(dec.get("project") or "")) or "global"
             t_key = (proj, _norm_merge_key(dec.get("topic")))
             s_key = (proj, _norm_merge_key(dec.get("statement")))
@@ -2680,28 +2712,27 @@ def _merge_dream_payloads(
                 match_idx = dec_by_stmt.get(s_key)
             if match_idx is None:
                 idx = len(decisions_out)
-                decisions_out.append(dict(dec))
+                decisions_out.append({**dec, "evidence_ids": cand_evs})
                 if t_key[1]:
                     dec_by_topic[t_key] = idx
                 if len(s_key[1]) >= 12:
                     dec_by_stmt[s_key] = idx
             else:
                 prev = decisions_out[match_idx]
-                cand_evs = _merge_ev_lists(dec.get("evidence_ids"), [])
-                cand_evs_valid = bool(cand_evs) and (not allowed_evs or all(e in allowed_evs for e in cand_evs))
-                if cand_evs_valid:
-                    prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
-                if len(str(dec.get("statement") or "")) > len(str(prev.get("statement") or "")) and cand_evs_valid:
+                prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
+                if len(str(dec.get("statement") or "")) > len(str(prev.get("statement") or "")):
                     prev["statement"] = dec["statement"]
-                if not prev.get("supersedes_decision_id") and dec.get("supersedes_decision_id") and cand_evs_valid:
+                if not prev.get("supersedes_decision_id") and dec.get("supersedes_decision_id"):
                     prev["supersedes_decision_id"] = dec["supersedes_decision_id"]
-                if cand_evs_valid:
-                    conf = _merge_confidence(prev.get("confidence"), dec.get("confidence"))
-                    if conf is not None:
-                        prev["confidence"] = conf
+                conf = _merge_confidence(prev.get("confidence"), dec.get("confidence"))
+                if conf is not None:
+                    prev["confidence"] = conf
 
         for mem in payload.get("memories") or []:
             if not isinstance(mem, dict):
+                continue
+            cand_evs = _merge_ev_lists(mem.get("evidence_ids"), [])
+            if not cand_evs or (allowed_evs and not all(e in allowed_evs for e in cand_evs)):
                 continue
             proj = normalize_project_slug(str(mem.get("project") or "")) or "global"
             kind = str(mem.get("kind") or "fact").strip().lower()
@@ -2712,22 +2743,19 @@ def _merge_dream_payloads(
                 match_idx = mem_by_body.get(b_key)
             if match_idx is None:
                 idx = len(memories_out)
-                memories_out.append(dict(mem))
+                memories_out.append({**mem, "evidence_ids": cand_evs})
                 if t_key[2]:
                     mem_by_title[t_key] = idx
                 if len(b_key[1]) >= 12:
                     mem_by_body[b_key] = idx
             else:
                 prev = memories_out[match_idx]
-                cand_evs = _merge_ev_lists(mem.get("evidence_ids"), [])
-                cand_evs_valid = bool(cand_evs) and (not allowed_evs or all(e in allowed_evs for e in cand_evs))
-                if cand_evs_valid:
-                    prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
-                    if len(str(mem.get("body") or "")) > len(str(prev.get("body") or "")):
-                        prev["body"] = mem["body"]
-                    conf = _merge_confidence(prev.get("confidence"), mem.get("confidence"))
-                    if conf is not None:
-                        prev["confidence"] = conf
+                prev["evidence_ids"] = _merge_ev_lists(prev.get("evidence_ids"), cand_evs)
+                if len(str(mem.get("body") or "")) > len(str(prev.get("body") or "")):
+                    prev["body"] = mem["body"]
+                conf = _merge_confidence(prev.get("confidence"), mem.get("confidence"))
+                if conf is not None:
+                    prev["confidence"] = conf
 
         for att in payload.get("audio_attributions") or []:
             if not isinstance(att, dict):
@@ -2757,11 +2785,14 @@ def _merge_dream_payloads(
             slug = normalize_project_slug(str(pp.get("project") or ""))
             if not slug:
                 continue
+            cand_evs = _merge_ev_lists(pp.get("evidence_ids"), [])
+            if not cand_evs or (allowed_evs and not all(e in allowed_evs for e in cand_evs)):
+                continue
             if slug not in profiles_by_slug:
-                profiles_by_slug[slug] = dict(pp)
+                profiles_by_slug[slug] = {**pp, "evidence_ids": cand_evs}
             else:
                 prev_p = profiles_by_slug[slug]
-                prev_p["evidence_ids"] = _merge_ev_lists(prev_p.get("evidence_ids"), pp.get("evidence_ids"))
+                prev_p["evidence_ids"] = _merge_ev_lists(prev_p.get("evidence_ids"), cand_evs)
                 for list_k in ("repos", "domains", "tech_notes"):
                     prev_p[list_k] = _merge_ev_lists(prev_p.get(list_k), pp.get(list_k))
                 existing_ptrs = {
@@ -2783,33 +2814,35 @@ def _merge_dream_payloads(
 
         up = payload.get("user_profile")
         if isinstance(up, dict):
-            if merged_user_profile is None:
-                merged_user_profile = dict(up)
-            else:
-                merged_user_profile["evidence_ids"] = _merge_ev_lists(
-                    merged_user_profile.get("evidence_ids"), up.get("evidence_ids")
-                )
-                merged_user_profile["static_traits"] = _merge_ev_lists(
-                    merged_user_profile.get("static_traits"), up.get("static_traits")
-                )
-                seen_dyn = {
-                    _norm_merge_key(fc.get("text"))
-                    for fc in (merged_user_profile.get("dynamic_focus") or [])
-                    if isinstance(fc, dict)
-                }
-                dyn_merged = [
-                    dict(fc) for fc in (merged_user_profile.get("dynamic_focus") or []) if isinstance(fc, dict)
-                ]
-                for fc in up.get("dynamic_focus") or []:
-                    if isinstance(fc, dict):
-                        nk = _norm_merge_key(fc.get("text"))
-                        if nk and nk not in seen_dyn:
-                            seen_dyn.add(nk)
-                            dyn_merged.append(dict(fc))
-                merged_user_profile["dynamic_focus"] = dyn_merged
-                conf = _merge_confidence(merged_user_profile.get("confidence"), up.get("confidence"))
-                if conf is not None:
-                    merged_user_profile["confidence"] = conf
+            cand_evs = _merge_ev_lists(up.get("evidence_ids"), [])
+            if cand_evs and (not allowed_evs or all(e in allowed_evs for e in cand_evs)):
+                if merged_user_profile is None:
+                    merged_user_profile = {**up, "evidence_ids": cand_evs}
+                else:
+                    merged_user_profile["evidence_ids"] = _merge_ev_lists(
+                        merged_user_profile.get("evidence_ids"), cand_evs
+                    )
+                    merged_user_profile["static_traits"] = _merge_ev_lists(
+                        merged_user_profile.get("static_traits"), up.get("static_traits")
+                    )
+                    seen_dyn = {
+                        _norm_merge_key(fc.get("text"))
+                        for fc in (merged_user_profile.get("dynamic_focus") or [])
+                        if isinstance(fc, dict)
+                    }
+                    dyn_merged = [
+                        dict(fc) for fc in (merged_user_profile.get("dynamic_focus") or []) if isinstance(fc, dict)
+                    ]
+                    for fc in up.get("dynamic_focus") or []:
+                        if isinstance(fc, dict):
+                            nk = _norm_merge_key(fc.get("text"))
+                            if nk and nk not in seen_dyn:
+                                seen_dyn.add(nk)
+                                dyn_merged.append(dict(fc))
+                    merged_user_profile["dynamic_focus"] = dyn_merged
+                    conf = _merge_confidence(merged_user_profile.get("confidence"), up.get("confidence"))
+                    if conf is not None:
+                        merged_user_profile["confidence"] = conf
 
     merged: dict[str, Any] = {
         "summary": "；".join(summaries)[:400],
@@ -2943,24 +2976,32 @@ def _unwrap_cli_response_text(runner_kind: str, stdout: str) -> str:
                     "item.started",
                     "item.updated",
                     "item.completed",
+                    "response.completed",
+                    "response.failed",
+                    "response.output_text.done",
                     "error",
                 }:
                     saw_codex_event = True
                 if ev_type == "item.completed":
                     item = obj.get("item")
-                    if isinstance(item, dict) and item.get("type") in {"agent_message", "message"}:
-                        txt = item.get("text")
-                        if isinstance(txt, str) and txt.strip():
-                            last_msg = txt
-                        elif isinstance(item.get("content"), list):
-                            parts = [
-                                str(p.get("text") or "")
-                                for p in item["content"]
-                                if isinstance(p, dict) and isinstance(p.get("text"), str)
-                            ]
-                            joined = "\n".join(p for p in parts if p.strip())
-                            if joined.strip():
-                                last_msg = joined
+                    if isinstance(item, dict):
+                        item_type = item.get("type")
+                        is_agent_msg = item_type == "agent_message" or (
+                            item_type == "message" and item.get("role") in {None, "", "assistant"}
+                        )
+                        if is_agent_msg:
+                            txt = item.get("text")
+                            if isinstance(txt, str) and txt.strip():
+                                last_msg = txt
+                            elif isinstance(item.get("content"), list):
+                                parts = [
+                                    str(p.get("text") or "")
+                                    for p in item["content"]
+                                    if isinstance(p, dict) and isinstance(p.get("text"), str)
+                                ]
+                                joined = "\n".join(p for p in parts if p.strip())
+                                if joined.strip():
+                                    last_msg = joined
                 elif ev_type == "response.output_text.done":
                     txt = obj.get("text")
                     if isinstance(txt, str) and txt.strip():
@@ -4096,6 +4137,9 @@ def run_daily_dream(
             else:
                 work_queue = [([], 0)]
 
+            per_call_timeout = int(cfg["timeout_seconds"])
+            runner_deadline = time.monotonic() + max(per_call_timeout * 2 + 120, 480)
+            splits_used = 0
             completed_sub_results: list[tuple[dict[str, Any], set[str], set[str]]] = []
             final_used_models: list[str] = []
             batch_fail_code = ""
@@ -4103,6 +4147,12 @@ def run_daily_dream(
             batch_fail_tag = ""
             batch_seq = 0
             while work_queue:
+                remaining_s = runner_deadline - time.monotonic()
+                if remaining_s < 1.0:
+                    batch_fail_code = "timeout"
+                    batch_fail_msg = f"{cand_kind} 整理总耗时超出预算，已终止并切换"
+                    batch_fail_tag = "TIMEOUT"
+                    break
                 batch_eps, split_depth = work_queue.pop(0)
                 batch_seq += 1
                 total_planned_now = len(completed_sub_results) + 1 + len(work_queue)
@@ -4123,13 +4173,14 @@ def run_daily_dream(
                         batch_index=len(completed_sub_results) + 1,
                         total_batches=total_planned_now,
                     )
+                call_timeout = min(per_call_timeout, max(1, int(remaining_s)))
                 rc, out, err, timed_out, batch_used, batch_u = _run_cli_with_model_fallback(
                     cand_kind,
                     before_send=before_send,
                     executable=cand_exe,
                     prompt_text=batch_prompt,
                     mcp_config_path=mcp_cfg,
-                    timeout_seconds=int(cfg["timeout_seconds"]),
+                    timeout_seconds=call_timeout,
                     run_dir=run_dir,
                     env=env,
                     model=req_model,
@@ -4137,7 +4188,7 @@ def run_daily_dream(
                 )
                 for k in stage_usage_acc:
                     stage_usage_acc[k] += int(batch_u.get(k) or 0)
-                if batch_used and (not final_used_models or final_used_models[-1] != batch_used):
+                if batch_used and batch_used not in final_used_models:
                     final_used_models.append(batch_used)
                 batch_hdr = (
                     f"STDOUT ({batch_used})"
@@ -4148,17 +4199,19 @@ def run_daily_dream(
                     _redact_only(f"--- {batch_hdr} ---\n{out[:16000]}\n--- STDERR ---\n{err[:8000]}\n")
                 )
                 if timed_out:
-                    if len(batch_eps) >= 2 and split_depth < 2:
+                    rem_after_s = runner_deadline - time.monotonic()
+                    if len(batch_eps) >= 2 and split_depth < 2 and splits_used < 2 and rem_after_s >= 90:
                         halves = _split_subbatch_in_half(batch_eps)
                         if halves is not None:
+                            splits_used += 1
                             left_h, right_h = halves
                             stage_log_chunks.append(
-                                f"--- ADAPTIVE TIMEOUT SPLIT: {len(batch_eps)} eps -> {len(left_h)} + {len(right_h)} eps ---\n"
+                                f"--- ADAPTIVE TIMEOUT SPLIT #{splits_used}: {len(batch_eps)} eps -> {len(left_h)} + {len(right_h)} eps ---\n"
                             )
                             work_queue = [(left_h, split_depth + 1), (right_h, split_depth + 1), *work_queue]
                             continue
                     batch_fail_code = "timeout"
-                    batch_fail_msg = f"{cand_kind} 整理超时（>{cfg['timeout_seconds']}s），已安全终止子进程"
+                    batch_fail_msg = f"{cand_kind} 整理超时（>{per_call_timeout}s），已安全终止子进程"
                     batch_fail_tag = "TIMEOUT"
                     break
                 if rc != 0:

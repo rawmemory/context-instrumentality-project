@@ -7,20 +7,27 @@ import re
 from pathlib import Path
 from typing import Any
 
+from context_hub import dream_runner as dr_mod
+from context_hub import knowledge_cards as kc_mod
+from context_hub import knowledge_vault as kv_mod
 from context_hub.dream_backfill import _make_generic_json_caller
 from context_hub.dream_runner import (
     DEFAULT_DREAM_CONFIG,
+    _analyze_codex_flag_rejection,
     _build_cli_invocation,
     _extract_cli_usage,
+    _is_model_flag_error,
     _merge_dream_payloads,
     _partition_episodes_for_subbatches,
+    _render_episodes_markdown,
     _run_cli_with_model_fallback,
     _unwrap_cli_response_text,
     resolve_cli_model_for_stage,
     run_daily_dream,
     save_dream_config,
 )
-from context_hub.knowledge_vault import _build_vault_cli_invocation
+from context_hub.knowledge_cards import KnowledgeCardStore
+from context_hub.knowledge_vault import KnowledgeVaultManager, _build_vault_cli_invocation
 from context_hub.models import Privacy, Provenance, RawEventIn, now_ms
 from context_hub.store import HubStore
 
@@ -870,3 +877,402 @@ def test_defect2_reactive_timeout_split_and_concurrent_append_withdrawal_invaria
         assert store_b.get_episode(rows_b[0]["episode_id"])["status"] == "pending_curation"
     finally:
         store_b.close()
+
+
+# ---------------------------------------------------------------------------
+# Code-review hardening tests (Findings 1-6)
+# ---------------------------------------------------------------------------
+
+
+def test_review_finding1_merge_rejects_invalid_first_seen_items_across_all_sections() -> None:
+    """Batch 1 hallucinated citations must not block or poison valid batch 2 items (all 4 sections)."""
+    merged = _merge_dream_payloads(
+        [
+            (
+                {
+                    "summary": "Batch 1",
+                    "episodes": [],
+                    "decisions": [
+                        {
+                            "project": "raw-memory",
+                            "topic": "shared_topic",
+                            "statement": "Hallucinated first-seen decision",
+                            "evidence_ids": ["ev_hallucinated_1"],
+                        }
+                    ],
+                    "memories": [
+                        {
+                            "kind": "fact",
+                            "title": "Shared Rule",
+                            "body": "Hallucinated first-seen memory",
+                            "project": "raw-memory",
+                            "evidence_ids": ["ev_hallucinated_1"],
+                        }
+                    ],
+                    "project_profiles": [
+                        {
+                            "project": "raw-memory",
+                            "display_name": "Raw Memory Bad",
+                            "summary": "Poisoned summary",
+                            "repos": ["bad/repo"],
+                            "evidence_ids": ["ev_hallucinated_1"],
+                        },
+                        {
+                            "project": "other-proj",
+                            "display_name": "Other Good",
+                            "summary": "Good summary",
+                            "repos": ["good/other"],
+                            "evidence_ids": ["ev_b1_ok"],
+                        },
+                    ],
+                    "user_profile": {
+                        "static_traits": ["Hallucinated trait"],
+                        "dynamic_focus": [{"text": "Hallucinated focus"}],
+                        "evidence_ids": ["ev_hallucinated_1"],
+                    },
+                },
+                {"ep_1"},
+                {"ev_b1_ok"},
+            ),
+            (
+                {
+                    "summary": "Batch 2",
+                    "episodes": [],
+                    "decisions": [
+                        {
+                            "project": "raw-memory",
+                            "topic": "shared_topic",
+                            "statement": "Valid second-batch decision",
+                            "evidence_ids": ["ev_b2_ok"],
+                        }
+                    ],
+                    "memories": [
+                        {
+                            "kind": "fact",
+                            "title": "Shared Rule",
+                            "body": "Valid second-batch memory",
+                            "project": "raw-memory",
+                            "evidence_ids": ["ev_b2_ok"],
+                        }
+                    ],
+                    "project_profiles": [
+                        {
+                            "project": "raw-memory",
+                            "display_name": "Raw Memory Good",
+                            "summary": "Verified summary",
+                            "repos": ["rawmemory/raw-memory"],
+                            "evidence_ids": ["ev_b2_ok"],
+                        },
+                        {
+                            "project": "other-proj",
+                            "display_name": "Other Bad",
+                            "summary": "Very long poisoned summary that must not overwrite good summary",
+                            "repos": ["evil/repo"],
+                            "evidence_ids": ["ev_hallucinated_2"],
+                        },
+                    ],
+                    "user_profile": {
+                        "static_traits": ["Verified trait"],
+                        "dynamic_focus": [{"text": "Verified focus"}],
+                        "evidence_ids": ["ev_b2_ok"],
+                    },
+                },
+                {"ep_2"},
+                {"ev_b2_ok"},
+            ),
+        ]
+    )
+
+    assert len(merged["decisions"]) == 1
+    assert merged["decisions"][0]["statement"] == "Valid second-batch decision"
+    assert merged["decisions"][0]["evidence_ids"] == ["ev_b2_ok"]
+
+    assert len(merged["memories"]) == 1
+    assert merged["memories"][0]["body"] == "Valid second-batch memory"
+    assert merged["memories"][0]["evidence_ids"] == ["ev_b2_ok"]
+
+    profiles = {p["project"]: p for p in merged["project_profiles"]}
+    assert profiles["raw-memory"]["repos"] == ["rawmemory/raw-memory"]
+    assert profiles["raw-memory"]["evidence_ids"] == ["ev_b2_ok"]
+    assert profiles["other-proj"]["repos"] == ["good/other"]
+    assert profiles["other-proj"]["summary"] == "Good summary"
+    assert profiles["other-proj"]["evidence_ids"] == ["ev_b1_ok"]
+
+    assert merged["user_profile"]["static_traits"] == ["Verified trait"]
+    assert merged["user_profile"]["evidence_ids"] == ["ev_b2_ok"]
+
+
+def test_review_finding2_sibling_codex_fallbacks_in_knowledge_vault_and_cards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Both `knowledge_vault` and `knowledge_cards` must strip rejected codex flags (`--json`/`-c`) on retry."""
+    # 1. knowledge_vault sibling fallback (standard tier where v_model=None, v_effort="medium")
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    (vault_dir / "raw").mkdir()
+    (vault_dir / "wiki").mkdir()
+    save_dream_config(tmp_path, {"enabled": True, "runner_mode": "codex", "model_tier": "standard"})
+    mgr = KnowledgeVaultManager(tmp_path)
+    mgr.update_config({"vault_path": str(vault_dir), "runner_mode": "codex"})
+    monkeypatch.setattr(
+        kv_mod,
+        "detect_dream_runners",
+        lambda *_a, **_kw: {
+            "runners": [{"kind": "codex", "tier": "cli", "ready": True, "executable": "/bin/codex"}]
+        },
+    )
+    kv_argvs: list[list[str]] = []
+
+    def _fake_kv_run(argv: list[str], **_kw: Any):
+        kv_argvs.append(list(argv))
+        if "--json" in argv or "-c" in argv:
+            return (2, "", "error: unknown option --json; invalid value for reasoning.effort", False)
+        return (0, '{"ok": true, "summary": "Vault lint passed via fallback", "issues": []}', "", False)
+
+    monkeypatch.setattr(kv_mod, "_run_subprocess_with_pgkill", _fake_kv_run)
+    kv_res = mgr.trigger_vault_agent(action="lint", trigger_source="manual", timeout_seconds=60)
+    assert kv_res["ok"] is True
+    assert len(kv_argvs) == 2
+    assert "--json" in kv_argvs[0] and "-c" in kv_argvs[0]
+    assert "--json" not in kv_argvs[1] and "-c" not in kv_argvs[1]
+
+    # 2. knowledge_cards sibling fallback
+    kc_dir = tmp_path / "kc_data"
+    kc_dir.mkdir()
+    save_dream_config(kc_dir, {"enabled": True, "runner_mode": "codex", "model_tier": "standard"})
+    kstore = KnowledgeCardStore(kc_dir)
+    kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+    kc_mod._LAST_GOOD_RUNNER = None
+    try:
+        monkeypatch.setattr(
+            kc_mod,
+            "detect_dream_runners",
+            lambda *_a, **_kw: {
+                "runners": [{"kind": "codex", "tier": "cli", "ready": True, "executable": "/bin/codex"}]
+            },
+        )
+        kc_argvs: list[list[str]] = []
+
+        def _fake_kc_run(argv: list[str], **_kw: Any):
+            kc_argvs.append(list(argv))
+            if "--json" in argv or "-c" in argv:
+                return (2, "", "flag provided but not defined: --json; unknown flag: -c", False)
+            return (0, '{"worthy": true, "title": "Fallback Card", "items": []}', "", False)
+
+        monkeypatch.setattr(kc_mod, "_run_subprocess_with_pgkill", _fake_kc_run)
+        obj, chosen, _dt = kstore._invoke_cli_json("extract card", runner_mode="codex", timeout_seconds=60)
+        assert chosen == "codex"
+        assert obj is not None and obj["title"] == "Fallback Card"
+        assert len(kc_argvs) == 2
+        assert "--json" in kc_argvs[0] and "-c" in kc_argvs[0]
+        assert "--json" not in kc_argvs[1] and "-c" not in kc_argvs[1]
+    finally:
+        kc_mod._RUNNER_COOLDOWN_UNTIL.clear()
+        kc_mod._LAST_GOOD_RUNNER = None
+
+
+def test_review_finding3_runner_wall_clock_deadline_and_split_cap_failover(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Runner-wide split cap (`<2`) & wall-clock deadline (`<90s` remaining) bound retries and trigger failover."""
+    store = HubStore(tmp_path)
+    try:
+        rows = [
+            _seed_episode(
+                store,
+                sid=f"cap-{i}",
+                episode_id=f"ep_cap_{i:02d}",
+                title=f"Session {i}",
+                text=f"Session {i} engineering decision.",
+                project=f"proj-c{i}",
+                age_minutes=25 + i,
+            )
+            for i in range(8)
+        ]
+        ev_map = {r["episode_id"]: r["event"]["id"] for r in rows}
+        save_dream_config(
+            tmp_path,
+            {"enabled": True, "runner_mode": "auto", "model_tier": "standard", "timeout_seconds": 120},
+        )
+        monkeypatch.setattr(
+            "context_hub.dream_runner._which_cli",
+            lambda name: f"/bin/{name}" if name in {"agy", "codex"} else None,
+        )
+        monkeypatch.setattr(
+            "context_hub.dream_runner.detect_dream_runners",
+            lambda *_a, **_kw: {
+                "runners": [
+                    {"kind": "agy", "tier": "cli", "ready": True, "executable": "/bin/agy"},
+                    {"kind": "codex", "tier": "cli", "ready": True, "executable": "/bin/codex"},
+                ],
+                "candidate_order": ["agy", "codex"],
+                "active_runner": "agy",
+                "recommended_runner": "agy",
+            },
+        )
+
+        # Simulate monotonic clock advancing by 210s on each agy timeout (budget = max(120*2+120, 480) = 480s)
+        fake_now = [1000.0]
+        monkeypatch.setattr(dr_mod.time, "monotonic", lambda: fake_now[0])
+
+        agy_timeouts_passed: list[int] = []
+        codex_called = 0
+
+        def _fake_subproc(argv: list[str], *, timeout_seconds: int, stdin_text: str | None = None, **_kw: Any):
+            nonlocal codex_called
+            exe = Path(argv[0]).name
+            if exe == "agy":
+                agy_timeouts_passed.append(timeout_seconds)
+                fake_now[0] += 210.0  # After 2 calls: 420s elapsed, only 60s left (<90s) -> must NOT split again!
+                return (-1, "", "timed out", True)
+            codex_called += 1
+            assert stdin_text is not None
+            eps = re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", stdin_text)
+            payload = {
+                "summary": "Codex failover succeeded",
+                "episodes": [
+                    {"episode_id": eid, "title": "ok", "summary": "done", "evidence_ids": [ev_map[eid]]}
+                    for eid in eps
+                ],
+                "decisions": [],
+                "memories": [],
+            }
+            return (0, _make_codex_jsonl(payload, input_tokens=1800, output_tokens=150), "", False)
+
+        monkeypatch.setattr("context_hub.dream_runner._run_subprocess_with_pgkill", _fake_subproc)
+        res = run_daily_dream(store, trigger="manual", force=True)
+        assert res["ok"] is True
+        assert res["run"]["runner_kind"] == "codex"
+        # agy ran initial 8-ep call (210s elapsed, 270s left -> 1 split into 4+4), then 4-ep call (420s elapsed,
+        # 60s left < 90s -> refused second split and failed over immediately to codex!)
+        assert len(agy_timeouts_passed) == 2
+        assert agy_timeouts_passed[0] == 120
+        assert codex_called == 1
+        assert "agy:timeout" in res["run"]["summary"]
+        assert res["run"]["input_tokens"] == 1800
+    finally:
+        store.close()
+
+    # Also verify runner-wide `splits_used < 2` cap independently of wall-clock exhaustion
+    store_cap = HubStore(tmp_path / "hub_split_cap")
+    try:
+        for i in range(8):
+            _seed_episode(
+                store_cap,
+                sid=f"scap-{i}",
+                episode_id=f"ep_scap_{i:02d}",
+                title=f"Cap Session {i}",
+                text=f"Cap session {i} details.",
+                project=f"proj-sc{i}",
+                age_minutes=25 + i,
+            )
+        save_dream_config(
+            tmp_path / "hub_split_cap",
+            {"enabled": True, "runner_mode": "agy", "model_tier": "standard", "timeout_seconds": 300},
+        )
+        monkeypatch.setattr("context_hub.dream_runner._which_cli", lambda name: "/bin/agy" if name == "agy" else None)
+        monkeypatch.setattr(dr_mod.time, "monotonic", lambda: 2000.0)
+        cap_sizes: list[int] = []
+
+        def _always_timeout(argv: list[str], **_kw: Any):
+            prompt = argv[argv.index("-p") + 1]
+            cap_sizes.append(len(re.findall(r"### Episode `(ep_[0-9A-Za-z_]+)`", prompt)))
+            return (-1, "", "timed out", True)
+
+        monkeypatch.setattr("context_hub.dream_runner._run_subprocess_with_pgkill", _always_timeout)
+        res_cap = run_daily_dream(store_cap, trigger="manual", force=True)
+        assert res_cap["ok"] is False
+        assert res_cap["status"] == "timeout"
+        # 8 -> split #1 (4+4) -> 4 -> split #2 (2+2) -> 2 -> splits_used == 2 -> abort immediately!
+        assert cap_sizes == [8, 4, 2]
+    finally:
+        store_cap.close()
+
+
+def test_review_findings_4_5_6_flag_parsing_sanitized_label_jsonl_roles_and_redaction(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Covers Findings 4, 5, and 6: dotted reasoning.effort, sanitized label, user-role skip, and redaction."""
+    # Finding 4: dotted reasoning.effort & broad flag rejection without false positives on hyphenated words
+    assert _is_model_flag_error("invalid value for reasoning.effort", "") is True
+    assert _is_model_flag_error("error: unknown option --json", "") is True
+    assert _is_model_flag_error("error: unknown flag: -c", "") is True
+    assert _analyze_codex_flag_rejection(
+        "invalid value for reasoning.effort",
+        "",
+        current_model="gpt-5.4-mini",
+        current_effort="low",
+    ) == ("gpt-5.4-mini", "", False, True)
+    assert _analyze_codex_flag_rejection(
+        "unknown model 'non-compliant-model'",
+        "",
+        current_model="non-compliant-model",
+        current_effort="low",
+    ) == ("", "medium", True, True)
+
+    # Finding 4: _run_cli_with_model_fallback sanitizes injected model/effort before label formatting
+    monkeypatch.setattr(
+        "context_hub.dream_runner._run_subprocess_with_pgkill",
+        lambda *_a, **_kw: (0, _make_codex_jsonl({"summary": "ok"}, input_tokens=10, output_tokens=5), "", False),
+    )
+    rc, _o, _e, to, label, _u = _run_cli_with_model_fallback(
+        "codex",
+        executable="/bin/codex",
+        prompt_text="hi",
+        mcp_config_path=tmp_path / "m.json",
+        timeout_seconds=60,
+        run_dir=tmp_path,
+        env={},
+        model="--evil-flag",
+        effort="ultra",
+    )
+    assert rc == 0 and not to
+    assert "--evil-flag" not in label and "ultra" not in label
+    assert label == "default"
+
+    # Finding 5: ignore echoed user/developer `message` items; recognize response.completed/failed; gate stderr regex
+    user_echo_jsonl = "\n".join(
+        [
+            json.dumps({"type": "item.completed", "item": {"type": "message", "role": "user", "text": '{"echo": true}'}}),
+            json.dumps({"type": "item.completed", "item": {"type": "message", "role": "developer", "text": '{"sys": true}'}}),
+            json.dumps({"type": "response.completed", "response": {"usage": {"input_tokens": 0, "output_tokens": 0}}}),
+        ]
+    )
+    assert _unwrap_cli_response_text("codex", user_echo_jsonl) == ""
+    # Structured response.completed usage (even 0/0) prevents scraping unrelated stderr `tokens used`
+    assert _extract_cli_usage("codex", user_echo_jsonl, stderr="tokens used\n8,888\n") == {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+    }
+    assistant_msg_jsonl = json.dumps(
+        {"type": "item.completed", "item": {"type": "message", "role": "assistant", "text": '{"ok": true}'}}
+    )
+    assert json.loads(_unwrap_cli_response_text("codex", assistant_msg_jsonl)) == {"ok": True}
+
+    # Finding 6: `_render_episodes_markdown` always runs `clean_markdown` even when `plan` is provided
+    ep_sample = [
+        {
+            "id": "ep_01MA0000000000000000000001",
+            "project": "raw-memory",
+            "primary_source": "ai_chat",
+            "t_start": "2026-12-17 10:00",
+            "t_end": "2026-12-17 10:01",
+            "outcome": "PASS",
+            "samples": [
+                {
+                    "id": "ev_01MA0000000000000000000001",
+                    "source": "ai_chat",
+                    "actor": "self",
+                    "time": "2026-12-17 10:00",
+                    "title": "Contact",
+                    "snippet": "Reach me at alice.secret@example.com for details",
+                }
+            ],
+        }
+    ]
+    plan = {"episode_plan": [{"episode_id": "ep_01MA0000000000000000000001", "action": "extract_deep", "focus_lens": ""}]}
+    rendered = _render_episodes_markdown(ep_sample, plan=plan)
+    assert "alice.secret@example.com" not in rendered
+    assert "[REDACTED:email]" in rendered
+    assert "ev_01MA0000000000000000000001" in rendered
