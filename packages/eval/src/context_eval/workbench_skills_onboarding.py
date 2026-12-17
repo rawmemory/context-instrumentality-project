@@ -9,8 +9,8 @@ Provides:
   - Persists onboarding progress (`onboarding_state.json`) atomically.
   - Auto-completes for existing users (who already have active memories or connected AI clients)
     so upgrading never interrupts them, while remaining re-openable anytime from the sidebar footer.
-  - Provides `/api/v1/onboarding/quick-intro` for blank-machine users to create their first real,
-    evidence-backed memories in 20 seconds so they never land on an empty screen.
+  - Zero-input cold start in Onboarding UI reuses REC-265 agent memory import and one-click extraction;
+    `/api/v1/onboarding/quick-intro` is retained solely for backward API compatibility.
 """
 
 from __future__ import annotations

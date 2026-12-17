@@ -297,7 +297,8 @@ FIELD_DISPLAY_LABELS: dict[str, str] = {
     "username": "登录账号 / 用户名",
     "password": "登录密码",
     "totp_secret": "双重验证密钥 (TOTP)",
-    "value": "密钥 / 凭据值",
+    "api_key": "API Key",
+    "value": "加密凭据",
 }
 
 
@@ -554,8 +555,20 @@ def resolve_field_tier(
     return DEFAULT_FIELD_TIERS.get(fk, "approval_required")
 
 
-def field_display_label(field_key: str) -> str:
-    return FIELD_DISPLAY_LABELS.get(field_key, field_key)
+def field_display_label(field_key: str, *, record_kind: str | None = None) -> str:
+    fk = (field_key or "").strip()
+    if fk == "value":
+        rk = (record_kind or "").strip().lower()
+        if rk == "api_key":
+            return "API Key"
+        if rk == "credential":
+            return "登录密码"
+        if rk == "note":
+            return "加密备忘"
+        return "加密凭据"
+    if fk.lower() in {"api_key", "apikey", "access_token", "secret_key"}:
+        return "API Key"
+    return FIELD_DISPLAY_LABELS.get(fk, fk)
 
 
 def _is_non_empty(val: Any) -> bool:
@@ -641,7 +654,7 @@ def extract_record_fields_with_tiers(
         entries.append(
             {
                 "field_key": fk,
-                "field_label": field_display_label(fk),
+                "field_label": field_display_label(fk, record_kind=record_kind),
                 "tier": tier,
                 "hard_blind": is_hard_blind_field(record_kind, fk),
                 "hint": build_safe_field_hint(record_kind, fk, raw_val, tier),

@@ -19,7 +19,7 @@ import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -100,6 +100,7 @@ class _ActiveBlindGrant:
     expires_at_ms: int
     expires_mono: float
     auto_dispatch: bool = True
+    field_kinds: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -285,6 +286,14 @@ class VaultApprovalBroker:
                     {"id": m["id"], "kind": m["kind"], "label": m["label"], "subject_id": m["subject_id"]}
                     for m in info["matched_records"]
                 ]
+                matched_kinds = {str(m.get("kind") or "") for m in info["matched_records"] if m.get("kind")}
+                single_kind = next(iter(matched_kinds)) if len(matched_kinds) == 1 else None
+                if single_kind:
+                    item["record_kind"] = single_kind
+                    item["requested_field_labels"] = {
+                        fk: field_display_label(fk, record_kind=single_kind)
+                        for fk in item["requested_fields"]
+                    }
         return out
 
     def get_request(self, request_id: str) -> dict[str, Any]:
@@ -1155,6 +1164,13 @@ class VaultApprovalBroker:
             grant_id = new_ulid("vgrant_")
             grant_token = "vgr_" + secrets.token_urlsafe(32)
             exp_ms = now + DEFAULT_GRANT_TTL_SEC * 1000
+            grant_field_kinds: dict[str, str] = {}
+            for rec_entry in extracted.get("by_record") or []:
+                rk = str(rec_entry.get("kind") or "").strip()
+                if not rk:
+                    continue
+                for fk in rec_entry.get("fields") or {}:
+                    grant_field_kinds[str(fk)] = rk
             created_grant = _ActiveBlindGrant(
                 grant_id=grant_id,
                 grant_token=grant_token,
@@ -1167,6 +1183,7 @@ class VaultApprovalBroker:
                 expires_at_ms=exp_ms,
                 expires_mono=time.monotonic() + DEFAULT_GRANT_TTL_SEC,
                 auto_dispatch=bool(req.get("auto_dispatch", True)),
+                field_kinds=grant_field_kinds,
             )
             # CRITICAL: Agent delivery contains ONLY the opaque grant_token, NEVER plaintext secrets!
             delivery_payload = {
@@ -1361,6 +1378,7 @@ class VaultApprovalBroker:
             out["bound_origin"] = created_grant.bound_origin
             out["field_keys"] = created_grant.field_keys
             out["expires_at"] = created_grant.expires_at_ms
+            out["auto_dispatch"] = created_grant.auto_dispatch
         return out
 
     def consume_request_delivery(self, request_id: str) -> dict[str, Any]:
@@ -1473,7 +1491,11 @@ class VaultApprovalBroker:
             "subject_id": grant.subject_id,
             "record_id": grant.record_id,
             "fields": grant.fields,
-            "field_labels": {k: field_display_label(k) for k in grant.fields},
+            "field_labels": {
+                k: field_display_label(k, record_kind=grant.field_kinds.get(k))
+                for k in grant.fields
+            },
+            "field_kinds": dict(grant.field_kinds),
         }
 
     def enqueue_owner_autofill_grant(
@@ -1492,6 +1514,7 @@ class VaultApprovalBroker:
         if not norm_origin:
             raise ValueError("A valid `target_origin` (http/https) is required")
         clean_fields = [str(f).strip() for f in (fields or []) if str(f).strip()]
+        enqueue_field_kinds: dict[str, str] = {}
         if record_id:
             if not clean_fields:
                 inspected = self.vault.inspect_requested_fields(record_id=record_id)
@@ -1504,6 +1527,11 @@ class VaultApprovalBroker:
                 actor=f"{actor}->{norm_origin}",
             )
             fill_fields = dict(extracted["fields"])
+            for rec_entry in extracted.get("by_record") or []:
+                rk = str(rec_entry.get("kind") or "").strip()
+                if rk:
+                    for fk in rec_entry.get("fields") or {}:
+                        enqueue_field_kinds[str(fk)] = rk
         else:
             subj = (subject_id or "self").strip()
             bundle = self.vault.build_autofill_bundle(passphrase, subj, masked=False, actor=f"{actor}->{norm_origin}")
@@ -1519,6 +1547,11 @@ class VaultApprovalBroker:
                         actor=f"{actor}->{norm_origin}",
                     )
                     fill_fields.update(extra["fields"])
+                    for rec_entry in extra.get("by_record") or []:
+                        rk = str(rec_entry.get("kind") or "").strip()
+                        if rk:
+                            for fk in rec_entry.get("fields") or {}:
+                                enqueue_field_kinds[str(fk)] = rk
 
         if not fill_fields:
             raise KeyError("No matching autofill fields found for this subject/record_id")
@@ -1539,6 +1572,7 @@ class VaultApprovalBroker:
             expires_at_ms=exp_ms,
             expires_mono=time.monotonic() + DEFAULT_GRANT_TTL_SEC,
             auto_dispatch=True,
+            field_kinds=enqueue_field_kinds,
         )
         with self._lock:
             self._purge_expired_locked()
@@ -1612,7 +1646,11 @@ class VaultApprovalBroker:
             "subject_id": matched.subject_id,
             "record_id": matched.record_id,
             "fields": matched.fields,
-            "field_labels": {k: field_display_label(k) for k in matched.fields},
+            "field_labels": {
+                k: field_display_label(k, record_kind=matched.field_kinds.get(k))
+                for k in matched.fields
+            },
+            "field_kinds": dict(matched.field_kinds),
         }
 
     def record_blind_grant_receipt(
@@ -1691,7 +1729,11 @@ class VaultApprovalBroker:
                 "bound_origin": grant.bound_origin,
                 "expires_at": grant.expires_at_ms,
                 "fields": dict(grant.fields),
-                "field_labels": {k: field_display_label(k) for k in grant.fields},
+                "field_labels": {
+                    k: field_display_label(k, record_kind=grant.field_kinds.get(k))
+                    for k in grant.fields
+                },
+                "field_kinds": dict(grant.field_kinds),
             }
 
     def revoke_all_ephemeral(self) -> dict[str, int]:

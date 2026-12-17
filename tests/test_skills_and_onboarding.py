@@ -290,3 +290,339 @@ setTimeout(async () => {
     assert out["obStep1HasSkill"] is True
     assert out["obStep3HasCopySkill"] is True
     assert out["obStep4HasExtract"] is True
+
+
+def test_rec282_zero_input_onboarding_cold_start_return_bar_perms_and_clients_jsdom(tmp_path: Path) -> None:
+    """REC-282: Zero manual text inputs across all 4 steps, 5-permission REC-266 sync, jump-out return bar,
+    untruncated Step 3 clients, REC-265 one-click external memory import, zero-input extraction, and blank-machine Ready fallback.
+    """
+    repo_root = Path(__file__).resolve().parents[1]
+    jsdom_dir = repo_root / "extensions" / "browser" / "node_modules"
+    if not (jsdom_dir / "jsdom").is_dir():
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=repo_root, text=True, capture_output=True, check=True, timeout=5,
+        )
+        jsdom_dir = Path(common.stdout.strip()).parent / "extensions" / "browser" / "node_modules"
+    assert (jsdom_dir / "jsdom").is_dir(), "Install jsdom with npm ci in extensions/browser"
+
+    ob_js = (repo_root / "packages" / "eval" / "src" / "context_eval" / "workbench_assets" / "onboarding.js").read_text(encoding="utf-8")
+    for forbidden in (
+        "20 秒手动写",
+        "立刻生成我的首批记忆",
+        "ob_intro_role",
+        "ob_intro_prefs",
+        "ob_intro_projects",
+        "ob_goal_input",
+        "context-curator/SKILL.md",
+        "云端轻量档",
+        "Skill 护栏",
+        ".slice(0, 4)",
+    ):
+        assert forbidden not in ob_js, f"Removed legacy onboarding artifact `{forbidden}` still present in onboarding.js"
+
+    html = _render_workbench_html()
+    html_path = tmp_path / "wb_rec282.html"
+    html_path.write_text(html, encoding="utf-8")
+
+    script = r"""
+const fs = require('fs');
+const { JSDOM } = require('jsdom');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+
+async function runScenario(opts) {
+  const errs = [];
+  const importBodies = [];
+  const dreamBodies = [];
+  let copiedTexts = [];
+
+  const dom = new JSDOM(html, {
+    url: 'http://127.0.0.1:8765/#today',
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    beforeParse(win) {
+      win.localStorage.setItem('rawmemory_quickstart_dismissed_v1', '1');
+      win.addEventListener('error', (e) => errs.push(String(e.message || e)));
+      win.addEventListener('unhandledrejection', (e) => errs.push(String(e.reason || e)));
+      win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+      win.navigator.clipboard = { writeText: async (t) => { copiedTexts.push(String(t)); } };
+      if (opts.nativePerms) {
+        win.webkit = {
+          messageHandlers: {
+            nativeAction: {
+              postMessage(msg) {
+                setTimeout(() => {
+                  win.__onNativeActionResult({
+                    requestId: msg.requestId,
+                    ok: true,
+                    nativeHost: true,
+                    permissions: opts.nativePerms,
+                  });
+                }, 2);
+              },
+            },
+          },
+        };
+      }
+      win.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.includes('/api/v1/onboarding/state')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              ok: true, completed: false, dismissed: false, current_step: 1, should_auto_show: false,
+              summary: opts.summary,
+            }),
+          };
+        }
+        if (u.includes('/api/v1/connect/agent-memories/discover')) {
+          return { ok: true, status: 200, json: async () => opts.discover };
+        }
+        if (u.includes('/api/v1/connect/agent-memories/import')) {
+          importBodies.push(JSON.parse(String(init.body || '{}')));
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              ok: true,
+              summary: { added: 2, skipped: 0, conflict: 0, failed: 0 },
+              results: [],
+            }),
+          };
+        }
+        if (u.includes('/api/v1/dream/run-now')) {
+          dreamBodies.push(JSON.parse(String(init.body || '{}')));
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (u.includes('/api/v1/dream/config')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, running_now: false, latest_run: { status: 'succeeded', memories_added: 1, decisions_added: 0 } }) };
+        }
+        if (u.includes('/api/memory/atlas')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              memories: [{ id: 'mem_1', kind: 'preference', title: '偏好简洁结论', body: '回复优先直给结论' }],
+              decisions: [],
+            }),
+          };
+        }
+        if (u.includes('/api/agents/status')) {
+          return {
+            ok: true, status: 200,
+            json: async () => ({
+              connected_count: 1,
+              installed_count: (opts.clients || []).filter((c) => c.installed).length,
+              clients: opts.clients || [],
+              tools: [],
+            }),
+          };
+        }
+        if (u.includes('/api/v1/telemetry/status')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, decided: false, configured_enabled: false, env_disabled: false, preview_json: '{}' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}), text: async () => '{}' };
+      };
+    },
+  });
+
+  const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+  await tick(90);
+  const w = dom.window;
+  const obEl = w.document.getElementById('onboardingOverlay');
+  const retBar = w.document.getElementById('obReturnBar');
+
+  await w.openOnboardingOverlay(1);
+  await tick(40);
+
+  const stepTextInputs = {};
+  const stepJargonFound = {};
+  const checkStepClean = (stepNum) => {
+    const inputs = obEl.querySelectorAll('input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), textarea');
+    stepTextInputs[stepNum] = inputs.length;
+    const txt = obEl.textContent || '';
+    stepJargonFound[stepNum] = /20 秒手动写|立刻生成我的首批记忆|本轮提取目标|context-curator\/SKILL\.md|云端轻量档|Skill 护栏/.test(txt);
+  };
+
+  checkStepClean(1);
+
+  // Step 2: 5 permissions + jump-out return bar
+  w.setOnboardingStep(2);
+  await tick(40);
+  checkStepClean(2);
+  const permPills = Array.from(obEl.querySelectorAll('.ob-perm-pill')).map((el) => el.textContent.trim());
+  const permBarText = (obEl.querySelector('.ob-perm-bar') || {}).textContent || '';
+
+  // Jump out from Step 2 -> verify return bar appears and restores Step 2
+  obEl.querySelector('[data-ob-action="jump-tab"][data-tab="knowledge"]').click();
+  await tick(30);
+  const retAfterStep2Visible = !retBar.classList.contains('hidden');
+  const retAfterStep2Text = retBar.textContent || '';
+  retBar.querySelector('[data-ob-return-action="resume"]').click();
+  await tick(40);
+  const resumedStep2 = w.eval('ONBOARDING_STATE.open && ONBOARDING_STATE.step === 2');
+  const retHiddenAfterResume = retBar.classList.contains('hidden');
+
+  // Step 3: all detected clients displayed without slice(0, 4) + open-skills return bar
+  w.setOnboardingStep(3);
+  await tick(50);
+  checkStepClean(3);
+  const step3ClientCardsCount = obEl.querySelectorAll('.ob-ag-card').length;
+  const toggleMoreBtn = obEl.querySelector('[data-ob-action="toggle-all-clients"]');
+  let step3ExpandedCount = step3ClientCardsCount;
+  if (toggleMoreBtn) {
+    toggleMoreBtn.click();
+    await tick(20);
+    step3ExpandedCount = obEl.querySelectorAll('.ob-ag-card').length;
+  }
+  obEl.querySelector('[data-ob-action="open-skills"]').click();
+  await tick(30);
+  const retAfterStep3Visible = !retBar.classList.contains('hidden');
+  const retAfterStep3Text = retBar.textContent || '';
+  retBar.querySelector('[data-ob-return-action="resume"]').click();
+  await tick(40);
+  const resumedStep3 = w.eval('ONBOARDING_STATE.open && ONBOARDING_STATE.step === 3');
+
+  // Step 4: zero-input cold start behavior
+  w.setOnboardingStep(4);
+  await tick(60);
+  checkStepClean(4);
+  const hasImportCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-import"]'));
+  const hasExtractCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-extract"]'));
+  const hasReadyCard = Boolean(obEl.querySelector('[data-testid="onboarding-step4-ready"]'));
+  const hasTestPromptBtn = Boolean(obEl.querySelector('[data-ob-action="copy-test-prompt"]'));
+
+  let previewVisibleAfterImport = false;
+  if (opts.clickImport && hasImportCard) {
+    obEl.querySelector('[data-ob-action="import-agent-memories"]').click();
+    await tick(80);
+    previewVisibleAfterImport = Boolean(obEl.querySelector('[data-testid="onboarding-memory-preview"]'));
+  }
+  if (opts.clickExtract && hasExtractCard) {
+    obEl.querySelector('[data-ob-action="run-first-extract"]').click();
+    await tick(50);
+  }
+  if (opts.clickCopyPrompt && hasTestPromptBtn) {
+    obEl.querySelector('[data-ob-action="copy-test-prompt"]').click();
+    await tick(20);
+  }
+  w.closeOnboardingOverlay(false);
+  dom.window.close();
+
+  return {
+    errs,
+    stepTextInputs,
+    stepJargonFound,
+    permPills,
+    permBarText,
+    retAfterStep2Visible,
+    retAfterStep2Text,
+    resumedStep2,
+    retHiddenAfterResume,
+    step3ClientCardsCount,
+    step3ExpandedCount,
+    retAfterStep3Visible,
+    retAfterStep3Text,
+    resumedStep3,
+    hasImportCard,
+    hasExtractCard,
+    hasReadyCard,
+    hasTestPromptBtn,
+    importBodies,
+    dreamBodies,
+    previewVisibleAfterImport,
+    copiedTexts,
+  };
+}
+
+(async () => {
+  const sixDetectedPlusOne = [
+    { id: 'antigravity', name: 'Antigravity', installed: true, connected: true },
+    { id: 'claude_code', name: 'Claude Code', installed: true, connected: false },
+    { id: 'codex', name: 'Codex', installed: true, connected: false },
+    { id: 'cursor', name: 'Cursor', installed: true, connected: false },
+    { id: 'windsurf', name: 'Windsurf', installed: true, connected: false },
+    { id: 'opencode', name: 'OpenCode', installed: true, connected: false },
+    { id: 'zed', name: 'Zed', installed: false, connected: false },
+  ];
+
+  const importScenario = await runScenario({
+    nativePerms: { calendar: true, reminders: false, accessibility: true, fullDiskAccess: false, screenRecording: false },
+    clients: sixDetectedPlusOne,
+    summary: { active_memories: 0, active_decisions: 0, total_events: 8, ai_chat_events: 8, connected_agents: 1, skills_count: 5 },
+    discover: {
+      ok: true,
+      agents: [{ agent_id: 'claude_code', agent_name: 'Claude Code', source_count: 1, entry_count: 3, new_entry_count: 2 }],
+      sources: [{ source_key: 'agsrc_1', agent_id: 'claude_code', agent_name: 'Claude Code', tier_label: '长期记忆', title: '个人偏好', display_path: '~/.claude/memory/prefs.md', entry_count: 3, new_entry_count: 2 }],
+      totals: { agents_with_memories: 1, sources: 1, entries: 3, new_entries: 2 },
+    },
+    clickImport: true,
+  });
+
+  const extractScenario = await runScenario({
+    clients: sixDetectedPlusOne,
+    summary: { active_memories: 0, active_decisions: 0, total_events: 12, ai_chat_events: 12, connected_agents: 1, skills_count: 5 },
+    discover: { ok: true, agents: [], sources: [], totals: { sources: 0, entries: 0, new_entries: 0 } },
+    clickExtract: true,
+  });
+
+  const blankScenario = await runScenario({
+    clients: sixDetectedPlusOne,
+    summary: { active_memories: 0, active_decisions: 0, total_events: 0, ai_chat_events: 0, connected_agents: 0, skills_count: 5 },
+    discover: { ok: true, agents: [], sources: [], totals: { sources: 0, entries: 0, new_entries: 0 } },
+    clickCopyPrompt: true,
+  });
+
+  console.log(JSON.stringify({ importScenario, extractScenario, blankScenario }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    env = {**os.environ, "NODE_PATH": str(jsdom_dir)}
+    proc = subprocess.run(["node", "-e", script, str(html_path)], capture_output=True, text=True, env=env, timeout=30.0)
+    assert proc.returncode == 0, f"REC-282 JSDOM failed:\n{proc.stdout}\n{proc.stderr}"
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    for name in ("importScenario", "extractScenario", "blankScenario"):
+        sc = out[name]
+        assert sc["errs"] == [], f"{name} runtime errors: {sc['errs']}"
+        assert sc["stepTextInputs"] == {"1": 0, "2": 0, "3": 0, "4": 0}, f"{name} unexpectedly rendered text inputs: {sc['stepTextInputs']}"
+        assert sc["stepJargonFound"] == {"1": False, "2": False, "3": False, "4": False}, f"{name} leaked jargon/legacy form"
+
+    imp = out["importScenario"]
+    # Step 2: all 5 REC-266 permission categories synced
+    assert len(imp["permPills"]) == 5
+    for perm_name in ("日历", "提醒事项", "辅助功能", "完全磁盘访问", "屏幕录制"):
+        assert any(perm_name in p for p in imp["permPills"]), f"Missing Step 2 permission `{perm_name}`"
+    assert "已开启 2 / 5" in imp["permBarText"]
+    # Step 2 & 3 return bars work seamlessly
+    assert imp["retAfterStep2Visible"] is True
+    assert "返回新手引导（第 2 步）" in imp["retAfterStep2Text"]
+    assert imp["resumedStep2"] is True
+    assert imp["retHiddenAfterResume"] is True
+    assert imp["retAfterStep3Visible"] is True
+    assert "返回新手引导（第 3 步）" in imp["retAfterStep3Text"]
+    assert imp["resumedStep3"] is True
+    # Step 3 shows ALL 6 detected clients without slice(0, 4) truncation
+    assert imp["step3ClientCardsCount"] == 6
+    assert imp["step3ExpandedCount"] == 7
+    # Step 4 Priority Path A (REC-265 one-click import) + secondary extract strip
+    assert imp["hasImportCard"] is True
+    assert imp["hasExtractCard"] is True
+    assert imp["hasReadyCard"] is False
+    assert imp["importBodies"] == [{"authorized": True, "source_keys": ["agsrc_1"]}]
+    assert imp["previewVisibleAfterImport"] is True
+
+    # Step 4 Priority Path B (zero-input extraction from local history)
+    ext = out["extractScenario"]
+    assert ext["hasImportCard"] is False
+    assert ext["hasExtractCard"] is True
+    assert ext["hasReadyCard"] is False
+    assert ext["dreamBodies"] == [{"force": True, "dry_run": False, "goal": None}]
+
+    # Step 4 Blank New-Machine Fallback (no form! Ready status card + copyable test prompt)
+    blk = out["blankScenario"]
+    assert blk["hasImportCard"] is False
+    assert blk["hasExtractCard"] is False
+    assert blk["hasReadyCard"] is True
+    assert blk["hasTestPromptBtn"] is True
+    assert len(blk["copiedTexts"]) == 1
+    assert "Raw Memory" in blk["copiedTexts"][0]
+

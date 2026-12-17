@@ -2211,7 +2211,35 @@ def build_channels_and_vault_router(
     ext_pairing_path = vault_dir_path / "extension_pairing.json"
     ext_pair_lock = threading.Lock()
     ext_pair_pending: dict[str, dict[str, Any]] = {}
+    ext_activity: dict[str, Any] = {"last_seen_ms": 0}
+    _EXTENSION_ONLINE_WINDOW_MS = 900_000
     _EXT_ORIGIN_RE = re.compile(r"^(?:chrome-extension://[a-z]{32}|moz-extension://[a-f0-9-]+)$", re.IGNORECASE)
+
+    def _mark_extension_seen() -> None:
+        now_val = now_ms()
+        with ext_pair_lock:
+            ext_activity["last_seen_ms"] = now_val
+
+    def _note_paired_extension_activity(request: Request) -> None:
+        origin_hdr = (request.headers.get("origin") or "").strip()
+        if not origin_hdr or not origin_hdr.lower().startswith(_EXT_ORIGIN_PREFIXES):
+            return
+        pairing = _load_extension_pairing()
+        if pairing.get("paired") and origin_hdr.lower() == str(pairing.get("extension_origin") or "").lower():
+            _mark_extension_seen()
+
+    def _extension_autofill_status() -> dict[str, Any]:
+        pairing = _load_extension_pairing()
+        paired = bool(pairing.get("paired"))
+        now_val = now_ms()
+        with ext_pair_lock:
+            last_seen = int(ext_activity.get("last_seen_ms") or 0)
+        online = bool(paired and last_seen > 0 and (now_val - last_seen) <= _EXTENSION_ONLINE_WINDOW_MS)
+        return {
+            "extension_paired": paired,
+            "extension_online": online,
+            "extension_last_seen_ms": last_seen if paired else 0,
+        }
 
     def _load_extension_pairing() -> dict[str, Any]:
         data, corrupt = read_json_dict_safe(ext_pairing_path)
@@ -2281,6 +2309,7 @@ def build_channels_and_vault_router(
                 status_code=403,
                 detail="Invalid X-RawMemory-Extension-Token header (pairing_required).",
             )
+        _mark_extension_seen()
         return origin_hdr
     broker = VaultApprovalBroker(
         vault,
@@ -3227,7 +3256,8 @@ def build_channels_and_vault_router(
 
     # ---------------- MV3 Browser Extension Direct v2 Bridge (works on :8765 Workbench too!) ----------------
     @router.get("/api/v2/health")
-    def v2_health() -> dict[str, Any]:
+    def v2_health(request: Request) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         host_mode = "app-owned" if os.environ.get("RAW_MEMORY_NATIVE_HOST") == "1" else "standalone"
         return {
             "status": "ok",
@@ -4214,7 +4244,8 @@ def build_channels_and_vault_router(
             pulse_ro_db["cache_data"] = None
 
     @router.post("/api/v2/events/batch", status_code=201)
-    def v2_ingest_batch(body: BatchIngestV2In) -> dict[str, Any]:
+    def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         counts = {"created": 0, "updated": 0, "existing": 0, "deleted_skipped": 0, "links_created": 0}
         touched_episodes: set[str] = set()
         event_ids: list[str] = []
@@ -4281,11 +4312,13 @@ def build_channels_and_vault_router(
 
     @router.get("/api/v2/related")
     def v2_related(
+        request: Request,
         id: str | None = None,
         url: str | None = None,
         text: str | None = None,
         limit: int = 15,
     ) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         return store.related(item_id=id, url=url, text=text, limit=limit, agent=True)
 
     @router.post("/api/v2/browser/active-tab")
@@ -5152,7 +5185,8 @@ def build_channels_and_vault_router(
 
     # ---------------- Browser Channel Controls ----------------
     @router.get("/api/channels/browser/config")
-    def browser_get_config() -> dict[str, Any]:
+    def browser_get_config(request: Request) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         return {
             "config": load_browser_config(browser_cfg_path),
             "ext_dist_path": _discover_extension_dist_path(root),
@@ -6361,6 +6395,7 @@ def build_channels_and_vault_router(
             else {"blind_approval_mode": "natural_language", "trusted_hosts": []}
         )
         pairing = _load_extension_pairing()
+        ext_af = _extension_autofill_status()
         return {
             "initialized": inited,
             "unlocked": _is_vault_unlocked(),
@@ -6372,6 +6407,8 @@ def build_channels_and_vault_router(
             "always_confirm_records": vault.get_always_confirm_record_ids() if inited else [],
             "extension_pairing": {
                 "paired": bool(pairing.get("paired")),
+                "online": bool(ext_af["extension_online"]),
+                "last_seen_ms": int(ext_af["extension_last_seen_ms"]),
                 "extension_origin": pairing.get("extension_origin", ""),
                 "label": pairing.get("label", ""),
                 "paired_at": pairing.get("paired_at", 0),
@@ -6557,6 +6594,8 @@ def build_channels_and_vault_router(
             if matched_origin and raw_tok:
                 got_hash = hashlib.sha256(raw_tok.encode("utf-8")).hexdigest()
                 token_valid = hmac.compare_digest(got_hash, str(pairing["token_sha256"]))
+            if matched_origin and token_valid:
+                _mark_extension_seen()
             return {
                 "paired": bool(pairing.get("paired")),
                 "matched_origin": matched_origin,
@@ -6649,6 +6688,7 @@ def build_channels_and_vault_router(
             ext_origin = str(entry["extension_origin"])
             label = str(entry["label"])
             ext_pair_pending.pop(body.pair_id, None)
+        _mark_extension_seen()
         return {
             "ok": True,
             "status": "paired",
@@ -6661,6 +6701,7 @@ def build_channels_and_vault_router(
     def vault_extension_pair_revoke() -> dict[str, Any]:
         with ext_pair_lock:
             ext_pair_pending.clear()
+            ext_activity["last_seen_ms"] = 0
         with contextlib.suppress(OSError):
             if ext_pairing_path.exists():
                 ext_pairing_path.unlink()
@@ -6950,7 +6991,7 @@ def build_channels_and_vault_router(
                 response=response,
             )
         try:
-            return broker.decide_request(
+            result = broker.decide_request(
                 request_id,
                 approve=body.approve,
                 passphrase=pw,
@@ -6968,6 +7009,24 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        if body.approve:
+            ext_af = _extension_autofill_status()
+            if result.get("grant_id"):
+                auto_dispatch = bool(result.get("auto_dispatch", True))
+                autofill_avail = bool(
+                    ext_af["extension_paired"] and ext_af["extension_online"] and auto_dispatch
+                )
+                result["extension_paired"] = ext_af["extension_paired"]
+                result["extension_online"] = ext_af["extension_online"]
+                result["autofill_available"] = autofill_avail
+                result["needs_manual_copy"] = bool(auto_dispatch and not autofill_avail)
+            else:
+                result["extension_paired"] = ext_af["extension_paired"]
+                result["extension_online"] = ext_af["extension_online"]
+                result["autofill_available"] = False
+                result["needs_manual_copy"] = False
+        return result
 
     @router.post("/api/vault/copy")
     def vault_copy_concealed(body: VaultCopyIn, request: Request) -> dict[str, Any]:
@@ -7018,7 +7077,8 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=502, detail=str(exc)) from None
 
     @router.post("/api/vault/grants/redeem")
-    def vault_redeem_blind_grant(body: VaultGrantRedeemIn) -> dict[str, Any]:
+    def vault_redeem_blind_grant(body: VaultGrantRedeemIn, request: Request) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         try:
             return broker.redeem_blind_grant(
                 body.grant_token,
@@ -7062,7 +7122,8 @@ def build_channels_and_vault_router(
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
     @router.post("/api/vault/grants/receipt")
-    def vault_record_grant_receipt(body: VaultGrantReceiptIn) -> dict[str, Any]:
+    def vault_record_grant_receipt(body: VaultGrantReceiptIn, request: Request) -> dict[str, Any]:
+        _note_paired_extension_activity(request)
         try:
             return broker.record_blind_grant_receipt(
                 body.grant_id,

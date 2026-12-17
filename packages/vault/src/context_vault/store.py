@@ -2741,7 +2741,7 @@ class VaultStore:
             "record_kind": rec_kind,
             "record_label": rec_label,
             "field_key": field_key,
-            "field_label": field_display_label(field_key.split(".", 1)[0]),
+            "field_label": field_display_label(field_key.split(".", 1)[0], record_kind=rec_kind),
             "masked_preview": masked_preview,
             "ttl_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
             "countdown_seconds": round(ttl, 2) if ttl < 1 else int(round(ttl)),
