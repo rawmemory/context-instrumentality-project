@@ -26,6 +26,7 @@ model_policy:
       lightweight: gemini-2.5-flash
     codex:
       lightweight: gpt-5.4-mini
+      effort: low
     agy:
       lightweight: auto
       effort: low

@@ -45,6 +45,7 @@ from .curation_rules import load_knowledge_skill
 from .dream_runner import (
     CLI_RUNNER_ORDER,
     HEADLESS_DREAM_SENTINEL,
+    _analyze_codex_flag_rejection,
     _build_cli_invocation,
     _extended_search_path,
     _is_model_flag_error,
@@ -2253,14 +2254,38 @@ class KnowledgeCardStore:
                     env=env,
                     timeout_seconds=timeout_seconds,
                 )
-                if not timed_out and rc != 0 and (light_model or light_effort) and _is_model_flag_error(stderr_txt, stdout):
-                    argv_fb, stdin_fb = _build_cli_invocation(
-                        kind,
-                        executable=exe_path,
-                        prompt_text=prompt,
-                        mcp_config_path=tmp_path / "unused.json",
-                        timeout_seconds=timeout_seconds,
-                    )
+                if (
+                    not timed_out
+                    and rc != 0
+                    and (light_model or light_effort or kind == "codex")
+                    and _is_model_flag_error(stderr_txt, stdout)
+                ):
+                    if kind == "codex":
+                        fb_model, fb_effort, inc_eff, inc_json = _analyze_codex_flag_rejection(
+                            stderr_txt,
+                            stdout,
+                            current_model=light_model,
+                            current_effort=light_effort,
+                        )
+                        argv_fb, stdin_fb = _build_cli_invocation(
+                            kind,
+                            executable=exe_path,
+                            prompt_text=prompt,
+                            mcp_config_path=tmp_path / "unused.json",
+                            timeout_seconds=timeout_seconds,
+                            model=fb_model or None,
+                            effort=fb_effort or None,
+                            _include_codex_effort=inc_eff,
+                            _include_codex_json=inc_json,
+                        )
+                    else:
+                        argv_fb, stdin_fb = _build_cli_invocation(
+                            kind,
+                            executable=exe_path,
+                            prompt_text=prompt,
+                            mcp_config_path=tmp_path / "unused.json",
+                            timeout_seconds=timeout_seconds,
+                        )
                     rc, stdout, stderr_txt, timed_out = _run_subprocess_with_pgkill(
                         argv_fb,
                         stdin_text=stdin_fb,
