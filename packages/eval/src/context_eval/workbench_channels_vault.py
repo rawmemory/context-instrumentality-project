@@ -833,8 +833,10 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         rows = active_conn.execute(
             """SELECT source,
@@ -856,6 +858,136 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
         if owned_conn:
             active_conn.close()
     return out
+
+
+_WH_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_WH_ASCII_WORD_RE = re.compile(r"[A-Za-z]")
+_WH_DEBUG_KV_RE = re.compile(
+    r"\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|"
+    r"silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_unverified|"
+    r"audio_unverified)\s*=\s*\d+",
+    re.IGNORECASE,
+)
+_WH_ICLOUD_PENDING_CNT_RE = re.compile(r"icloud_(?:pending_download|audio_pending)\s*=\s*(\d+)", re.IGNORECASE)
+
+
+_WH_PERM_WORD_RE = re.compile(r"\b(?:tcc|eperm|eacces)\b", re.IGNORECASE)
+_WH_AUTH_WORD_RE = re.compile(r"\b401\b")
+_WH_NET_WORD_RE = re.compile(r"\b(?:ssl|tls)\b", re.IGNORECASE)
+_WH_ASR_ENGINE_RE = re.compile(r"(?:sensevoice|whisper|\basr\b)", re.IGNORECASE)
+_WH_ASR_UNREADY_RE = re.compile(
+    r"(?:missing|not installed|not ready|not found|unavailable|download)",
+    re.IGNORECASE,
+)
+
+
+def _humanize_warehouse_alert(
+    source: str,
+    raw_label: str,
+    raw_message: str,
+    *,
+    voice_icloud_pending: int = 0,
+) -> tuple[str, str]:
+    """Translate raw English collector/debug logs into concise, natural Chinese guidance (100% platform-neutral)."""
+    msg = (raw_message or "").strip()
+    low = msg.lower()
+    lbl = (raw_label or "").strip() or "同步异常"
+
+    # 1. iCloud audio recordings waiting for local download
+    if (
+        "waiting for icloud" in low
+        or "icloud metadata" in low
+        or "icloud_pending_download" in low
+        or "icloud_audio_pending" in low
+        or (source == "voice" and voice_icloud_pending > 0 and ("icloud" in low or not msg))
+    ):
+        cnt = int(voice_icloud_pending or 0)
+        m_cnt = _WH_ICLOUD_PENDING_CNT_RE.search(msg)
+        if m_cnt:
+            with contextlib.suppress(ValueError):
+                cnt = max(cnt, int(m_cnt.group(1)))
+        if cnt > 0:
+            return "待下载", f"有 {cnt:,} 份待下载的 iCloud 录音清单，打开访达下载后自动同步"
+        return "待下载", "有待下载的 iCloud 录音清单，打开访达下载后自动同步"
+
+    # 2. System permissions (Accessibility / Full Disk Access / Calendar / Reminders / TCC)
+    if "accessibility" in low:
+        return "缺少系统权限", "需要开启系统辅助功能权限，前往授权后即可恢复同步"
+    if ("calendar" in low or "eventkit" in low or "reminders" in low) and (
+        "permission" in low or "denied" in low or "not authorized" in low or "access" in low
+    ):
+        return "缺少系统权限", "缺少系统日历与提醒权限，前往授权后即可自动同步"
+    if (
+        any(
+            k in low
+            for k in (
+                "full disk",
+                "operation not permitted",
+                "permission denied",
+                "not authorized",
+            )
+        )
+        or _WH_PERM_WORD_RE.search(msg)
+    ):
+        return "缺少系统权限", "缺少系统读取权限，点击查看授权引导"
+
+    # 3. Auth / Login / Token expiry
+    if (
+        any(
+            k in low
+            for k in (
+                "auth_required",
+                "unauthorized",
+                "http 401",
+                "status 401",
+                "not logged in",
+                "token expired",
+                "invalid token",
+                "gh auth",
+                "login required",
+                "credential",
+            )
+        )
+        or _WH_AUTH_WORD_RE.search(msg)
+    ):
+        return "需登录授权", "连接授权已失效或未登录，点击重新授权"
+
+    # 4. Timeout / SQLite busy / Network (checked BEFORE ASR/CLI so runtime errors with engine tags are classified accurately)
+    if "timeout" in low or "timed out" in low:
+        return "同步超时", "最近一次同步超时，点击重试或检查来源状态"
+    if "database is locked" in low or ("sqlite" in low and "busy" in low):
+        return "暂时繁忙", "本机数据短暂繁忙，稍后将自动重试同步"
+    if (
+        any(k in low for k in ("connection refused", "econnrefused", "name or service not known"))
+        or _WH_NET_WORD_RE.search(msg)
+    ):
+        return "连接中断", "本地或网络连接中断，请检查服务状态后重试"
+
+    # 5. Missing ASR engine / local CLI binary
+    if source == "voice" and (
+        "existing-transcripts-only" in low
+        or "skipped_no_asr" in low
+        or (_WH_ASR_ENGINE_RE.search(msg) and _WH_ASR_UNREADY_RE.search(msg))
+    ):
+        return "转写待配置", "离线语音转写组件尚未就绪，点击查看配置与下载"
+    if any(k in low for k in ("cli_missing", "command not found", "no such file or directory", "not installed")):
+        return "缺少本地工具", "缺少本地依赖工具或目录配置，点击前往检查"
+
+    # 6. Raw debug counters / stack traces / mostly-English diagnostic strings -> calm Chinese guidance
+    if not msg:
+        return lbl, "最近一次同步未完成，点击查看配置与排查引导"
+    cjk_cnt = len(_WH_CJK_RE.findall(msg))
+    ascii_cnt = len(_WH_ASCII_WORD_RE.findall(msg))
+    has_debug_noise = bool(
+        _WH_DEBUG_KV_RE.search(msg)
+        or "traceback" in low
+        or "exception:" in low
+        or re.search(r"\b(?:error|failed|errno)\b", low)
+    )
+    if has_debug_noise or (cjk_cnt < 3 and ascii_cnt >= 8):
+        return lbl, "最近一次同步出现异常，点击查看配置与排查引导"
+
+    return lbl, msg
 
 
 def _warehouse_metrics_snapshot(
@@ -921,8 +1053,10 @@ def _warehouse_metrics_snapshot(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         # 1. Covering-index aggregation per source (never touches body_text blobs)
         rows = active_conn.execute(
@@ -973,15 +1107,18 @@ def _warehouse_metrics_snapshot(
                 "effective_chars": int(r["effective_chars"] or 0),
             }
 
-        # 2. Fast range scan via idx_raw_active_time_source for 30-day heartbeats, 7-day delta, and 90-day streak
+        # 2. Fast bounded range scan via idx_raw_active_time_source for 30-day heartbeats, 7-day delta, and 90-day streak
+        end_of_today_ms = (
+            int(datetime.combine(today_dt + timedelta(days=1), datetime.min.time()).timestamp() * 1000) - 1
+        )
         day_rows = active_conn.execute(
             """SELECT source,
                       date(t_start / 1000, 'unixepoch', 'localtime') AS day_str,
                       COUNT(*) AS cnt
                FROM raw_events
-               WHERE deleted = 0 AND t_start >= ?
+               WHERE deleted = 0 AND t_start >= ? AND t_start <= ?
                GROUP BY source, day_str""",
-            (cutoff_90_ms,),
+            (cutoff_90_ms, end_of_today_ms),
         ).fetchall()
         active_days_all: set[str] = set()
         week_new = 0
@@ -1043,9 +1180,20 @@ def _warehouse_metrics_snapshot(
         out["streak_days"] = streak
 
         # 3. Distilled active L3 memories count
-        with contextlib.suppress(sqlite3.Error):
-            mrow = active_conn.execute("SELECT COUNT(*) FROM memories WHERE status = 'active'").fetchone()
+        try:
+            mrow = active_conn.execute(
+                """SELECT COUNT(*) FROM memories
+                   WHERE deleted = 0
+                     AND COALESCE(needs_review, 0) = 0
+                     AND COALESCE(decayed, 0) = 0
+                     AND (expires_at IS NULL OR expires_at > ?)""",
+                (now,),
+            ).fetchone()
             out["distilled_memories"] = int(mrow[0] or 0) if mrow else 0
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                mrow = active_conn.execute("SELECT COUNT(*) FROM memories WHERE deleted = 0").fetchone()
+                out["distilled_memories"] = int(mrow[0] or 0) if mrow else 0
 
         # 4. Collector status table (health messages / errors — latest row wins per source & collector)
         with contextlib.suppress(sqlite3.Error):
@@ -1083,16 +1231,21 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         conn_agg: dict[str, list[int]] = {}
+        zero_len_cnt = 0
         for r in active_conn.execute(
             """SELECT kind, connector, COUNT(*) AS cnt, MAX(t_start) AS last_ts,
                       SUM(CASE WHEN kind IN ('page_visit', 'page_read', 'page_pin')
-                                AND MAX(COALESCE(body_char_len, 0), LENGTH(body_text)) >= 300 THEN 1 ELSE 0 END) AS rich_cnt,
+                                AND COALESCE(body_char_len, 0) >= 300 THEN 1 ELSE 0 END) AS rich_cnt,
                       SUM(CASE WHEN kind = 'page_visit'
-                                AND MAX(COALESCE(body_char_len, 0), LENGTH(body_text)) < 300 THEN 1 ELSE 0 END) AS thin_visit_cnt
+                                AND COALESCE(body_char_len, 0) < 300 THEN 1 ELSE 0 END) AS thin_visit_cnt,
+                      SUM(CASE WHEN kind IN ('page_visit', 'page_read', 'page_pin')
+                                AND COALESCE(body_char_len, 0) = 0 THEN 1 ELSE 0 END) AS zero_len_cnt
                FROM raw_events
                WHERE deleted = 0 AND source = 'browser'
                GROUP BY kind, connector"""
@@ -1103,6 +1256,7 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
             out["by_kind"][k] = out["by_kind"].get(k, 0) + c
             out["body_captured_visits"] += int(r["rich_cnt"] or 0)
             out["history_only_visits"] += int(r["thin_visit_cnt"] or 0)
+            zero_len_cnt += int(r["zero_len_cnt"] or 0)
             conn_name = str(r["connector"] or "")
             prev = conn_agg.get(conn_name)
             if prev is None:
@@ -1111,6 +1265,22 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
                 prev[0] += c
                 if ts > prev[1]:
                     prev[1] = ts
+        if zero_len_cnt > 0:
+            with contextlib.suppress(sqlite3.Error):
+                fix_row = active_conn.execute(
+                    """SELECT COUNT(*) AS rich_fix,
+                              SUM(CASE WHEN kind = 'page_visit' THEN 1 ELSE 0 END) AS visit_fix
+                       FROM raw_events
+                       WHERE deleted = 0 AND source = 'browser'
+                         AND kind IN ('page_visit', 'page_read', 'page_pin')
+                         AND COALESCE(body_char_len, 0) = 0
+                         AND LENGTH(body_text) >= 300"""
+                ).fetchone()
+                if fix_row:
+                    out["body_captured_visits"] += int(fix_row["rich_fix"] or 0)
+                    out["history_only_visits"] = max(
+                        0, out["history_only_visits"] - int(fix_row["visit_fix"] or 0)
+                    )
         for conn_name, (cnt_val, last_ts) in sorted(
             conn_agg.items(), key=lambda kv: (-kv[1][0], kv[0])
         ):
@@ -1269,8 +1439,10 @@ def _get_connector_feed_rows(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
 
     try:
         gen_before = _CONNECTOR_FEEDS_BUILD_GEN
@@ -1575,8 +1747,10 @@ def _get_ai_chat_index(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
 
     try:
         gen_before = _AI_CHAT_BUILD_GEN
@@ -1866,8 +2040,10 @@ def _get_im_sessions_by_key(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         where_src = (
             "AND source = ?"
@@ -2348,9 +2524,11 @@ def build_channels_and_vault_router(
             f"ON raw_events(t_start DESC, kind) WHERE deleted = 0 AND kind IN {_CONNECTOR_FEED_KINDS_SQL}"
         )
         idx_conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown "
-            "ON raw_events(source, kind, connector, t_start) WHERE deleted = 0 AND source = 'browser'"
+            "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown_cov "
+            "ON raw_events(source, kind, connector, t_start, body_char_len) "
+            "WHERE deleted = 0 AND source = 'browser'"
         )
+        idx_conn.execute("DROP INDEX IF EXISTS idx_raw_active_browser_breakdown")
     _schedule_background_cache_warmup(root, allowlist_path)
 
     # In-memory-only unlock state; NEVER persisted to disk.
@@ -2406,6 +2584,29 @@ def build_channels_and_vault_router(
         "im_by_key_sig": None,
         "im_by_key": None,
         "recomputing": False,
+    }
+    warehouse_ro_db: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "conn": None,
+        "inode": None,
+        "cache_key": None,
+        "cache_data": None,
+    }
+    warehouse_cache: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "stop_event": threading.Event(),
+        "sig": None,
+        "payload": None,
+        "status_payload": None,
+        "built_at": 0.0,
+        "last_bg_at": 0.0,
+        "gen": 0,
+        "config_dirty": False,
+        "refreshing": False,
+        "bg_thread": None,
+        "warmup_thread": None,
+        "fresh_ttl_s": 60.0,
+        "bg_cooldown_s": 1.5,
     }
     health_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
@@ -2502,10 +2703,25 @@ def build_channels_and_vault_router(
             mem_dir_sig = 0
         return (pdir_sig, st_sig, tuple(manifest_sigs), mem_md_sig, mem_dir_sig)
 
+    def _invalidate_warehouse_cache(*, hard: bool = False) -> None:
+        """Invalidate warehouse cache.
+
+        `hard=True` (explicit user config/plugin/allowlist change) forces synchronous recompute on the next read.
+        `hard=False` (background collector event write) keeps the cached payload warm for <20ms SWR while
+        marking the DB signature stale so the next read triggers a single-flight background refresh.
+        """
+        with warehouse_cache["lock"]:
+            warehouse_cache["sig"] = None
+            if hard:
+                warehouse_cache["gen"] = int(warehouse_cache["gen"]) + 1
+                warehouse_cache["config_dirty"] = True
+                warehouse_cache["last_bg_at"] = 0.0
+
     def _invalidate_plugin_caches(*, invalidate_procs: bool = False) -> None:
         with plugin_meta_cache["lock"]:
             plugin_meta_cache["key"] = None
         _invalidate_context_health_cache()
+        _invalidate_warehouse_cache(hard=True)
         if invalidate_procs:
             _invalidate_proc_topo_cache()
 
@@ -2524,6 +2740,7 @@ def build_channels_and_vault_router(
         if not keys or "ai_chat" in keys:
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
         _invalidate_context_health_cache()
+        _invalidate_warehouse_cache(hard=True)
 
     def _get_ro_conn_locked(
         ro_slot: dict[str, Any],
@@ -4253,6 +4470,7 @@ def build_channels_and_vault_router(
         with pulse_ro_db["lock"]:
             pulse_ro_db["cache_key"] = None
             pulse_ro_db["cache_data"] = None
+        _invalidate_warehouse_cache(hard=False)
 
     @router.post("/api/v2/events/batch", status_code=201)
     def v2_ingest_batch(body: BatchIngestV2In, request: Request) -> dict[str, Any]:
@@ -4662,27 +4880,59 @@ def build_channels_and_vault_router(
             "im_sessions": im_sessions,
         }
 
-    warehouse_cache: dict[str, Any] = {"sig": None, "data": None}
-    warehouse_lock = threading.Lock()
+    def _probe_warehouse_db_sig(db_path: Path) -> tuple[int, int, int] | None:
+        """Sub-millisecond DB signature check on a dedicated RO connection (zero contention with channels_ro_db)."""
+        with warehouse_ro_db["lock"]:
+            _, db_sig = _get_ro_conn_locked(warehouse_ro_db, db_path)
+            return db_sig
 
-    @router.get("/api/channels/warehouse-summary")
-    def channels_warehouse_summary(refresh: bool = False) -> dict[str, Any]:
-        """Return Context Warehouse summary: 2-ring Sunburst (total vs effective context) + 30-day heartbeats."""
+    def _compute_warehouse_bundle(
+        *,
+        refresh: bool,
+        dedicated_conn: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], tuple[int, int, int] | None, str]:
+        """Compute assembled Context Warehouse summary + paired channels_status snapshot in one pass."""
         db_path = root / "hub.sqlite3"
         status_payload = channels_status(refresh=refresh)
-        now_ms = int(time.time() * 1000)
-        today_str = datetime.fromtimestamp(now_ms / 1000.0).date().isoformat()
-        time_bucket = (today_str, now_ms // 60_000)
+        now_ms_val = int(time.time() * 1000)
+        today_str = datetime.fromtimestamp(now_ms_val / 1000.0).date().isoformat()
 
         snap: dict[str, Any] | None = None
-        with channels_ro_db["lock"]:
-            conn, db_sig = _get_ro_conn_locked(channels_ro_db, db_path)
-            if conn is not None and db_sig is not None:
-                cache_key = (db_sig, time_bucket)
-                with warehouse_lock:
-                    if not refresh and warehouse_cache["sig"] == cache_key and warehouse_cache["data"] is not None:
-                        snap = warehouse_cache["data"]
-                if snap is None:
+        snap_sig: tuple[int, int, int] | None = None
+        if dedicated_conn:
+            if db_path.is_file():
+                # Capture signature from the persistent warehouse_ro_db handle BEFORE starting the
+                # ephemeral read transaction so PRAGMA data_version compares identically on subsequent reads
+                # (PRAGMA data_version is connection-local in SQLite).
+                snap_sig = _probe_warehouse_db_sig(db_path)
+                ephemeral_conn: sqlite3.Connection | None = None
+                try:
+                    ephemeral_conn = sqlite3.connect(
+                        f"file:{db_path}?mode=ro",
+                        uri=True,
+                        check_same_thread=False,
+                        isolation_level=None,
+                        timeout=2.0,
+                    )
+                    ephemeral_conn.row_factory = sqlite3.Row
+                    ephemeral_conn.execute("PRAGMA query_only = ON")
+                    ephemeral_conn.execute("PRAGMA busy_timeout = 2000")
+                    ephemeral_conn.execute("BEGIN")
+                    try:
+                        snap = _warehouse_metrics_snapshot(db_path, conn=ephemeral_conn, now_ms=now_ms_val)
+                    finally:
+                        with contextlib.suppress(sqlite3.Error):
+                            ephemeral_conn.execute("COMMIT")
+                except (OSError, sqlite3.Error):
+                    snap = None
+                finally:
+                    if ephemeral_conn is not None:
+                        with contextlib.suppress(Exception):
+                            ephemeral_conn.close()
+        else:
+            with warehouse_ro_db["lock"]:
+                conn, db_sig = _get_ro_conn_locked(warehouse_ro_db, db_path)
+                if conn is not None and db_sig is not None:
                     snap_sig = db_sig
                     in_tx = False
                     try:
@@ -4691,16 +4941,16 @@ def build_channels_and_vault_router(
                         dv_row = conn.execute("PRAGMA data_version").fetchone()
                         if dv_row:
                             snap_sig = (db_sig[0], db_sig[1], int(dv_row[0]))
-                        snap = _warehouse_metrics_snapshot(db_path, conn=conn, now_ms=now_ms)
+                        snap = _warehouse_metrics_snapshot(db_path, conn=conn, now_ms=now_ms_val)
                     finally:
                         if in_tx:
                             with contextlib.suppress(sqlite3.Error):
                                 conn.execute("COMMIT")
-                    with warehouse_lock:
-                        warehouse_cache["sig"] = (snap_sig, time_bucket)
-                        warehouse_cache["data"] = snap
         if snap is None:
-            snap = _warehouse_metrics_snapshot(db_path, now_ms=now_ms)
+            try:
+                snap = _warehouse_metrics_snapshot(db_path, now_ms=now_ms_val)
+            except (OSError, sqlite3.Error):
+                snap = {}
 
         by_src = snap.get("by_source") or {}
         daily_by_src = snap.get("daily_by_source") or {}
@@ -4824,29 +5074,50 @@ def build_channels_and_vault_router(
             health_state = "ok"
             health_label = "已就绪"
             health_message = ""
+            health_display_message = ""
             if not enabled:
                 health_state = "paused"
                 health_label = "已暂停"
             elif c_status in ("error", "failed", "degraded"):
                 health_state = "warn"
-                health_label = "同步异常"
                 health_message = c_msg or "最近一次同步出现异常，可前往配置排查"
+                health_label, health_display_message = _humanize_warehouse_alert(
+                    src,
+                    "同步异常",
+                    health_message,
+                    voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
+                )
             elif last_run_failed and last_run is not None:
                 lr_status = str(last_run.get("status") or "").strip().lower()
                 lr_notes = [str(x).strip() for x in (last_run.get("notes") or []) if str(x).strip()]
                 health_state = "warn"
-                health_label = plugin_run_status_labels.get(lr_status, "同步异常")
+                raw_lbl = plugin_run_status_labels.get(lr_status, "同步异常")
                 health_message = lr_notes[0] if lr_notes else "最近一次连接器同步未完成，点击配置排查"
+                health_label, health_display_message = _humanize_warehouse_alert(
+                    src,
+                    raw_lbl,
+                    health_message,
+                    voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
+                )
             elif src == "voice" and voice_icloud_pending > 0:
                 health_state = "warn"
-                health_label = "待下载"
-                health_message = f"iCloud 有 {voice_icloud_pending:,} 份录音待下载，点击配置查看引导"
+                health_label, health_display_message = _humanize_warehouse_alert(
+                    src,
+                    "待下载",
+                    "",
+                    voice_icloud_pending=voice_icloud_pending,
+                )
+                health_message = health_display_message
             else:
                 # Use collector/plugin updated_at when event timestamps are future-dated (e.g. calendar events)
                 fallback_ts = max(c_updated, last_run_at)
-                ref_ts = fallback_ts if (last_t > now_ms and fallback_ts > 0) else (last_t if 0 < last_t <= now_ms else fallback_ts)
+                ref_ts = (
+                    fallback_ts
+                    if (last_t > now_ms_val and fallback_ts > 0)
+                    else (last_t if 0 < last_t <= now_ms_val else fallback_ts)
+                )
                 if ref_ts > 0:
-                    age_min = max(0, int((now_ms - ref_ts) / 60000))
+                    age_min = max(0, int((now_ms_val - ref_ts) / 60000))
                     if age_min <= 15:
                         health_state = "live"
                         health_label = "实时"
@@ -4919,6 +5190,7 @@ def build_channels_and_vault_router(
                     "health_state": health_state,
                     "health_label": health_label,
                     "health_message": health_message,
+                    "health_display_message": health_display_message,
                     "active_days_30": sum(1 for d in days_30 if d["count"] > 0),
                     "days_30": days_30,
                     "heartbeats": {
@@ -4958,7 +5230,7 @@ def build_channels_and_vault_router(
         else:
             recommended_window = "24h"
 
-        return {
+        summary = {
             "total_events": total_events,
             "effective_events": effective_events,
             "effective_rate": overall_rate,
@@ -4972,6 +5244,184 @@ def build_channels_and_vault_router(
             "recommended_window": recommended_window,
             "sources": sources_out,
         }
+        return summary, status_payload, snap_sig, today_str
+
+    def _spawn_warehouse_bg_refresh(start_gen: int) -> None:
+        """Single-flight background SWR refresh worker. Caller MUST hold warehouse_cache['lock']."""
+        if warehouse_cache["refreshing"] or warehouse_cache["stop_event"].is_set():
+            return
+        warehouse_cache["refreshing"] = True
+        warehouse_cache["last_bg_at"] = time.monotonic()
+
+        def _bg_worker() -> None:
+            try:
+                if warehouse_cache["stop_event"].is_set() or not (root / "hub.sqlite3").is_file():
+                    return
+                fresh_summary, fresh_status, snap_sig, built_today = _compute_warehouse_bundle(
+                    refresh=False,
+                    dedicated_conn=True,
+                )
+                if warehouse_cache["stop_event"].is_set():
+                    return
+                with warehouse_cache["lock"]:
+                    if int(warehouse_cache["gen"]) == start_gen:
+                        warehouse_cache["sig"] = (snap_sig, built_today)
+                        warehouse_cache["payload"] = fresh_summary
+                        warehouse_cache["status_payload"] = fresh_status
+                        warehouse_cache["built_at"] = time.monotonic()
+                        warehouse_cache["config_dirty"] = False
+            except Exception:
+                pass
+            finally:
+                with warehouse_cache["lock"]:
+                    warehouse_cache["refreshing"] = False
+                    if warehouse_cache["bg_thread"] is threading.current_thread():
+                        warehouse_cache["bg_thread"] = None
+
+        t = threading.Thread(target=_bg_worker, name="warehouse-swr-refresh", daemon=True)
+        warehouse_cache["bg_thread"] = t
+        t.start()
+
+    def _schedule_warehouse_warmup(*, delay_sec: float = 0.9) -> None:
+        """Low-priority background cache warmup after Workbench startup readiness (non-blocking, shutdown-safe)."""
+        if os.environ.get("RAW_MEMORY_DISABLE_WARMUP") == "1":
+            return
+        with warehouse_cache["lock"]:
+            if warehouse_cache["stop_event"].is_set() or warehouse_cache["warmup_thread"] is not None:
+                return
+
+            def _warmup_worker() -> None:
+                try:
+                    if delay_sec > 0 and warehouse_cache["stop_event"].wait(timeout=delay_sec):
+                        return
+                    if warehouse_cache["stop_event"].is_set() or not (root / "hub.sqlite3").is_file():
+                        return
+                    with warehouse_cache["lock"]:
+                        if warehouse_cache["payload"] is not None or warehouse_cache["refreshing"]:
+                            return
+                        start_gen = int(warehouse_cache["gen"])
+                        warehouse_cache["refreshing"] = True
+                    try:
+                        fresh_summary, fresh_status, snap_sig, built_today = _compute_warehouse_bundle(
+                            refresh=False,
+                            dedicated_conn=True,
+                        )
+                        if not warehouse_cache["stop_event"].is_set():
+                            with warehouse_cache["lock"]:
+                                if int(warehouse_cache["gen"]) == start_gen:
+                                    warehouse_cache["sig"] = (snap_sig, built_today)
+                                    warehouse_cache["payload"] = fresh_summary
+                                    warehouse_cache["status_payload"] = fresh_status
+                                    warehouse_cache["built_at"] = time.monotonic()
+                                    warehouse_cache["config_dirty"] = False
+                    finally:
+                        with warehouse_cache["lock"]:
+                            warehouse_cache["refreshing"] = False
+                except Exception:
+                    pass
+                finally:
+                    with warehouse_cache["lock"]:
+                        if warehouse_cache["warmup_thread"] is threading.current_thread():
+                            warehouse_cache["warmup_thread"] = None
+
+            wt = threading.Thread(target=_warmup_worker, name="warehouse-startup-warmup", daemon=True)
+            warehouse_cache["warmup_thread"] = wt
+            wt.start()
+
+    def _shutdown_background_tasks(*, timeout: float = 2.0) -> None:
+        """Cleanly cancel warmup/SWR workers and release persistent read-only SQLite handles."""
+        warehouse_cache["stop_event"].set()
+        with warehouse_cache["lock"]:
+            threads = [
+                t
+                for t in (warehouse_cache["bg_thread"], warehouse_cache["warmup_thread"])
+                if isinstance(t, threading.Thread) and t.is_alive()
+            ]
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        for t in threads:
+            rem = deadline - time.monotonic()
+            if rem > 0:
+                t.join(timeout=rem)
+        for ro_slot in (warehouse_ro_db, channels_ro_db, pulse_ro_db, health_ro_db):
+            with ro_slot["lock"]:
+                conn_ref = ro_slot.get("conn")
+                if conn_ref is not None:
+                    with contextlib.suppress(Exception):
+                        conn_ref.close()
+                    ro_slot["conn"] = None
+                    ro_slot["inode"] = None
+
+    @router.get("/api/channels/warehouse-summary")
+    def channels_warehouse_summary(
+        refresh: bool = False,
+        include_channels: bool = True,
+    ) -> dict[str, Any]:
+        """Return Context Warehouse summary with covering-index aggregation, SWR single-flight refresh, and embedded channels status."""
+        db_path = root / "hub.sqlite3"
+        now_mono = time.monotonic()
+        today_str = datetime.fromtimestamp(time.time()).date().isoformat()
+
+        if not refresh:
+            cur_db_sig = _probe_warehouse_db_sig(db_path)
+            cur_sig = (cur_db_sig, today_str)
+            with warehouse_cache["lock"]:
+                cached_payload = warehouse_cache["payload"]
+                cached_status = warehouse_cache["status_payload"]
+                config_dirty = bool(warehouse_cache["config_dirty"])
+                age = now_mono - float(warehouse_cache["built_at"])
+                fresh_ttl = float(warehouse_cache["fresh_ttl_s"])
+                if cached_payload is not None and not config_dirty:
+                    if warehouse_cache["sig"] == cur_sig and age < fresh_ttl:
+                        resp_fresh = {
+                            **cached_payload,
+                            "cache_state": "fresh",
+                            "revalidating": False,
+                        }
+                        if include_channels and cached_status is not None:
+                            resp_fresh["channels_status"] = cached_status
+                        return resp_fresh
+                    # Stale-While-Revalidate: serve cached snapshot in <20ms and refresh asynchronously single-flight
+                    bg_cooldown = float(warehouse_cache["bg_cooldown_s"])
+                    can_kick = (
+                        not warehouse_cache["refreshing"]
+                        and not warehouse_cache["stop_event"].is_set()
+                        and (now_mono - float(warehouse_cache["last_bg_at"])) >= bg_cooldown
+                    )
+                    if can_kick:
+                        _spawn_warehouse_bg_refresh(int(warehouse_cache["gen"]))
+                    reval_active = bool(warehouse_cache["refreshing"])
+                    resp_stale = {
+                        **cached_payload,
+                        "cache_state": "stale",
+                        "revalidating": reval_active,
+                    }
+                    if include_channels and cached_status is not None:
+                        resp_stale["channels_status"] = cached_status
+                    return resp_stale
+
+        with warehouse_cache["lock"]:
+            if refresh:
+                warehouse_cache["gen"] = int(warehouse_cache["gen"]) + 1
+            start_gen = int(warehouse_cache["gen"])
+        summary, status_payload, snap_sig, built_today = _compute_warehouse_bundle(
+            refresh=refresh,
+            dedicated_conn=False,
+        )
+        with warehouse_cache["lock"]:
+            if int(warehouse_cache["gen"]) == start_gen:
+                warehouse_cache["sig"] = (snap_sig, built_today)
+                warehouse_cache["payload"] = summary
+                warehouse_cache["status_payload"] = status_payload
+                warehouse_cache["built_at"] = time.monotonic()
+                warehouse_cache["config_dirty"] = False
+        resp = {
+            **summary,
+            "cache_state": "fresh",
+            "revalidating": False,
+        }
+        if include_channels:
+            resp["channels_status"] = status_payload
+        return resp
 
     @router.post("/api/channels/sync")
     def channels_sync(body: SyncChannelIn) -> dict[str, Any]:
@@ -10648,4 +11098,7 @@ def build_channels_and_vault_router(
 
     router.vault_store = vault  # type: ignore[attr-defined]
     router.vault_broker = broker  # type: ignore[attr-defined]
+    router.warehouse_cache = warehouse_cache  # type: ignore[attr-defined]
+    router.schedule_warehouse_warmup = _schedule_warehouse_warmup  # type: ignore[attr-defined]
+    router.shutdown_background_tasks = _shutdown_background_tasks  # type: ignore[attr-defined]
     return router
