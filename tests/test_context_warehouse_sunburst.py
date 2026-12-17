@@ -480,16 +480,18 @@ const dom = new JSDOM(data.html, {
     assert out["debugStageCleared"] is True
 
 
-def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path) -> None:
+def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path, monkeypatch) -> None:
     """REC-290: Verify covering indexes (zero full scans), <50ms hot & SWR latency, embedded channels_status, and safe warmup/shutdown."""
     from context_hub.models import MemoryCurationIn
+
+    monkeypatch.delenv("RAW_MEMORY_DISABLE_WARMUP", raising=False)
 
     store = HubStore(tmp_path)
     app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
     now_ms = int(time.time() * 1000)
     day_ms = 86_400_000
 
-    # Seed one real event + 1 active L3 memory so distilled_memories > 0 is verified too
+    # Seed one real event + 1 active L3 memory + 2 excluded memories (needs_review=1, decayed=1)
     ev_seed = store.ingest_event(
         _make_event(
             source="ai_chat",
@@ -509,6 +511,33 @@ def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path
         author="owner",
         allow_local_only=True,
     )
+    mem_rev = store.save_manual_memory(
+        MemoryCurationIn(
+            kind="fact",
+            title="Pending review memory",
+            body="Should not inflate distilled_memories while needs_review=1.",
+            scope="global",
+            evidence_ids=[ev_seed["event"]["id"]],
+        ),
+        author="owner",
+        allow_local_only=True,
+    )
+    mem_dec = store.save_manual_memory(
+        MemoryCurationIn(
+            kind="fact",
+            title="Decayed memory",
+            body="Should not inflate distilled_memories when decayed=1.",
+            scope="global",
+            evidence_ids=[ev_seed["event"]["id"]],
+        ),
+        author="owner",
+        allow_local_only=True,
+    )
+    conn_m = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+    conn_m.execute("UPDATE memories SET needs_review = 1 WHERE id = ?", (mem_rev["id"],))
+    conn_m.execute("UPDATE memories SET decayed = 1 WHERE id = ?", (mem_dec["id"],))
+    conn_m.commit()
+    conn_m.close()
 
     # Bulk-insert 4,000 realistic rows with multi-KB body_text directly into SQLite (no ANALYZE)
     conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
@@ -709,20 +738,210 @@ def test_rec290_warehouse_covering_indexes_swr_latency_and_warmup(tmp_path: Path
     # 5. Startup warmup hook populates cache asynchronously and shutdown joins cleanly with zero dangling threads
     app_warm = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
     cv_router = app_warm.state.ch_vault_router
-    cv_router.schedule_warehouse_warmup(delay_sec=0.0)
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+    try:
+        cv_router.schedule_warehouse_warmup(delay_sec=0.0)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with cv_router.warehouse_cache["lock"]:
+                if cv_router.warehouse_cache["payload"] is not None:
+                    break
+            time.sleep(0.05)
         with cv_router.warehouse_cache["lock"]:
-            if cv_router.warehouse_cache["payload"] is not None:
-                break
-        time.sleep(0.05)
-    with cv_router.warehouse_cache["lock"]:
-        assert cv_router.warehouse_cache["payload"] is not None
-        assert cv_router.warehouse_cache["payload"]["total_events"] == 4002
-    cv_router.shutdown_background_tasks(timeout=2.0)
+            assert cv_router.warehouse_cache["payload"] is not None
+            assert cv_router.warehouse_cache["payload"]["total_events"] == 4002
+    finally:
+        cv_router.shutdown_background_tasks(timeout=2.0)
     with cv_router.warehouse_cache["lock"]:
         assert cv_router.warehouse_cache["bg_thread"] is None
         assert cv_router.warehouse_cache["warmup_thread"] is None
+
+
+def test_rec290_h1_concurrent_refresh_and_hard_invalidation_race(tmp_path: Path, monkeypatch) -> None:
+    """H1 regression: concurrent refresh=true must not clobber newer hard invalidations, and older SWR bg workers must not clobber refresh=true."""
+    import threading
+
+    import context_eval.workbench_channels_vault as wcv
+
+    store = HubStore(tmp_path)
+    now_ms = int(time.time() * 1000)
+    store.ingest_event(
+        _make_event(
+            source="ai_chat",
+            source_id="h1-init",
+            text="Initial event for H1 concurrency race regression test.",
+            t_start=now_ms - 60_000,
+        )
+    )
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    orig_snap = wcv._warehouse_metrics_snapshot
+
+    with TestClient(app) as client:
+        # Warm cache
+        p0 = client.get("/api/channels/warehouse-summary").json()
+        assert p0["total_events"] == 1
+
+        # Case A: refresh=true paused mid-compute while hard invalidation toggles dev.github -> False
+        entered_refresh = threading.Event()
+        release_refresh = threading.Event()
+        pause_once = {"armed": True}
+
+        def _hook_case_a(*args, **kwargs):
+            res = orig_snap(*args, **kwargs)
+            if pause_once["armed"]:
+                pause_once["armed"] = False
+                entered_refresh.set()
+                release_refresh.wait(timeout=3.0)
+            return res
+
+        monkeypatch.setattr(wcv, "_warehouse_metrics_snapshot", _hook_case_a)
+        holder: dict[str, object] = {}
+
+        def _run_refresh() -> None:
+            holder["resp"] = client.get("/api/channels/warehouse-summary?refresh=true").json()
+
+        t_ref = threading.Thread(target=_run_refresh)
+        t_ref.start()
+        assert entered_refresh.wait(timeout=3.0)
+        # Hard invalidation occurs while refresh=true is still computing with stale enabled=True
+        r_mut = client.post("/api/channels/builtin-modules", json={"source": "dev.github", "enabled": False})
+        assert r_mut.status_code == 200
+        release_refresh.set()
+        t_ref.join(timeout=3.0)
+
+        # Next normal read MUST NOT see stale enabled=True cached by the older refresh=true
+        p_next = client.get("/api/channels/warehouse-summary").json()
+        gh_next = next(s for s in p_next["sources"] if s["source"] == "dev.github")
+        assert gh_next["enabled"] is False
+        assert gh_next["health_state"] == "paused"
+
+        # Case B: older SWR bg worker paused while newer refresh=true bumps gen and commits fresh count
+        entered_bg = threading.Event()
+        release_bg = threading.Event()
+
+        def _hook_case_b(*args, **kwargs):
+            res = orig_snap(*args, **kwargs)
+            if threading.current_thread().name == "warehouse-swr-refresh":
+                entered_bg.set()
+                release_bg.wait(timeout=3.0)
+            return res
+
+        monkeypatch.setattr(wcv, "_warehouse_metrics_snapshot", _hook_case_b)
+        # Re-enable dev.github and reset cooldown so SWR kicks immediately
+        assert client.post("/api/channels/builtin-modules", json={"source": "dev.github", "enabled": True}).status_code == 200
+        assert client.get("/api/channels/warehouse-summary").json()["total_events"] == 1
+        with app.state.ch_vault_router.warehouse_cache["lock"]:
+            app.state.ch_vault_router.warehouse_cache["last_bg_at"] = 0.0
+
+        # External write #1 -> triggers SWR bg worker (which snapshots total_events == 2 and pauses)
+        conn1 = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+        conn1.execute(
+            """INSERT INTO raw_events
+               (id, source, connector, source_id, kind, t_start, t_end, t_observed,
+                actor, project, privacy_tier, title, body_text, body_char_len,
+                event_json, deleted, revision, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("ev_h1_bg1", "ai_chat", "ai_chat", "h1-bg1", "note", now_ms, now_ms, now_ms,
+             "user", "", "shareable", "bg1", "Substantive event one for SWR race guard.", 41,
+             "{}", 0, 1, now_ms, now_ms),
+        )
+        conn1.commit()
+        conn1.close()
+
+        r_stale = client.get("/api/channels/warehouse-summary").json()
+        assert r_stale["cache_state"] == "stale" and r_stale["revalidating"] is True
+        assert entered_bg.wait(timeout=3.0)
+
+        # External write #2 + foreground refresh=true -> bumps gen and commits total_events == 3
+        conn2 = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+        conn2.execute(
+            """INSERT INTO raw_events
+               (id, source, connector, source_id, kind, t_start, t_end, t_observed,
+                actor, project, privacy_tier, title, body_text, body_char_len,
+                event_json, deleted, revision, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("ev_h1_fg2", "ai_chat", "ai_chat", "h1-fg2", "note", now_ms, now_ms, now_ms,
+             "user", "", "shareable", "fg2", "Substantive event two for refresh precedence.", 45,
+             "{}", 0, 1, now_ms, now_ms),
+        )
+        conn2.commit()
+        conn2.close()
+
+        r_fg = client.get("/api/channels/warehouse-summary?refresh=true").json()
+        assert r_fg["total_events"] == 3
+
+        # Release older SWR bg worker (which computed total_events == 2); it MUST NOT clobber 3
+        release_bg.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with app.state.ch_vault_router.warehouse_cache["lock"]:
+                if not app.state.ch_vault_router.warehouse_cache["refreshing"]:
+                    break
+            time.sleep(0.02)
+
+        r_final = client.get("/api/channels/warehouse-summary").json()
+        assert r_final["total_events"] == 3
+
+
+def test_rec290_h2_browser_breakdown_cov_index_and_legacy_zero_len(tmp_path: Path) -> None:
+    """H2 regression: superseded idx_raw_active_browser_breakdown is dropped and _browser_breakdown uses cov index including zero_len fallback."""
+    import context_eval.workbench_channels_vault as wcv
+
+    HubStore(tmp_path)
+    # Simulate an existing DB that still has the old narrow prefix index
+    conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown "
+        "ON raw_events(source, kind, connector, t_start) WHERE deleted = 0 AND source = 'browser'"
+    )
+    conn.commit()
+    conn.close()
+
+    # Initializing HubStore / Workbench drops the superseded narrow index and retains only _cov
+    HubStore(tmp_path)
+    create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+
+    now_ms = int(time.time() * 1000)
+    conn = sqlite3.connect(str(tmp_path / "hub.sqlite3"))
+    idx_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+    assert "idx_raw_active_browser_breakdown_cov" in idx_names
+    assert "idx_raw_active_browser_breakdown" not in idx_names
+
+    # Seed 1 modern rich visit, 1 thin history visit, and 1 legacy row with body_char_len=0 & 450-char body_text
+    conn.executemany(
+        """INSERT INTO raw_events
+           (id, source, connector, source_id, kind, t_start, t_end, t_observed,
+            actor, project, privacy_tier, title, body_text, body_char_len,
+            event_json, deleted, revision, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [
+            ("br_rich", "browser", "browser-mv3", "u1", "page_visit", now_ms - 3000, now_ms - 3000, now_ms - 3000,
+             "user", "", "shareable", "Rich", "R" * 500, 500, "{}", 0, 1, now_ms - 3000, now_ms - 3000),
+            ("br_thin", "browser", "browser-history", "u2", "page_visit", now_ms - 2000, now_ms - 2000, now_ms - 2000,
+             "user", "", "shareable", "Thin", "short history url", 17, "{}", 0, 1, now_ms - 2000, now_ms - 2000),
+            ("br_legacy_zero", "browser", "browser-mv3", "u3", "page_visit", now_ms - 1000, now_ms - 1000, now_ms - 1000,
+             "user", "", "shareable", "Legacy", "L" * 450, 0, "{}", 0, 1, now_ms - 1000, now_ms - 1000),
+        ],
+    )
+    conn.commit()
+    fb_plan = " ".join(
+        str(r[3])
+        for r in conn.execute(
+            """EXPLAIN QUERY PLAN
+               SELECT COUNT(*), SUM(CASE WHEN kind = 'page_visit' THEN 1 ELSE 0 END)
+               FROM raw_events
+               WHERE deleted = 0 AND source = 'browser'
+                 AND kind IN ('page_visit', 'page_read', 'page_pin')
+                 AND COALESCE(body_char_len, 0) = 0
+                 AND LENGTH(body_text) >= 300"""
+        ).fetchall()
+    )
+    conn.close()
+    assert "idx_raw_active_browser_breakdown_cov" in fb_plan, fb_plan
+
+    bk = wcv._browser_breakdown(tmp_path / "hub.sqlite3")
+    assert bk["body_captured_visits"] == 2
+    assert bk["history_only_visits"] == 1
+    assert bk["mv3_connected"] is True
 
 
 def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Path) -> None:
@@ -758,6 +977,42 @@ def test_rec291_warehouse_chinese_alert_sanitization_and_neutrality(tmp_path: Pa
 
     lbl_tb, msg_tb = _humanize_warehouse_alert("browser", "同步异常", "Traceback (most recent call last): ValueError: bad row")
     assert "Traceback" not in msg_tb and "ValueError" not in msg_tb and "异常" in msg_tb
+
+    # H3 regressions: normal sensevoice engine tag with runtime error MUST NOT trigger "转写待配置"
+    lbl_sv_err, msg_sv_err = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio synced (sensevoice-small): created=0, existing=2, skipped_errors=1",
+    )
+    assert lbl_sv_err == "同步异常"
+    assert "转写组件" not in msg_sv_err and "sensevoice-small" not in msg_sv_err and "created=0" not in msg_sv_err
+
+    # Timeout / sqlite-busy with voice engine tag MUST be classified as timeout / busy (not ASR missing)
+    lbl_sv_to, msg_sv_to = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio sync (sensevoice-small) timed out after 30s",
+    )
+    assert lbl_sv_to == "同步超时" and "超时" in msg_sv_to
+
+    # Genuine missing/unready ASR cues DO classify as "转写待配置"
+    lbl_asr_miss, msg_asr_miss = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "sensevoice-small model missing: download required",
+    )
+    assert lbl_asr_miss == "转写待配置" and "离线语音转写组件" in msg_asr_miss
+
+    lbl_no_asr, msg_no_asr = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio synced (existing-transcripts-only): created=0, existing=0, skipped_no_asr=3",
+    )
+    assert lbl_no_asr == "转写待配置" and "离线语音转写组件" in msg_no_asr
+
+    # Word-boundary guard: "details" must NOT trigger "tls" network error; icloud_unverified=2 sanitized
+    lbl_det, msg_det = _humanize_warehouse_alert("voice", "同步异常", "Details pending: icloud_unverified=2")
+    assert lbl_det != "连接中断" and "icloud_unverified" not in msg_det
 
     # Already-natural Chinese guidance is preserved verbatim
     lbl_zh, msg_zh = _humanize_warehouse_alert("notes.obsidian", "同步异常", "本地知识库目录不存在，请重新选择路径")
@@ -862,6 +1117,8 @@ const warehousePayload = {
 
 let holdWarehouseResolve = null;
 let holdNextWarehouse = false;
+let failNextWarehouse = false;
+let swrQueue = [];
 const warehouseCalls = [];
 const statusCallsAfterBoot = [];
 let trackStatusCalls = false;
@@ -885,7 +1142,12 @@ const dom = new JSDOM(data.html, {
           holdNextWarehouse = false;
           await new Promise((resolve) => { holdWarehouseResolve = resolve; });
         }
-        return { ok: true, status: 200, json: async () => warehousePayload, text: async () => JSON.stringify(warehousePayload) };
+        if (failNextWarehouse) {
+          failNextWarehouse = false;
+          return { ok: false, status: 503, json: async () => ({ detail: 'busy' }), text: async () => 'busy' };
+        }
+        const respObj = swrQueue.length ? swrQueue.shift() : warehousePayload;
+        return { ok: true, status: 200, json: async () => respObj, text: async () => JSON.stringify(respObj) };
       }
       if (u.includes('/api/channels/status')) {
         if (trackStatusCalls) statusCallsAfterBoot.push(u);
@@ -973,6 +1235,59 @@ function hexToMaxChannelSpread(hex) {
   await new Promise((r) => setTimeout(r, 40));
   const badgeClearedAfterReval = !tabWh.querySelector('.wh-revalidating-badge');
 
+  // 5. Hovering Ring 2B (filtered/isolated arc) toggles .is-ok OFF on #whOrbS; leaving restores .is-ok ON
+  const petalsAll = Array.from(doc.querySelectorAll('#whSunburstSvg .wh-petal'));
+  const fltPetal = petalsAll.find(p => Number(p.getAttribute('fill-opacity')) <= 0.25);
+  fltPetal.dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }));
+  const orbIsOkOnFilteredHover = doc.getElementById('whOrbS').classList.contains('is-ok');
+  doc.querySelector('#tab-warehouse .wh-hero-card').dispatchEvent(new w.MouseEvent('mouseover', { bubbles: true }));
+  const orbIsOkAfterLeave = doc.getElementById('whOrbS').classList.contains('is-ok');
+
+  // 6. Client-side H3 alert sanitizer regressions
+  const jsSenseVoiceRuntimeErr = w._whHumanizeAlert({
+    source: 'voice',
+    health_message: 'Audio synced (sensevoice-small): created=0, existing=2, skipped_errors=1',
+  });
+  const jsExceptionColon = w._whHumanizeAlert({
+    source: 'browser',
+    health_message: 'Exception: unexpected lock',
+  });
+  const jsDetailsNotTls = w._whHumanizeAlert({
+    source: 'voice',
+    health_message: 'Details pending: icloud_unverified=2',
+  });
+
+  // 7. Cold error -> retry button recovery
+  st.warehouse = null;
+  st.channels = null;
+  failNextWarehouse = true;
+  await w.loadWarehouse(false);
+  const errCardShown = Boolean(tabWh.querySelector('.wh-err-card'));
+  const retryBtn = tabWh.querySelector('[data-wh-action="retry"]');
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 50));
+  const recoveredAfterRetry = Boolean(tabWh.querySelector('.wh-hero-card')) && !tabWh.querySelector('.wh-err-card');
+
+  // 8. Multi-step bounded SWR follow-up updates both STATE.warehouse and STATE.channels via include_channels=true
+  const updatedChannels = {
+    ...embeddedChannels,
+    channels: [
+      ...embeddedChannels.channels,
+      { source: 'clipboard', product_name: '剪贴板', enabled: true, toggleable: true, is_plugin: false, builtin_official: true, collector_name: 'clipcontext', ui_views: ['raw_stream'], counts: { total: 5, shareable: 5, local_only: 0 } }
+    ]
+  };
+  swrQueue = [
+    { ...warehousePayload, total_events: 120, revalidating: true, cache_state: 'stale' },
+    { ...warehousePayload, total_events: 120, revalidating: true, cache_state: 'stale' },
+    { ...warehousePayload, total_events: 125, revalidating: false, cache_state: 'fresh', channels_status: updatedChannels },
+  ];
+  const callsBeforeSwr = warehouseCalls.length;
+  await w.loadWarehouse(false);
+  await new Promise((r) => setTimeout(r, 2100));
+  const swrFinalTotal = st.warehouse.total_events;
+  const swrFinalChannelsLen = (st.channels && st.channels.channels) ? st.channels.channels.length : 0;
+  const swrFollowUpUrls = warehouseCalls.slice(callsBeforeSwr);
+
   console.log(JSON.stringify({
     errs: w.__errs,
     coldHasSkeletonCard,
@@ -999,6 +1314,16 @@ function hexToMaxChannelSpread(hex) {
     instantHasHeroNotSkeleton,
     instantHasRevalidatingBadge,
     badgeClearedAfterReval,
+    orbIsOkOnFilteredHover,
+    orbIsOkAfterLeave,
+    jsSenseVoiceRuntimeErr,
+    jsExceptionColon,
+    jsDetailsNotTls,
+    errCardShown,
+    recoveredAfterRetry,
+    swrFinalTotal,
+    swrFinalChannelsLen,
+    swrFollowUpUrls,
   }));
   process.exit(0);
 })().catch((err) => {
@@ -1028,7 +1353,7 @@ function hexToMaxChannelSpread(hex) {
     assert out["coldHasLegacyPlainBox"] is False
     assert out["channelsHydratedFromSummary"] is True
     assert out["duplicateStatusCalls"] == 0, f"Expected 0 redundant /api/channels/status calls, got {out['duplicateStatusCalls']}"
-    assert out["warehouseCallCount"] == 2
+    assert out["warehouseCallCount"] >= 5
 
     # Restrained monochrome cool-neutral palette in both Light and Dark themes (no saturated rainbow/red/amber/green petals)
     assert out["lightMaxSpread"] <= 28, f"Light palette too saturated: max RGB spread={out['lightMaxSpread']}"
@@ -1061,4 +1386,23 @@ function hexToMaxChannelSpread(hex) {
     assert out["instantHasHeroNotSkeleton"] is True
     assert out["instantHasRevalidatingBadge"] is True
     assert out["badgeClearedAfterReval"] is True
+
+    # Ring 2B filtered arc hover removes .is-ok green accent; leaving restores .is-ok
+    assert out["orbIsOkOnFilteredHover"] is False
+    assert out["orbIsOkAfterLeave"] is True
+
+    # Client-side H3 sanitizer parity
+    assert "转写组件" not in out["jsSenseVoiceRuntimeErr"] and "created=0" not in out["jsSenseVoiceRuntimeErr"]
+    assert "Exception:" not in out["jsExceptionColon"] and "异常" in out["jsExceptionColon"]
+    assert "网络连接中断" not in out["jsDetailsNotTls"] and "icloud_unverified" not in out["jsDetailsNotTls"]
+
+    # Cold error -> retry recovery
+    assert out["errCardShown"] is True
+    assert out["recoveredAfterRetry"] is True
+
+    # Multi-step bounded SWR follow-up updates both STATE.warehouse & STATE.channels via include_channels=true
+    assert out["swrFinalTotal"] == 125
+    assert out["swrFinalChannelsLen"] == 3
+    assert len(out["swrFollowUpUrls"]) == 3
+    assert all("include_channels=true" in u for u in out["swrFollowUpUrls"])
 

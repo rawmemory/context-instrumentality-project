@@ -894,6 +894,7 @@ class HubStore:
             "ON raw_events(source, kind, connector, t_start, body_char_len) "
             "WHERE deleted = 0 AND source = 'browser'"
         )
+        conn.execute("DROP INDEX IF EXISTS idx_raw_active_browser_breakdown")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_empty_content "
             f"ON raw_events(source) WHERE {_RAW_EMPTY_CONTENT_PRED_SQL}"

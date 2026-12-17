@@ -5284,12 +5284,12 @@ function _rmSkeletonDetailHtml(caption) {
 // ==================== Context Warehouse: Refined Monochrome 2-Ring Sunburst + Adaptive Pulse Trackers ====================
 // Restrained neutral architectural lightness steps (Light & Dark); red/amber reserved strictly for alerts, green for live/delta.
 const _WH_NEUTRAL_DARK = [
-  "#E4E6EA", "#C4C8D0", "#A5ABB5", "#89909C", "#707784",
-  "#5C636F", "#4B515C", "#3E434D", "#B3B8C2", "#7D8490",
+  "#E4E6EA", "#C6CAD2", "#AAAFBA", "#9299A5", "#7E8592",
+  "#6C7380", "#5E6572", "#535A67", "#B6BBC5", "#868D9A",
 ];
 const _WH_NEUTRAL_LIGHT = [
-  "#1F2329", "#3B414B", "#555D6A", "#6F7885", "#8A93A0",
-  "#A3ABB6", "#B8BFC9", "#CBD0D8", "#47515E", "#7B8492",
+  "#1F2329", "#373D47", "#4D5562", "#626B78", "#76808E",
+  "#88919F", "#98A1AE", "#A6AFBC", "#454E5B", "#6D7684",
 ];
 
 function _whIsDarkTheme() {
@@ -5357,14 +5357,8 @@ function _whHumanizeAlert(sourceObj) {
   if (/(full disk|operation not permitted|permission denied|not authorized|\btcc\b|\beperm\b|\beacces\b)/i.test(raw)) {
     return "缺少系统读取权限，点击查看授权引导";
   }
-  if (/(auth_required|unauthorized|http 401|status 401|not logged in|token expired|invalid token|gh auth|login required|credential)/i.test(raw)) {
+  if (/(auth_required|unauthorized|http 401|status 401|\b401\b|not logged in|token expired|invalid token|gh auth|login required|credential)/i.test(raw)) {
     return "连接授权已失效或未登录，点击重新授权";
-  }
-  if (src === "voice" && /(existing-transcripts-only|skipped_no_asr|sensevoice|whisper|\basr\b)/i.test(raw)) {
-    return "离线语音转写组件尚未就绪，点击查看配置与下载";
-  }
-  if (/(cli_missing|command not found|no such file or directory|not installed)/i.test(raw)) {
-    return "缺少本地依赖工具或目录配置，点击前往检查";
   }
   if (/(timeout|timed out)/i.test(raw)) {
     return "最近一次同步超时，点击重试或检查来源状态";
@@ -5372,16 +5366,28 @@ function _whHumanizeAlert(sourceObj) {
   if (/(database is locked|sqlite.*busy)/i.test(raw)) {
     return "本机数据短暂繁忙，稍后将自动重试同步";
   }
-  if (/(connection refused|econnrefused|name or service not known)/i.test(raw)) {
+  if (/(connection refused|econnrefused|name or service not known|\b(?:ssl|tls)\b)/i.test(raw)) {
     return "本地或网络连接中断，请检查服务状态后重试";
+  }
+  if (
+    src === "voice"
+    && (
+      /(existing-transcripts-only|skipped_no_asr)/i.test(raw)
+      || (/(sensevoice|whisper|\basr\b)/i.test(raw) && /(missing|not installed|not ready|not found|unavailable|download)/i.test(raw))
+    )
+  ) {
+    return "离线语音转写组件尚未就绪，点击查看配置与下载";
+  }
+  if (/(cli_missing|command not found|no such file or directory|not installed)/i.test(raw)) {
+    return "缺少本地依赖工具或目录配置，点击前往检查";
   }
   if (!raw) {
     return String(sourceObj.health_label || "最近一次同步未完成，点击查看配置排查");
   }
   const cjkCnt = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
   const asciiCnt = (raw.match(/[A-Za-z]/g) || []).length;
-  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending)\s*=\s*\d+/i.test(raw)
-    || /\b(?:traceback|exception:|errno)\b/i.test(raw);
+  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_unverified|audio_unverified)\s*=\s*\d+/i.test(raw)
+    || /\b(?:traceback|errno|error|failed)\b|exception:/i.test(raw);
   if (hasDebugNoise || (cjkCnt < 3 && asciiCnt >= 8)) {
     return "最近一次同步出现异常，点击查看配置与排查引导";
   }
@@ -5418,10 +5424,11 @@ let _whSlowTimer = null;
 let _whSwrTimer = null;
 let _whSlowVisible = false;
 let _whHydratedFromSkeleton = false;
+const _WH_SWR_BACKOFF_MS = [650, 1200, 2000];
 
 async function loadWarehouse(forceRefresh, opts) {
   const skipChannels = Boolean(opts && opts.skipChannelsFetch);
-  const isFollowUp = Boolean(opts && opts.isSwrFollowUp);
+  const swrAttempt = Number((opts && opts.swrAttempt) || 0);
   const hadSnapshot = Boolean(STATE.warehouse);
   const seq = ++_whLoadSeq;
   if (_whSlowTimer) { clearTimeout(_whSlowTimer); _whSlowTimer = null; }
@@ -5445,7 +5452,7 @@ async function loadWarehouse(forceRefresh, opts) {
   }
 
   try {
-    const needChannels = !skipChannels && (!STATE.channels || Boolean(forceRefresh));
+    const needChannels = !skipChannels;
     const params = [];
     if (forceRefresh) params.push("refresh=true");
     params.push(needChannels ? "include_channels=true" : "include_channels=false");
@@ -5460,7 +5467,7 @@ async function loadWarehouse(forceRefresh, opts) {
     STATE.warehouse = whRes;
     if (whRes && whRes.channels_status) {
       STATE.channels = whRes.channels_status;
-    } else if (needChannels) {
+    } else if (needChannels && (!STATE.channels || Boolean(forceRefresh))) {
       // Compatibility fallback only if an older/mock server omitted embedded channels_status
       const chQs = forceRefresh ? "?refresh=true" : "";
       const chRes = await fetch(`/api/channels/status${chQs}`).then(r => r.ok ? r.json() : null).catch(() => null);
@@ -5468,14 +5475,21 @@ async function loadWarehouse(forceRefresh, opts) {
     }
 
     // If backend SWR served a stale snapshot immediately while refreshing in the background,
-    // schedule one quiet follow-up fetch so numbers update seamlessly without user action.
-    if (whRes && whRes.revalidating === true && !isFollowUp && !forceRefresh && STATE.tab === "warehouse") {
+    // schedule bounded quiet follow-up fetches (max 3 with backoff) so numbers & channels update seamlessly.
+    if (
+      whRes
+      && whRes.revalidating === true
+      && swrAttempt < _WH_SWR_BACKOFF_MS.length
+      && !forceRefresh
+      && STATE.tab === "warehouse"
+    ) {
+      const delayMs = _WH_SWR_BACKOFF_MS[swrAttempt];
       _whSwrTimer = setTimeout(() => {
         _whSwrTimer = null;
         if (STATE.tab === "warehouse" && !STATE.warehouseLoading) {
-          loadWarehouse(false, { skipChannelsFetch: true, isSwrFollowUp: true });
+          loadWarehouse(false, { skipChannelsFetch: false, swrAttempt: swrAttempt + 1 });
         }
-      }, 650);
+      }, delayMs);
     }
   } catch (err) {
     if (seq !== _whLoadSeq) return;
@@ -5486,8 +5500,8 @@ async function loadWarehouse(forceRefresh, opts) {
       STATE.warehouseError = msg;
     }
   } finally {
-    if (_whSlowTimer) { clearTimeout(_whSlowTimer); _whSlowTimer = null; }
     if (seq === _whLoadSeq) {
+      if (_whSlowTimer) { clearTimeout(_whSlowTimer); _whSlowTimer = null; }
       STATE.warehouseLoading = false;
       STATE.warehouseRevalidating = false;
       if (STATE.tab === "warehouse") renderWarehouse();
@@ -5527,10 +5541,12 @@ function _applyWarehouseFocus(host, sid, arcMeta) {
     sEl.textContent = wh.total_events > 0
       ? `有效率 ${overallRate}%`
       : "开启数据源后开始沉淀";
+    sEl.classList.toggle("is-ok", Boolean(wh.total_events > 0));
   } else if (arcMeta) {
     kEl.textContent = arcMeta.k;
     vEl.textContent = arcMeta.v;
     sEl.textContent = arcMeta.s;
+    sEl.classList.toggle("is-ok", !arcMeta.isFiltered);
   } else {
     const s = sources.find(x => x.source === sid);
     if (!s) return;
@@ -5538,6 +5554,7 @@ function _applyWarehouseFocus(host, sid, arcMeta) {
     kEl.textContent = `${_whSourceLabel(s)} · 有效 Context`;
     vEl.textContent = `${_whFmtCount(s.effective)} 条`;
     sEl.textContent = `共 ${_whFmtCount(s.total)} 条（${rate}% 有效）`;
+    sEl.classList.toggle("is-ok", Boolean(s.effective > 0));
   }
 }
 
@@ -5920,6 +5937,7 @@ function renderWarehouse() {
           k: `${lbl} · 未生效/隔离`,
           v: `${_whFmtCount(filtered)} 条`,
           s: reasons.length ? reasons.join(" · ") : "未进入 AI 有效召回池",
+          isFiltered: true,
         });
         petalsHtml += `<path class="wh-petal" data-sid="${esc(s.source)}" data-idx="${idxFlt}" d="${_whRingArc(cx, cy, 110, 122, a0 + effSpan, a1)}" fill="${col}" fill-opacity="0.20" stroke="${seam}" stroke-width="2" stroke-linejoin="round" />`;
       }
@@ -5969,7 +5987,7 @@ function renderWarehouse() {
         const norm = maxSlotCnt <= 1 ? 0.68 : (Math.log1p(cnt) / Math.log1p(maxSlotCnt));
         hPx = Math.round(6 + norm * 16);
         bg = col;
-        op = (0.42 + norm * 0.54).toFixed(2);
+        op = (0.52 + norm * 0.46).toFixed(2);
         pillCls = "wh-bar-pill is-active";
       }
       const st = `height:${hPx}px;${bg ? `background:${bg};opacity:${op};` : ""}`;

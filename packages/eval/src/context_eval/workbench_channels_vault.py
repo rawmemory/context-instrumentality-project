@@ -833,8 +833,10 @@ def _inventory_by_source(db_path: Path, *, conn: sqlite3.Connection | None = Non
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         rows = active_conn.execute(
             """SELECT source,
@@ -867,6 +869,16 @@ _WH_DEBUG_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _WH_ICLOUD_PENDING_CNT_RE = re.compile(r"icloud_(?:pending_download|audio_pending)\s*=\s*(\d+)", re.IGNORECASE)
+
+
+_WH_PERM_WORD_RE = re.compile(r"\b(?:tcc|eperm|eacces)\b", re.IGNORECASE)
+_WH_AUTH_WORD_RE = re.compile(r"\b401\b")
+_WH_NET_WORD_RE = re.compile(r"\b(?:ssl|tls)\b", re.IGNORECASE)
+_WH_ASR_ENGINE_RE = re.compile(r"(?:sensevoice|whisper|\basr\b)", re.IGNORECASE)
+_WH_ASR_UNREADY_RE = re.compile(
+    r"(?:missing|not installed|not ready|not found|unavailable|download)",
+    re.IGNORECASE,
+)
 
 
 def _humanize_warehouse_alert(
@@ -905,54 +917,61 @@ def _humanize_warehouse_alert(
         "permission" in low or "denied" in low or "not authorized" in low or "access" in low
     ):
         return "缺少系统权限", "缺少系统日历与提醒权限，前往授权后即可自动同步"
-    if any(
-        k in low
-        for k in (
-            "full disk",
-            "operation not permitted",
-            "permission denied",
-            "not authorized",
-            "tcc",
-            "eperm",
-            "eacces",
+    if (
+        any(
+            k in low
+            for k in (
+                "full disk",
+                "operation not permitted",
+                "permission denied",
+                "not authorized",
+            )
         )
+        or _WH_PERM_WORD_RE.search(msg)
     ):
         return "缺少系统权限", "缺少系统读取权限，点击查看授权引导"
 
     # 3. Auth / Login / Token expiry
-    if any(
-        k in low
-        for k in (
-            "auth_required",
-            "unauthorized",
-            "http 401",
-            "status 401",
-            "401 ",
-            "not logged in",
-            "token expired",
-            "invalid token",
-            "gh auth",
-            "login required",
-            "credential",
+    if (
+        any(
+            k in low
+            for k in (
+                "auth_required",
+                "unauthorized",
+                "http 401",
+                "status 401",
+                "not logged in",
+                "token expired",
+                "invalid token",
+                "gh auth",
+                "login required",
+                "credential",
+            )
         )
+        or _WH_AUTH_WORD_RE.search(msg)
     ):
         return "需登录授权", "连接授权已失效或未登录，点击重新授权"
 
-    # 4. Missing ASR engine / local CLI binary
-    if source == "voice" and any(
-        k in low for k in ("existing-transcripts-only", "skipped_no_asr", "sensevoice", "whisper", "asr")
-    ):
-        return "转写待配置", "离线语音转写组件尚未就绪，点击查看配置与下载"
-    if any(k in low for k in ("cli_missing", "command not found", "no such file or directory", "not installed")):
-        return "缺少本地工具", "缺少本地依赖工具或目录配置，点击前往检查"
-
-    # 5. Timeout / SQLite busy / Network
+    # 4. Timeout / SQLite busy / Network (checked BEFORE ASR/CLI so runtime errors with engine tags are classified accurately)
     if "timeout" in low or "timed out" in low:
         return "同步超时", "最近一次同步超时，点击重试或检查来源状态"
     if "database is locked" in low or ("sqlite" in low and "busy" in low):
         return "暂时繁忙", "本机数据短暂繁忙，稍后将自动重试同步"
-    if any(k in low for k in ("connection refused", "econnrefused", "name or service not known", "ssl", "tls")):
+    if (
+        any(k in low for k in ("connection refused", "econnrefused", "name or service not known"))
+        or _WH_NET_WORD_RE.search(msg)
+    ):
         return "连接中断", "本地或网络连接中断，请检查服务状态后重试"
+
+    # 5. Missing ASR engine / local CLI binary
+    if source == "voice" and (
+        "existing-transcripts-only" in low
+        or "skipped_no_asr" in low
+        or (_WH_ASR_ENGINE_RE.search(msg) and _WH_ASR_UNREADY_RE.search(msg))
+    ):
+        return "转写待配置", "离线语音转写组件尚未就绪，点击查看配置与下载"
+    if any(k in low for k in ("cli_missing", "command not found", "no such file or directory", "not installed")):
+        return "缺少本地工具", "缺少本地依赖工具或目录配置，点击前往检查"
 
     # 6. Raw debug counters / stack traces / mostly-English diagnostic strings -> calm Chinese guidance
     if not msg:
@@ -1034,8 +1053,10 @@ def _warehouse_metrics_snapshot(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         # 1. Covering-index aggregation per source (never touches body_text blobs)
         rows = active_conn.execute(
@@ -1161,7 +1182,11 @@ def _warehouse_metrics_snapshot(
         # 3. Distilled active L3 memories count
         try:
             mrow = active_conn.execute(
-                "SELECT COUNT(*) FROM memories WHERE deleted = 0 AND (expires_at IS NULL OR expires_at > ?)",
+                """SELECT COUNT(*) FROM memories
+                   WHERE deleted = 0
+                     AND COALESCE(needs_review, 0) = 0
+                     AND COALESCE(decayed, 0) = 0
+                     AND (expires_at IS NULL OR expires_at > ?)""",
                 (now,),
             ).fetchone()
             out["distilled_memories"] = int(mrow[0] or 0) if mrow else 0
@@ -1206,8 +1231,10 @@ def _browser_breakdown(db_path: Path, *, conn: sqlite3.Connection | None = None)
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         conn_agg: dict[str, list[int]] = {}
         zero_len_cnt = 0
@@ -1412,8 +1439,10 @@ def _get_connector_feed_rows(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
 
     try:
         gen_before = _CONNECTOR_FEEDS_BUILD_GEN
@@ -1718,8 +1747,10 @@ def _get_ai_chat_index(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
 
     try:
         gen_before = _AI_CHAT_BUILD_GEN
@@ -2009,8 +2040,10 @@ def _get_im_sessions_by_key(
     owned_conn = conn is None
     active_conn = conn
     if active_conn is None:
-        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        active_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
         active_conn.row_factory = sqlite3.Row
+        active_conn.execute("PRAGMA query_only = ON")
+        active_conn.execute("PRAGMA busy_timeout = 2000")
     try:
         where_src = (
             "AND source = ?"
@@ -2451,14 +2484,11 @@ def build_channels_and_vault_router(
             f"ON raw_events(t_start DESC, kind) WHERE deleted = 0 AND kind IN {_CONNECTOR_FEED_KINDS_SQL}"
         )
         idx_conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown "
-            "ON raw_events(source, kind, connector, t_start) WHERE deleted = 0 AND source = 'browser'"
-        )
-        idx_conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_raw_active_browser_breakdown_cov "
             "ON raw_events(source, kind, connector, t_start, body_char_len) "
             "WHERE deleted = 0 AND source = 'browser'"
         )
+        idx_conn.execute("DROP INDEX IF EXISTS idx_raw_active_browser_breakdown")
     _schedule_background_cache_warmup(root, allowlist_path)
 
     # In-memory-only unlock state; NEVER persisted to disk.
@@ -2526,7 +2556,6 @@ def build_channels_and_vault_router(
         "lock": threading.Lock(),
         "stop_event": threading.Event(),
         "sig": None,
-        "snap": None,
         "payload": None,
         "status_payload": None,
         "built_at": 0.0,
@@ -4874,7 +4903,10 @@ def build_channels_and_vault_router(
                             with contextlib.suppress(sqlite3.Error):
                                 conn.execute("COMMIT")
         if snap is None:
-            snap = _warehouse_metrics_snapshot(db_path, now_ms=now_ms_val)
+            try:
+                snap = _warehouse_metrics_snapshot(db_path, now_ms=now_ms_val)
+            except (OSError, sqlite3.Error):
+                snap = {}
 
         by_src = snap.get("by_source") or {}
         daily_by_src = snap.get("daily_by_source") or {}
@@ -5324,13 +5356,15 @@ def build_channels_and_vault_router(
                     return resp_stale
 
         with warehouse_cache["lock"]:
+            if refresh:
+                warehouse_cache["gen"] = int(warehouse_cache["gen"]) + 1
             start_gen = int(warehouse_cache["gen"])
         summary, status_payload, snap_sig, built_today = _compute_warehouse_bundle(
             refresh=refresh,
             dedicated_conn=False,
         )
         with warehouse_cache["lock"]:
-            if refresh or int(warehouse_cache["gen"]) == start_gen:
+            if int(warehouse_cache["gen"]) == start_gen:
                 warehouse_cache["sig"] = (snap_sig, built_today)
                 warehouse_cache["payload"] = summary
                 warehouse_cache["status_payload"] = status_payload

@@ -14159,6 +14159,11 @@
     text-overflow: ellipsis;
     font-variant-numeric: tabular-nums;
   }
+  .wh-row-st > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .wh-live-dot {
     width: 5px;
     height: 5px;
