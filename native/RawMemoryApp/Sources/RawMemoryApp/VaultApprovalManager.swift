@@ -91,13 +91,8 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
     }
 
     static func humanizedFieldLabel(for key: String, labels: [String: String] = [:]) -> String {
-        if let mapped = labels[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !mapped.isEmpty,
-           mapped != key
-        {
-            return mapped
-        }
-        switch key.lowercased() {
+        let lower = key.lowercased()
+        switch lower {
         case "full_name": return "姓名"
         case "legal_name_en": return "英文法定名"
         case "holder_name": return "持有人姓名"
@@ -121,15 +116,45 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
         case "bank_account", "bank_accounts": return "银行账号"
         case "card_number": return "银行卡号"
         case "cardholder_name": return "持卡人姓名"
-        case "cvv": return "安全码"
-        case "username": return "账号"
-        case "password": return "密码"
-        case "totp_secret": return "动态验证码密钥"
-        case "api_key", "token", "secret", "value": return "加密凭据"
+        case "cvv", "cvc": return "安全码"
+        case "username": return "登录账号"
+        case "password": return "登录密码"
+        case "totp_secret": return "验证码密钥"
+        case "api_key", "apikey", "access_token", "secret_key": return "API Key"
+        case "token", "secret", "value":
+            if let mapped = labels[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mapped.isEmpty,
+               mapped != key,
+               !mapped.contains("/")
+            {
+                return mapped
+            }
+            return "加密凭据"
         default:
+            if let mapped = labels[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mapped.isEmpty,
+               mapped != key
+            {
+                return mapped
+            }
             let words = key.split(whereSeparator: { $0 == "_" || $0 == "-" }).map { $0.capitalized }
             return words.isEmpty ? key : words.joined(separator: " ")
         }
+    }
+
+    static func cleanOriginHost(from raw: String) -> String {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return "" }
+        if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
+            let hostPort = comps.port.map { "\(host):\($0)" } ?? host
+            if comps.scheme?.lowercased() == "http" {
+                return "http://\(hostPort)"
+            }
+            return hostPort
+        }
+        return candidate
+            .replacingOccurrences(of: "https://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     func displayFieldLabel(for key: String) -> String {
@@ -156,17 +181,7 @@ struct VaultPendingRequest: Identifiable, Equatable, Sendable {
     var displayOriginHost: String {
         let trimmedTarget = targetOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = !trimmedTarget.isEmpty ? trimmedTarget : (mode == "blind_http" ? httpUrl.trimmingCharacters(in: .whitespacesAndNewlines) : "")
-        guard !candidate.isEmpty else { return "" }
-        if let comps = URLComponents(string: candidate), let host = comps.host, !host.isEmpty {
-            let hostPort = comps.port.map { "\(host):\($0)" } ?? host
-            if comps.scheme?.lowercased() == "http" {
-                return "http://\(hostPort)"
-            }
-            return hostPort
-        }
-        return candidate
-            .replacingOccurrences(of: "https://", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return Self.cleanOriginHost(from: candidate)
     }
 
     var hasWebsiteOrigin: Bool {
@@ -236,6 +251,57 @@ struct VaultConcealedField: Identifiable, Sendable {
     let key: String
     let label: String
     let value: String
+    let recordKind: String
+
+    init(key: String, label: String, value: String, recordKind: String = "") {
+        self.key = key
+        self.label = label
+        self.value = value
+        self.recordKind = recordKind
+    }
+
+    var semanticLabel: String {
+        let lowerKey = key.lowercased()
+        let lowerKind = recordKind.lowercased()
+        if lowerKey == "value" {
+            switch lowerKind {
+            case "api_key": return "API Key"
+            case "credential": return "登录密码"
+            case "note": return "加密备忘"
+            default: break
+            }
+        }
+        return label
+    }
+
+    var copyButtonTitle: String {
+        let lowerKey = key.lowercased()
+        let lowerKind = recordKind.lowercased()
+        switch lowerKey {
+        case "password": return "复制登录密码"
+        case "username": return "复制登录账号"
+        case "api_key", "apikey", "access_token", "secret_key": return "复制 API Key"
+        case "totp_secret": return "复制验证码/密钥"
+        case "card_number": return "复制卡号"
+        case "cvv", "cvc": return "复制安全码"
+        case "expiry_month": return "复制有效期（月）"
+        case "expiry_year": return "复制有效期（年）"
+        case "cardholder_name": return "复制持卡人姓名"
+        case "doc_number": return "复制证件号码"
+        case "bank_account", "bank_accounts": return "复制银行账号"
+        case "phone", "phones": return "复制联系电话"
+        case "email", "emails": return "复制电子邮箱"
+        case "value":
+            if lowerKind == "api_key" { return "复制 API Key" }
+            if lowerKind == "credential" { return "复制登录密码" }
+            if semanticLabel == "API Key" { return "复制 API Key" }
+            return "复制安全凭据"
+        case "token", "secret":
+            return semanticLabel == "API Key" ? "复制 API Key" : "复制安全凭据"
+        default:
+            return "复制\(semanticLabel)"
+        }
+    }
 }
 
 enum VaultKeychainHelper {
@@ -446,9 +512,15 @@ final class VaultApprovalCoordinator: ObservableObject {
     @Published var approvedGrantOrigin: String = ""
     @Published var approvedGrantFields: [VaultConcealedField] = []
     @Published var copiedFieldKey: String = ""
+    @Published var copiedFieldKeys: Set<String> = []
+    @Published var copyAutoDismissPending: Bool = false
     @Published var hasKeychainPassphrase: Bool = false
     @Published private(set) var isWatching: Bool = false
     @Published private(set) var watcherStatus: String = "stopped"
+
+    var approvedGrantHost: String {
+        VaultPendingRequest.cleanOriginHost(from: approvedGrantOrigin)
+    }
 
     private static let logger = Logger(subsystem: "app.rawmemory.desktop", category: "VaultApprovalWatcher")
     private static let initialReconnectBackoffNs: UInt64 = 2_000_000_000
@@ -468,6 +540,9 @@ final class VaultApprovalCoordinator: ObservableObject {
     private var autoArmAuthRejected: Bool = false
     private var lastAutoArmAttemptAt: Date = .distantPast
     private var panel: NSPanel?
+    private var hudPanel: NSPanel?
+    private var hudDismissWorkItem: DispatchWorkItem?
+    private var copyAutoDismissWorkItem: DispatchWorkItem?
     private var previousFrontmostApp: NSRunningApplication?
     private var panelCloseDelegate: VaultApprovalPanelDelegate?
     private var pendingFocusRestoreWorkItem: DispatchWorkItem?
@@ -541,6 +616,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         refreshPendingTask?.cancel()
         refreshPendingTask = nil
         updateWatcherState(status: "stopped", watching: false, reason: "stop")
+        dismissBriefHud()
         dismissPanel()
     }
 
@@ -665,11 +741,11 @@ final class VaultApprovalCoordinator: ObservableObject {
         if pwToUse == nil {
             hasKeychainPassphrase = VaultKeychainHelper.hasStoredPassphrase(account: keychainAccount)
             guard hasKeychainPassphrase else {
-                return (false, "请先将主口令存入 macOS 钥匙串（或在解锁时勾选保存）以支持重启自动盲用托管")
+                return (false, "请先将主口令存入 macOS 钥匙串（或在解锁时勾选保存）以支持重启后自动安全托管")
             }
             let bio = await VaultKeychainHelper.retrieveWithBiometrics(
                 account: keychainAccount,
-                reason: "启用 Vault 锁定态 T3 非明文盲用托管（明文库仍保持锁定）"
+                reason: "启用 Vault 锁定态受控托管（明文资料库仍保持锁定）"
             )
             guard let pw = bio.passphrase, !pw.isEmpty else {
                 return (false, bio.error ?? "Touch ID 验证已取消")
@@ -683,7 +759,7 @@ final class VaultApprovalCoordinator: ObservableObject {
 
         let res = await postBlindDelegateArm(passphrase: pw)
         guard res.ok else {
-            return (false, res.error.isEmpty ? "启用盲用托管失败" : res.error)
+            return (false, res.error.isEmpty ? "启用安全托管失败" : res.error)
         }
         _ = VaultKeychainHelper.savePassphrase(pw, account: keychainAccount)
         _ = VaultKeychainHelper.saveBlindDelegatePassphrase(pw, account: keychainAccount)
@@ -768,7 +844,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                 if !newIds.isEmpty {
                     for nid in newIds { seenPopupIds.insert(nid) }
                     showApprovalPanel()
-                } else if res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil {
+                } else if !isDeciding && res.pending.isEmpty && approvedGrantFields.isEmpty && panel != nil {
                     dismissPanel()
                 }
             } else {
@@ -935,6 +1011,8 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     private func handlePanelDidCloseExternally() {
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
         let appToRestore = previousFrontmostApp
         previousFrontmostApp = nil
         panelCloseDelegate = nil
@@ -942,6 +1020,8 @@ final class VaultApprovalCoordinator: ObservableObject {
         approvedGrantOrigin = ""
         approvedGrantFields = []
         copiedFieldKey = ""
+        copiedFieldKeys = []
+        copyAutoDismissPending = false
         errorMessage = ""
         if let appToRestore {
             restorePreviousAppFocusIfNeeded(appToRestore)
@@ -949,11 +1029,15 @@ final class VaultApprovalCoordinator: ObservableObject {
     }
 
     func dismissPanel() {
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
         guard panel != nil
             || previousFrontmostApp != nil
             || !approvedGrantFields.isEmpty
             || !approvedGrantOrigin.isEmpty
             || !copiedFieldKey.isEmpty
+            || !copiedFieldKeys.isEmpty
+            || copyAutoDismissPending
             || !errorMessage.isEmpty
         else { return }
         let appToRestore = previousFrontmostApp
@@ -964,6 +1048,8 @@ final class VaultApprovalCoordinator: ObservableObject {
         approvedGrantOrigin = ""
         approvedGrantFields = []
         copiedFieldKey = ""
+        copiedFieldKeys = []
+        copyAutoDismissPending = false
         errorMessage = ""
         closingPanel?.delegate = nil
         closingPanel?.orderOut(nil)
@@ -971,6 +1057,61 @@ final class VaultApprovalCoordinator: ObservableObject {
         if let appToRestore {
             restorePreviousAppFocusIfNeeded(appToRestore)
         }
+    }
+
+    private func dismissBriefHud() {
+        hudDismissWorkItem?.cancel()
+        hudDismissWorkItem = nil
+        let closingHud = hudPanel
+        hudPanel = nil
+        closingHud?.orderOut(nil)
+        closingHud?.close()
+    }
+
+    /// Shows a lightweight, non-blocking, click-through Quiet macOS Glass pill HUD for ~1.2s
+    /// without ever activating the app or stealing focus from the restored foreground window.
+    private func showBriefApprovalHud(message: String, detail: String = "", duration: TimeInterval = 1.2) {
+        dismissBriefHud()
+        let hudView = VaultApprovalHudView(message: message, detail: detail)
+        let host = NSHostingController(rootView: hudView)
+        host.sizingOptions = [.intrinsicContentSize, .preferredContentSize]
+        host.safeAreaRegions = []
+        let p = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 42),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.hidesOnDeactivate = false
+        p.ignoresMouseEvents = true
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        p.contentViewController = host
+        let fit = host.sizeThatFits(in: NSSize(width: 340, height: CGFloat.greatestFiniteMagnitude))
+        if fit.width > 0 && fit.height > 0 {
+            p.setContentSize(NSSize(width: min(fit.width, 340), height: fit.height))
+        }
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            let size = p.frame.size
+            let x = vf.midX - size.width / 2.0
+            let y = vf.maxY - size.height - 28.0
+            p.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
+        } else {
+            p.center()
+        }
+        hudPanel = p
+        p.orderFrontRegardless()
+        let item = DispatchWorkItem { [weak self] in
+            self?.dismissBriefHud()
+        }
+        hudDismissWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 
     func approveRequest(
@@ -1031,20 +1172,49 @@ final class VaultApprovalCoordinator: ObservableObject {
 
         pendingRequests.removeAll { $0.id == req.id }
 
-        // If this was a T3 blind_grant, load owner-only concealed copy helper (never exposed to AI)
-        if req.mode == "blind_grant", let gid = res.grantId, !gid.isEmpty {
-            if let peek = await fetchOwnerGrantPeek(grantId: gid, passphrase: pw) {
-                approvedGrantOrigin = peek.boundOrigin
-                approvedGrantFields = peek.fields
-                if useTouchID {
-                    yieldMainAppFocusWhileKeepingPanelFloating()
-                }
-                return
+        // Smart post-approval routing (REC-283):
+        // Show the concise manual copy fallback ONLY when browser auto-fill is unavailable
+        // and the owner actually needs to copy & paste the credential manually.
+        if req.mode == "blind_grant",
+           res.needsManualCopy,
+           panel != nil,
+           let gid = res.grantId,
+           !gid.isEmpty,
+           let peek = await fetchOwnerGrantPeek(grantId: gid, passphrase: pw),
+           !peek.fields.isEmpty
+        {
+            // Re-check panel after async peek so decrypted fields are never orphaned if user dismissed mid-flight.
+            guard panel != nil else { return }
+            copyAutoDismissWorkItem?.cancel()
+            copyAutoDismissWorkItem = nil
+            approvedGrantOrigin = peek.boundOrigin
+            approvedGrantFields = peek.fields
+            copiedFieldKey = ""
+            copiedFieldKeys = []
+            copyAutoDismissPending = false
+            if useTouchID {
+                yieldMainAppFocusWhileKeepingPanelFloating()
             }
+            return
+        }
+
+        let hudMessage: String
+        let hudDetail: String
+        switch req.mode {
+        case "blind_grant":
+            hudMessage = res.autofillAvailable ? "已授权，正在自动填入" : "已授权"
+            hudDetail = req.displayOriginHost
+        case "blind_copy":
+            hudMessage = "已授权，已复制到剪贴板"
+            hudDetail = "20 秒后自动清除"
+        default:
+            hudMessage = "已授权"
+            hudDetail = req.displayOriginHost
         }
 
         if pendingRequests.isEmpty {
             dismissPanel()
+            showBriefApprovalHud(message: hudMessage, detail: hudDetail, duration: 1.2)
         } else if useTouchID {
             yieldMainAppFocusWhileKeepingPanelFloating()
         }
@@ -1062,14 +1232,58 @@ final class VaultApprovalCoordinator: ObservableObject {
         }
     }
 
+    func finishApprovedGrantFallback() {
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
+        copyAutoDismissPending = false
+        if pendingRequests.isEmpty {
+            dismissPanel()
+        } else {
+            approvedGrantOrigin = ""
+            approvedGrantFields = []
+            copiedFieldKey = ""
+            copiedFieldKeys = []
+        }
+    }
+
     func copyConcealedField(_ f: VaultConcealedField) {
         VaultConcealedClipboard.copyConcealed(f.value, clearAfterSeconds: 20.0)
         copiedFieldKey = f.key
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            if self?.copiedFieldKey == f.key {
-                self?.copiedFieldKey = ""
-            }
+        copiedFieldKeys.insert(f.key)
+
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
+        let allCopied = approvedGrantFields.count <= 1
+            || approvedGrantFields.allSatisfy { copiedFieldKeys.contains($0.key) }
+
+        if !allCopied {
+            // Multi-field grant with remaining uncopied fields: yield focus back to the previous app
+            // so the user can paste immediately while keeping the floating panel open for remaining fields.
+            copyAutoDismissPending = false
+            yieldMainAppFocusWhileKeepingPanelFloating()
+            return
         }
+
+        copyAutoDismissPending = true
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.copyAutoDismissWorkItem = nil
+            self.copyAutoDismissPending = false
+            self.finishApprovedGrantFallback()
+            self.showBriefApprovalHud(
+                message: "已复制，请直接粘贴",
+                detail: "20 秒后自动从剪贴板清除",
+                duration: 1.2
+            )
+        }
+        copyAutoDismissWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: workItem)
+    }
+
+    func cancelCopyAutoDismiss() {
+        copyAutoDismissWorkItem?.cancel()
+        copyAutoDismissWorkItem = nil
+        copyAutoDismissPending = false
     }
 
     // MARK: - Loopback HTTP Calls
@@ -1183,7 +1397,7 @@ final class VaultApprovalCoordinator: ObservableObject {
         approvedFields: [String]?,
         approvedAttachmentIds: [String]? = nil,
         trustOrigin: Bool
-    ) async -> (ok: Bool, error: String, grantId: String?) {
+    ) async -> (ok: Bool, error: String, grantId: String?, autofillAvailable: Bool, needsManualCopy: Bool) {
         let url = engine.baseURL.appendingPathComponent("api/vault/requests/\(requestId)/decide")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -1203,11 +1417,19 @@ final class VaultApprovalCoordinator: ObservableObject {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             if code == 200 {
-                return (true, "", obj["grant_id"] as? String)
+                let grantId = obj["grant_id"] as? String
+                let autofillAvailable = obj["autofill_available"] as? Bool ?? false
+                let needsManualCopy: Bool
+                if let explicit = obj["needs_manual_copy"] as? Bool {
+                    needsManualCopy = explicit
+                } else {
+                    needsManualCopy = (grantId != nil && !(grantId ?? "").isEmpty) && !autofillAvailable
+                }
+                return (true, "", grantId, autofillAvailable, needsManualCopy)
             }
-            return (false, obj["detail"] as? String ?? "HTTP \(code)", nil)
+            return (false, obj["detail"] as? String ?? "HTTP \(code)", nil, false, false)
         } catch {
-            return (false, error.localizedDescription, nil)
+            return (false, error.localizedDescription, nil, false, false)
         }
     }
 
@@ -1227,6 +1449,7 @@ final class VaultApprovalCoordinator: ObservableObject {
                   let fieldsDict = obj["fields"] as? [String: Any]
             else { return nil }
             let labels = obj["field_labels"] as? [String: String] ?? [:]
+            let fieldKinds = obj["field_kinds"] as? [String: String] ?? [:]
             let origin = obj["bound_origin"] as? String ?? ""
             let items: [VaultConcealedField] = fieldsDict.keys.sorted().map { k in
                 let rawVal = fieldsDict[k]
@@ -1243,7 +1466,8 @@ final class VaultApprovalCoordinator: ObservableObject {
                 return VaultConcealedField(
                     key: k,
                     label: VaultPendingRequest.humanizedFieldLabel(for: k, labels: labels),
-                    value: strVal
+                    value: strVal,
+                    recordKind: fieldKinds[k] ?? ""
                 )
             }
             return (origin, items)
@@ -1573,7 +1797,7 @@ private struct VaultApprovalPanelView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.ink)
             }
-            .help(req.isBlindMode ? "盲填保护：明文永不给 AI" : req.modeBadgeTitle)
+            .help(req.isBlindMode ? "隐私保护：明文不会提供给 AI" : req.modeBadgeTitle)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(req.compactHeaderTitle)
@@ -1855,8 +2079,8 @@ private struct VaultApprovalPanelView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3.5)
                             .background(palette.blindPillFill, in: Capsule())
-                            .help("盲填保护：明文永不给 AI")
-                            .accessibilityLabel("盲填模式")
+                            .help("隐私保护：明文不会提供给 AI")
+                            .accessibilityLabel("隐私保护模式")
                     } else if req.isScopedFileMode {
                         Text("\(req.ttlSeconds)s 擦除")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -1925,7 +2149,7 @@ private struct VaultApprovalPanelView: View {
                                     Image(systemName: "eye.slash")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(palette.inkMuted)
-                                        .help("盲填 · 明文不给 AI")
+                                        .help("明文不会提供给 AI")
                                 }
                             }
                             .padding(.vertical, 3)
@@ -2087,33 +2311,40 @@ private struct VaultApprovalPanelView: View {
     }
 
     private var approvedGrantSuccessView: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let host = coordinator.approvedGrantHost
+        let headerTitle = host.isEmpty ? "已授权，请直接粘贴" : "已授权，请粘贴到 \(host)"
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 11) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(palette.okFill)
                         .frame(width: 36, height: 36)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(palette.okInk.opacity(0.18), lineWidth: 1)
+                        )
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(palette.okInk)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已签发单次绑定盲填令牌")
+                    Text(headerTitle)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     HStack(spacing: 4) {
                         Image(systemName: "eye.slash")
                             .font(.system(size: 10))
-                        Text(coordinator.approvedGrantOrigin)
-                            .font(.system(size: 11, design: .monospaced))
+                        Text("明文不会提供给 AI · 复制后自动切回")
+                            .font(.system(size: 11))
                             .lineLimit(1)
-                            .truncationMode(.middle)
                     }
                     .foregroundStyle(palette.inkSecondary)
                 }
                 Spacer(minLength: 4)
                 Button {
-                    coordinator.dismissPanel()
+                    coordinator.finishApprovedGrantFallback()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10.5, weight: .semibold))
@@ -2122,14 +2353,17 @@ private struct VaultApprovalPanelView: View {
                         .background(palette.closeFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(.escape, modifiers: [])
+                .help("关闭")
                 .accessibilityLabel("关闭")
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                Text("浏览器已装扩展将自动盲填；如需手动粘贴，点击下方安全复制（20s 后自动清空）：")
+                Text("点击复制后直接粘贴即可，20 秒后自动从剪贴板清除（明文不会提供给 AI）")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(2)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
 
@@ -2146,7 +2380,7 @@ private struct VaultApprovalPanelView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.vertical, 9)
             }
             .background(palette.groupFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
@@ -2154,41 +2388,174 @@ private struct VaultApprovalPanelView: View {
                     .strokeBorder(palette.groupStroke, lineWidth: 1)
             )
 
-            Button("完成并关闭") {
-                coordinator.dismissPanel()
+            if coordinator.copyAutoDismissPending {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.okInk)
+                    Text(coordinator.pendingRequests.isEmpty ? "已复制，正在切回原应用…" : "已复制，正在切换至下一条请求…")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.okInk)
+                    Spacer(minLength: 4)
+                    if coordinator.approvedGrantFields.count > 1 {
+                        Button("保留窗口") {
+                            coordinator.cancelCopyAutoDismiss()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.inkSecondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.okFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else if !coordinator.copiedFieldKeys.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.okInk)
+                    Text("已复制，粘贴后可继续复制其余字段")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.okInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("关闭") {
+                        coordinator.finishApprovedGrantFallback()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.okFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else {
+                HStack {
+                    Text("未检测到浏览器扩展，已切换为快捷粘贴")
+                        .font(.system(size: 11))
+                        .foregroundStyle(palette.inkMuted)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("关闭") {
+                        coordinator.finishApprovedGrantFallback()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(palette.inkSecondary)
+                }
+                .padding(.top, 2)
             }
-            .buttonStyle(VaultQuietActionStyle(fill: palette.ctaFill, foreground: palette.ctaInk, height: 36))
-            .keyboardShortcut(.escape, modifiers: [])
         }
     }
 
     private var concealedFieldsList: some View {
-        VStack(spacing: 6) {
+        let isSingleField = coordinator.approvedGrantFields.count == 1
+        return VStack(spacing: 7) {
             ForEach(coordinator.approvedGrantFields) { f in
-                let copied = coordinator.copiedFieldKey == f.key
-                HStack {
-                    Text(f.label)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
+                let copied = coordinator.copiedFieldKey == f.key || coordinator.copiedFieldKeys.contains(f.key)
+                if isSingleField {
                     Button {
                         coordinator.copyConcealedField(f)
                     } label: {
-                        Text(copied ? "已复制 (20s)" : "安全复制")
-                            .font(.system(size: 11, weight: .semibold))
+                        HStack(spacing: 6) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(copied ? "已复制（20 秒后清除）" : f.copyButtonTitle)
+                        }
+                    }
+                    .buttonStyle(
+                        VaultQuietActionStyle(
+                            fill: copied ? palette.okFill : palette.ctaFill,
+                            foreground: copied ? palette.okInk : palette.ctaInk,
+                            height: 36
+                        )
+                    )
+                } else {
+                    HStack(spacing: 8) {
+                        Text(f.semanticLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(palette.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button {
+                            coordinator.copyConcealedField(f)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(copied ? "已复制" : f.copyButtonTitle)
+                            }
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(copied ? palette.okInk : palette.ink)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
+                            .padding(.vertical, 5)
                             .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(copied ? palette.okFill : palette.secondaryBtnFill)
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(copied ? palette.okInk.opacity(0.22) : palette.secondaryBtnStroke, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             }
         }
+    }
+}
+
+private struct VaultApprovalHudView: View {
+    let message: String
+    let detail: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: VaultPanelPalette {
+        VaultPanelPalette(isDark: colorScheme == .dark)
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            ZStack {
+                Circle()
+                    .fill(palette.okFill)
+                    .frame(width: 24, height: 24)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(palette.okInk)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(message)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .lineLimit(1)
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(palette.glassTint, in: Capsule())
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [palette.topHighlight, palette.outerStroke],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .frame(maxWidth: 340, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
