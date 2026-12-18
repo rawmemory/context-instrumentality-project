@@ -405,6 +405,24 @@ def test_full_fidelity_html_to_markdown_fixture() -> None:
     assert "sk-proj-abcdefghijklmnopqrstuvwxyz" not in md
     assert "[REDACTED_SECRET]" in md
 
+    # HTML-extracted title, author, and site also redact inline secrets (parity with extract_native_markdown)
+    secret_meta_html = (
+        "<html><head>"
+        "<title>Guide for sk-proj-abcdefghijklmnopqrstuvwxyz123456</title>"
+        '<meta name="author" content="Alice ghp_1234567890abcdefghij123456" />'
+        '<meta property="og:site_name" content="Docs AKIAIOSFODNN7EXAMPLE" />'
+        "</head><body><article>"
+        "<p>Body paragraph with enough words to pass HTML extraction cleanly without leaking header metadata secrets.</p>"
+        "</article></body></html>"
+    )
+    meta_art = extract_article_from_html(secret_meta_html, url="https://docs.example.org/secret-meta")
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz" not in meta_art["title"]
+    assert "[REDACTED_SECRET]" in meta_art["title"]
+    assert meta_art["author"] is not None and "ghp_1234567890" not in meta_art["author"]
+    assert "[REDACTED_SECRET]" in meta_art["author"]
+    assert meta_art["site"] is not None and "AKIAIOSFODNN7EXAMPLE" not in meta_art["site"]
+    assert "[REDACTED_SECRET]" in meta_art["site"]
+
 
 def test_browser_collector_opt_in_markdown_enrichment_privacy_quota_and_coverage_metrics(tmp_path: Path) -> None:
     hub_dir = tmp_path / "hub"

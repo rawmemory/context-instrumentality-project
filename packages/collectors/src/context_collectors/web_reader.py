@@ -1434,21 +1434,22 @@ def _extract_article_from_parsed(parser: _PublicArticleHTMLParser, *, url: str =
         chosen = primary_md or body_md or meta_desc
 
     safe_md = redact_inline_secrets(chosen)[:_MAX_EXTRACTED_CHARS].strip()
-    title = (
+    raw_title = (
         (ld["title"] if ld and ld.get("title") and extractor == "json_ld" else "")
         or (og_title if len(og_title) >= 4 else "")
         or doc_title
         or h1_title
         or url
-    )[:220]
+    )
+    title = redact_inline_secrets(raw_title)[:220]
     summary = _summarize_markdown(safe_md, meta_desc)
 
     return {
         "title": title,
         "markdown": safe_md,
         "summary": summary,
-        "author": author or None,
-        "site": site or None,
+        "author": redact_inline_secrets(author) if author else None,
+        "site": redact_inline_secrets(site) if site else None,
         "format": "markdown",
         "extractor": extractor,
         "word_count": _count_words(safe_md),

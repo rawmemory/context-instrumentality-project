@@ -14,7 +14,12 @@
 
 import Defuddle from 'defuddle';
 import { Readability } from '@mozilla/readability';
-import { isDomainBlocked, isSensitiveQueryParam, redactInlineSecrets } from './sanitizer';
+import {
+  containsInlineSecret,
+  isDomainBlocked,
+  isSensitiveQueryParam,
+  redactInlineSecrets,
+} from './sanitizer';
 import type { ContentFormat, ExtractorKind } from './types';
 
 export type { ContentFormat, ExtractorKind };
@@ -983,7 +988,47 @@ function buildNativeMarkdownArticle(
   };
 }
 
-function isUrlEligibleForPublicNativeFetch(rawUrl: string, blockedDomains: string[] = []): boolean {
+const PRIVATE_HOST_SUFFIXES = [
+  '.local',
+  '.localhost',
+  '.internal',
+  '.lan',
+  '.home',
+  '.corp',
+  '.intranet',
+  '.arpa',
+];
+
+const BENIGN_TRACKING_PARAM_KEYS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  'yclid',
+  'spm',
+  'spm_id_from',
+  'vd_source',
+  'from',
+  'isappinstalled',
+  'share_source',
+  'ref',
+  'ref_src',
+  'ref_url',
+]);
+
+function isBenignTrackingParam(key: string, value: string): boolean {
+  if (containsInlineSecret(value)) return false;
+  const kl = key.toLowerCase();
+  return kl.startsWith('utm_') || BENIGN_TRACKING_PARAM_KEYS.has(kl);
+}
+
+function isUrlEligibleForPublicNativeFetch(
+  rawUrl: string,
+  blockedDomains: string[] = [],
+  opts: { allowTrackingParams?: boolean } = {},
+): boolean {
   if (!rawUrl || isDomainBlocked(rawUrl, blockedDomains)) return false;
   let parsed: URL;
   try {
@@ -993,7 +1038,15 @@ function isUrlEligibleForPublicNativeFetch(rawUrl: string, blockedDomains: strin
   }
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== '443') return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host || !host.includes('.') || PRIVATE_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx))) {
+    return false;
+  }
   for (const [k, v] of parsed.searchParams.entries()) {
+    if (opts.allowTrackingParams && isBenignTrackingParam(k, v)) {
+      continue;
+    }
     if (isSensitiveQueryParam(k, v)) return false;
   }
   return true;
@@ -1004,7 +1057,9 @@ export function findSameOriginMarkdownAlternates(
   pageUrl: string,
   blockedDomains: string[] = [],
 ): string[] {
-  if (!isUrlEligibleForPublicNativeFetch(pageUrl, blockedDomains)) return [];
+  if (!isUrlEligibleForPublicNativeFetch(pageUrl, blockedDomains, { allowTrackingParams: true })) {
+    return [];
+  }
   let pageParsed: URL;
   try {
     pageParsed = new URL(pageUrl);

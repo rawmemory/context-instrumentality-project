@@ -1224,6 +1224,42 @@ describe('REC-287 Native Markdown First, Full-Fidelity HTML->MD & SPA Settlement
     const alts = findSameOriginMarkdownAlternates(document, 'https://docs.example.org/guides/memory');
     expect(alts).toEqual(['https://docs.example.org/guides/memory.md']);
 
+    // Benign tracking query params (utm_*, ref) on public pageUrl STILL qualify for same-origin alternate discovery,
+    // while auth/secret params, non-443 ports, and private/intranet suffixes (.internal/.corp/.lan/.intranet) are blocked
+    expect(
+      findSameOriginMarkdownAlternates(
+        document,
+        'https://docs.example.org/guides/memory?utm_source=newsletter&ref=hn',
+      ),
+    ).toEqual(['https://docs.example.org/guides/memory.md']);
+    expect(
+      findSameOriginMarkdownAlternates(
+        document,
+        'https://docs.example.org/guides/memory?token=secret_page_tok',
+      ),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(
+        document,
+        'https://docs.example.org/guides/memory?utm_source=sk-proj-abcdefghijklmnopqrstuvwxyz123456',
+      ),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(document, 'https://wiki.internal/guides/memory'),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(document, 'https://docs.corp/guides/memory'),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(document, 'https://router.lan/guides/memory'),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(document, 'https://portal.intranet/guides/memory'),
+    ).toEqual([]);
+    expect(
+      findSameOriginMarkdownAlternates(document, 'https://docs.example.org:8443/guides/memory'),
+    ).toEqual([]);
+
     const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
       fetchCalls.push({ url: String(input), init });
