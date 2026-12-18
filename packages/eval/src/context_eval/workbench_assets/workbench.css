@@ -14654,7 +14654,8 @@
     .wh-petal,
     .wh-row,
     .wh-row-chev,
-    .wh-bar-pill {
+    .wh-bar-pill,
+    .star-nudge {
       transition: none;
     }
   }
@@ -14820,4 +14821,184 @@
     flex: 1 1 auto;
     min-height: 0;
     height: 100%;
+  }
+
+  /* === REC-286 GitHub Star Floating Nudge === */
+  .star-nudge {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    z-index: 70;
+    width: 320px;
+    max-width: calc(100vw - 40px);
+    padding: 15px 16px 14px 17px;
+    border-radius: 16px;
+    background: var(--md-sys-color-surface-card);
+    border: 1px solid var(--md-sys-color-card-border);
+    box-shadow: var(--md-sys-elevation-2);
+    color: var(--fg);
+    font-family: var(--font);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 0.22s var(--md-sys-motion-ease-emphasized),
+      transform 0.22s var(--md-sys-motion-ease-emphasized);
+    -webkit-app-region: no-drag;
+  }
+  .star-nudge.is-visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .star-nudge-close {
+    position: absolute;
+    top: -9px;
+    left: -9px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: var(--md-sys-shape-corner-full);
+    border: 1px solid var(--md-sys-color-outline);
+    background: var(--md-sys-color-surface-overlay);
+    color: var(--muted);
+    box-shadow: var(--md-sys-elevation-1);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.14s var(--ease), color 0.14s var(--ease),
+      border-color 0.14s var(--ease), transform 0.14s var(--ease);
+  }
+  .star-nudge-close:hover {
+    background: var(--md-sys-color-surface-container-high);
+    color: var(--fg);
+    border-color: var(--md-sys-color-selected-card-border);
+  }
+  .star-nudge-close:focus-visible,
+  .star-nudge-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--md-sys-focus-ring);
+  }
+  .star-nudge-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .star-nudge-star-ic {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--md-sys-color-warn);
+    flex: none;
+  }
+  .star-nudge-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 640;
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+    color: var(--fg);
+  }
+  .star-nudge-desc {
+    margin: 6px 0 13px;
+    font-size: 12.2px;
+    line-height: 1.55;
+    color: var(--fg-2);
+  }
+  .star-nudge-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .star-nudge-btn {
+    appearance: none;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--md-sys-shape-corner-sm);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 580;
+    line-height: 1;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease),
+      color 0.14s var(--ease), box-shadow 0.14s var(--ease);
+  }
+  .star-nudge-btn--primary {
+    flex: 1 1 auto;
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--md-sys-color-warn-container) 86%, var(--md-sys-color-surface-card)) 0%,
+      var(--md-sys-color-warn-container) 100%
+    );
+    border: 1px solid color-mix(in srgb, var(--md-sys-color-warn) 34%, transparent);
+    color: color-mix(in srgb, var(--md-sys-color-warn) 82%, var(--md-sys-color-on-surface));
+    box-shadow: var(--md-sys-card-highlight);
+  }
+  .star-nudge-btn--primary svg {
+    color: var(--md-sys-color-warn);
+    flex: none;
+  }
+  .star-nudge-btn--primary:hover {
+    background: color-mix(in srgb, var(--md-sys-color-warn) 16%, var(--md-sys-color-warn-container));
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 48%, transparent);
+    color: color-mix(in srgb, var(--md-sys-color-warn) 74%, var(--md-sys-color-on-surface));
+  }
+  .star-nudge-btn--secondary {
+    flex: none;
+    min-width: 58px;
+    background: var(--md-sys-color-tonal-btn);
+    border: 1px solid transparent;
+    color: var(--fg-2);
+  }
+  .star-nudge-btn--secondary:hover {
+    background: var(--md-sys-color-tonal-btn-hover);
+    color: var(--fg);
+  }
+  body.has-star-nudge:not(.has-ob-open) .toast {
+    bottom: 206px;
+  }
+  :root[data-theme="dark"] .star-nudge {
+    border-color: var(--md-sys-color-outline);
+  }
+  :root[data-theme="dark"] .star-nudge-close {
+    color: var(--fg-2);
+  }
+  :root[data-theme="dark"] .star-nudge-btn--primary {
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--md-sys-color-warn) 22%, var(--md-sys-color-surface-card)) 0%,
+      color-mix(in srgb, var(--md-sys-color-warn) 14%, var(--md-sys-color-surface-card)) 100%
+    );
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 38%, transparent);
+    color: color-mix(in srgb, var(--md-sys-color-warn) 86%, var(--md-sys-color-on-surface));
+  }
+  :root[data-theme="dark"] .star-nudge-btn--primary:hover {
+    background: color-mix(in srgb, var(--md-sys-color-warn) 28%, var(--md-sys-color-surface-card));
+    border-color: color-mix(in srgb, var(--md-sys-color-warn) 52%, transparent);
+    color: var(--md-sys-color-on-surface);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .star-nudge {
+      border-color: var(--md-sys-color-outline);
+    }
+    :root:not([data-theme="light"]) .star-nudge-close {
+      color: var(--fg-2);
+    }
+    :root:not([data-theme="light"]) .star-nudge-btn--primary {
+      background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--md-sys-color-warn) 22%, var(--md-sys-color-surface-card)) 0%,
+        color-mix(in srgb, var(--md-sys-color-warn) 14%, var(--md-sys-color-surface-card)) 100%
+      );
+      border-color: color-mix(in srgb, var(--md-sys-color-warn) 38%, transparent);
+      color: color-mix(in srgb, var(--md-sys-color-warn) 86%, var(--md-sys-color-on-surface));
+    }
+    :root:not([data-theme="light"]) .star-nudge-btn--primary:hover {
+      background: color-mix(in srgb, var(--md-sys-color-warn) 28%, var(--md-sys-color-surface-card));
+      border-color: color-mix(in srgb, var(--md-sys-color-warn) 52%, transparent);
+      color: var(--md-sys-color-on-surface);
+    }
   }

@@ -143,8 +143,12 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
         }
 
         private func isSafeExternalURL(_ candidate: URL?) -> Bool {
-            guard let u = candidate, let scheme = u.scheme?.lowercased() else { return false }
-            return scheme == "http" || scheme == "https"
+            guard let u = candidate,
+                  let scheme = u.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = u.host, !host.isEmpty
+            else { return false }
+            return true
         }
 
         private func isAttachmentResponse(_ response: URLResponse) -> Bool {
@@ -218,7 +222,7 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             let targetURL = navigationAction.request.url
-            if navigationAction.targetFrame?.isMainFrame == true {
+            if navigationAction.targetFrame?.isMainFrame == true || navigationAction.targetFrame == nil {
                 if isTrustedWorkbenchURL(targetURL) {
                     if navigationAction.shouldPerformDownload {
                         decisionHandler(.download)
@@ -528,6 +532,16 @@ struct WorkbenchWebViewRepresentable: NSViewRepresentable {
                             "blindDelegateKeychain": self.state.vaultApprovals.blindDelegateEnabledInKeychain,
                         ])
                     }
+                }
+
+            case "openExternalUrl":
+                let raw = ((body["url"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let target = URL(string: raw), isSafeExternalURL(target) {
+                    let opened = NSWorkspace.shared.open(target)
+                    deliverNativeResult(["requestId": requestId, "ok": opened, "url": target.absoluteString])
+                } else {
+                    deliverNativeResult(["requestId": requestId, "ok": false, "error": "invalid_url"])
                 }
 
             default:
