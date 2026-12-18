@@ -315,10 +315,15 @@ function renderFeedMemoryDiffsHtml() {
           : (it.change_type === "procedural_promoted" ? "取消常驻" : "撤销");
       const busyMode = FEED_DIFF_STATE.busyIds[it.id] || "";
       const annotatedBanner = it.user_annotation && !isEditing
-        ? `<div class="fd-annotated">批注：${esc(it.user_annotation)}</div>`
+        ? `<div class="fd-annotated">批注：${typeof _mdInline === "function" ? _mdInline(esc(it.user_annotation)) : esc(it.user_annotation)}</div>`
         : "";
       const evHtml = showEv && previews.length
-        ? `<div class="fd-ev-box">${previews.map((p) => `<div class="fd-ev-row"><span class="fd-ev-src">${esc(p.source || "")}</span><span>${esc(p.snippet || "")}</span></div>`).join("")}</div>`
+        ? `<div class="fd-ev-box">${previews.map((p) => {
+          const cleanSnip = typeof stripMarkdownForPreview === "function"
+            ? stripMarkdownForPreview(p.snippet || "", 180)
+            : (p.snippet || "");
+          return `<div class="fd-ev-row"><span class="fd-ev-src">${esc(p.source || "")}</span><span>${esc(cleanSnip)}</span></div>`;
+        }).join("")}</div>`
         : "";
       const noteRowHtml = isEditing
         ? `<div class="fd-act-row">
@@ -335,14 +340,14 @@ function renderFeedMemoryDiffsHtml() {
         <div class="fd-item" data-diff-id="${esc(it.id)}">
           <div class="fd-item-top">
             <span class="fd-tag ${tm.cls}">${tm.label}</span>
-            <strong class="fd-item-title">${esc(it.title || "")}</strong>
+            <strong class="fd-item-title">${esc(_homeHumanTitle(it.title || "", it.summary || it.body || ""))}</strong>
             <div class="fd-item-acts">
               ${previews.length ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fd-action="toggle-ev" data-diff-id="${esc(it.id)}">${showEv ? "收起证据" : `证据 (${previews.length})`}</button>` : ""}
               <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-fd-action="toggle-note" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${isEditing ? "收起" : (it.user_annotation ? "改批注" : "批注")}</button>
               <button type="button" class="${revertBtnCls}" data-fd-action="revert" data-diff-id="${esc(it.id)}" ${busyMode ? "disabled" : ""}>${busyMode === "revert" ? "处理中…" : revertLabel}</button>
             </div>
           </div>
-          ${it.summary ? `<div class="fd-item-sum">${esc(it.summary)}</div>` : ""}
+          ${it.summary ? `<div class="fd-item-sum md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(it.summary, { compact: true, enableWikiLinks: true }) : esc(it.summary)}</div>` : ""}
           ${annotatedBanner}
           ${evHtml}
           ${noteRowHtml}
@@ -1751,6 +1756,8 @@ const TODAY_PULSE_STATE = {
   feedLimit: 15,
   editingRowKey: "",
   editDraft: "",
+  editPreviewMode: "edit",
+  expandedBodyKeys: {},
   openMenuKey: "",
   openMenuDropup: false,
   busyRowKey: "",
@@ -2076,7 +2083,10 @@ function _renderHomeProvenanceDrawer(row) {
       const visibleQuotes = showAll ? events : events.slice(0, 3);
       const distinctSources = Array.from(new Set(visibleQuotes.map((q) => q.sourceLabel).filter(Boolean)));
       const sharedSourceLabel = distinctSources.length === 1 ? distinctSources[0] : "";
-      const firstEpTitle = String(visibleQuotes[0].episodeTitle || "").trim();
+      const firstEpTitleRaw = String(visibleQuotes[0].episodeTitle || "").trim();
+      const firstEpTitle = typeof stripMarkdownForPreview === "function"
+        ? stripMarkdownForPreview(firstEpTitleRaw, 100)
+        : firstEpTitleRaw;
       const hasDistinctEpTitle = Boolean(firstEpTitle && firstEpTitle !== "未归属情景的原文" && firstEpTitle !== row.title);
       const canToggleMore = events.length > 3;
       const showEpHead = Boolean(hasDistinctEpTitle || sharedSourceLabel || totalEv > 3 || canToggleMore);
@@ -2115,13 +2125,19 @@ function _renderHomeProvenanceDrawer(row) {
         const metaSepHtml = metaChunks.join(`<span aria-hidden="true">·</span>`);
         const localTag = q.privacyTier === "local_only" ? `<span class="hb-prov-priv-local">仅本机</span>` : "";
         const qKey = `${row.rowKey}::${q.id || idx}`;
+        const collapsedQuoteText = typeof stripMarkdownForPreview === "function"
+          ? stripMarkdownForPreview(q.text, 220)
+          : q.text;
         const isLong = q.text.length > 150 || q.text.split("\n").length > 3;
         const isQuoteOpen = Boolean(quoteExpMap[qKey]);
         const quoteRoleCls = q.actorRole === "self" ? "is-self" : (q.actorRole === "ai" ? "is-ai" : "");
+        const quoteContentHtml = isQuoteOpen && typeof renderSafeMarkdown === "function"
+          ? renderSafeMarkdown(q.text, { compact: true, enableWikiLinks: true })
+          : esc(collapsedQuoteText);
         return `
           <div class="hb-prov-quote ${quoteRoleCls}">
             <div class="hb-prov-quote-meta">${metaSepHtml}${localTag}</div>
-            <div class="hb-prov-quote-text ${isQuoteOpen ? "is-expanded" : ""}">${esc(q.text)}</div>
+            <div class="hb-prov-quote-text ${isQuoteOpen ? "is-expanded md-prose md-prose--compact" : ""}">${quoteContentHtml}</div>
             ${isLong ? `
               <button
                 type="button"
@@ -2218,6 +2234,9 @@ const _HOME_BARE_LOCAL_PATH_RE = new RegExp(
 );
 
 function _homeCleanBody(rawBody) {
+  if (typeof stripMarkdownForPreview === "function") {
+    return stripMarkdownForPreview(rawBody, 0, { preserveNewlines: true });
+  }
   return String(rawBody || "")
     .replace(/\r\n?/g, "\n")
     .replace(/```[\s\S]*?```/g, " ")
@@ -2629,16 +2648,37 @@ function _renderHomeFeedCard(row, topoModel) {
 
   const scopeText = _homeVisibilityText(row.privacy, topoModel, row.project);
   let displayBody = row.body || "";
+  let renderBodySrc = String(row.rawBody || displayBody || "").trim();
   if (row.titleDerivedFromBody && displayBody && row.title) {
     if (displayBody === row.title) {
       displayBody = "";
+      renderBodySrc = "";
     } else if (displayBody.startsWith(row.title)) {
       const rest = displayBody.slice(row.title.length).replace(/^[：:，,。！？!?；;—–\-\s]+/, "").trim();
-      if (rest.length >= 10) displayBody = rest;
-      else if (!rest) displayBody = "";
+      if (rest.length >= 10) {
+        displayBody = rest;
+        if (renderBodySrc.startsWith(row.title)) {
+          const rawRest = renderBodySrc.slice(row.title.length).replace(/^[：:，,。！？!?；;—–\-\s]+/, "").trim();
+          if (rawRest.length >= 10) renderBodySrc = rawRest;
+        }
+      } else if (!rest) {
+        displayBody = "";
+        renderBodySrc = "";
+      }
     }
   }
-  const showBody = Boolean(displayBody && displayBody !== row.title);
+  const showBody = Boolean((displayBody && displayBody !== row.title) || (renderBodySrc && renderBodySrc !== row.title));
+  const isLongBody = Boolean(showBody && (displayBody.length > 340 || renderBodySrc.split("\n").length > 8));
+  const isBodyExpanded = Boolean(TODAY_PULSE_STATE.expandedBodyKeys && TODAY_PULSE_STATE.expandedBodyKeys[row.rowKey]);
+  const bodyHtml = showBody
+    ? (typeof renderSafeMarkdown === "function"
+        ? renderSafeMarkdown(renderBodySrc, { compact: true, enableWikiLinks: true })
+        : esc(displayBody))
+    : "";
+  const collapsedSummaryPreview = showBody && typeof stripMarkdownForPreview === "function"
+    ? stripMarkdownForPreview(renderBodySrc, 160)
+    : displayBody;
+  const editPreviewMode = TODAY_PULSE_STATE.editPreviewMode === "preview" ? "preview" : "edit";
   const closedProvLabel = (row.primarySource === "knowledge" || row.primarySource === "knowledge_vault")
     ? "来源知识页"
     : ((row.evidenceCount === 0 && row.isManualOnly) ? "查看详情" : "查看来源原话");
@@ -2658,19 +2698,40 @@ function _renderHomeFeedCard(row, topoModel) {
 
       <div class="hb-fcard-title">${esc(row.title)}</div>
 
-      ${showBody ? `<div class="hb-fcard-body">${esc(displayBody)}</div>` : ""}
+      ${showBody ? `
+        <div class="hb-fcard-body md-prose md-prose--compact${isLongBody && !isBodyExpanded ? " is-clamped" : ""}" data-preview-excerpt="${esc(collapsedSummaryPreview)}">${bodyHtml}</div>
+        ${isLongBody ? `
+          <button
+            type="button"
+            class="hb-fcard-expand"
+            data-home-action="toggle-card-body"
+            data-row-key="${esc(row.rowKey)}"
+            aria-expanded="${isBodyExpanded ? "true" : "false"}"
+          >${isBodyExpanded ? "收起全文" : "展开完整内容"}</button>
+        ` : ""}
+      ` : ""}
 
-      ${row.note ? `<div class="hb-fcard-note">批注 · ${esc(row.note)}</div>` : ""}
+      ${row.note ? `<div class="hb-fcard-note">批注 · ${typeof _mdInline === "function" ? _mdInline(esc(row.note)) : esc(row.note)}</div>` : ""}
 
       ${isEditing ? `
         <div class="hb-fcard-editor">
+          <div class="md-editor-bar">
+            <span class="md-editor-hint">支持 Markdown 批注（回车保存，Esc 取消）</span>
+            <div class="md-seg md-editor-seg" role="tablist" aria-label="批注编辑与预览">
+              <button type="button" class="md-seg-btn ${editPreviewMode !== "preview" ? "on" : ""}" role="tab" aria-selected="${editPreviewMode !== "preview" ? "true" : "false"}" data-home-action="set-edit-mode" data-mode="edit">编辑</button>
+              <button type="button" class="md-seg-btn ${editPreviewMode === "preview" ? "on" : ""}" role="tab" aria-selected="${editPreviewMode === "preview" ? "true" : "false"}" data-home-action="set-edit-mode" data-mode="preview">预览</button>
+            </div>
+          </div>
           <textarea
-            class="hb-edit-textarea"
+            class="hb-edit-textarea ${editPreviewMode === "preview" ? "hidden" : ""}"
             rows="2"
             data-home-edit-key="${esc(row.rowKey)}"
             placeholder="写一句补充或纠正（回车保存，Esc 取消）…"
             aria-label="批注内容"
           >${esc(TODAY_PULSE_STATE.editDraft)}</textarea>
+          ${editPreviewMode === "preview" ? `
+            <div class="md-editor-preview md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(TODAY_PULSE_STATE.editDraft, { compact: true, emptyText: "（暂无批注预览内容）" }) : esc(TODAY_PULSE_STATE.editDraft)}</div>
+          ` : ""}
           <div class="hb-editor-acts">
             <button type="button" class="md-btn md-btn--text md-btn--compact" data-home-action="cancel-edit">取消</button>
             <button type="button" class="md-btn md-btn--filled md-btn--compact" data-home-action="save-edit" data-row-key="${esc(row.rowKey)}" ${isBusy ? "disabled" : ""}>${isBusy ? "保存中…" : "保存"}</button>
@@ -3881,14 +3942,27 @@ function _bindTodayActions(host) {
         TODAY_PULSE_STATE.openMenuKey = "";
         TODAY_PULSE_STATE.editingRowKey = rk;
         TODAY_PULSE_STATE.editDraft = (row && row.note) || "";
+        TODAY_PULSE_STATE.editPreviewMode = "edit";
         renderTodayFeedSlot();
         const inp = host.querySelector("[data-home-edit-key]");
         if (inp && typeof inp.focus === "function") inp.focus();
+      } else if (hAct === "set-edit-mode") {
+        TODAY_PULSE_STATE.editPreviewMode = homeBtn.dataset.mode === "preview" ? "preview" : "edit";
+        renderTodayFeedSlot();
+      } else if (hAct === "toggle-card-body") {
+        const rk = homeBtn.dataset.rowKey || "";
+        if (rk) {
+          const map = TODAY_PULSE_STATE.expandedBodyKeys || (TODAY_PULSE_STATE.expandedBodyKeys = {});
+          map[rk] = !map[rk];
+          renderTodayFeedSlot();
+        }
       } else if (hAct === "cancel-edit") {
         TODAY_PULSE_STATE.editingRowKey = "";
         TODAY_PULSE_STATE.editDraft = "";
+        TODAY_PULSE_STATE.editPreviewMode = "edit";
         renderTodayFeedSlot();
       } else if (hAct === "save-edit") {
+        TODAY_PULSE_STATE.editPreviewMode = "edit";
         submitHomeRowAnnotation(homeBtn.dataset.rowKey || "");
       } else if (hAct === "toggle-row-privacy") {
         toggleHomeRowPrivacy(homeBtn.dataset.rowKey || "");

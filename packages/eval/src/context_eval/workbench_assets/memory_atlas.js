@@ -109,6 +109,10 @@ function _maStateInit() {
   if (typeof STATE.maGraphZoomPct !== "number") STATE.maGraphZoomPct = 100;
   if (STATE.maSelectedEpisodeNode === undefined) STATE.maSelectedEpisodeNode = null;
   if (STATE.maPendingSelectTarget === undefined) STATE.maPendingSelectTarget = null;
+  if (STATE.maEditPreviewMode !== "preview") STATE.maEditPreviewMode = "edit";
+  if (STATE.maComposePreviewMode !== "preview") STATE.maComposePreviewMode = "edit";
+  if (typeof STATE.maFbPreviewOpen !== "boolean") STATE.maFbPreviewOpen = false;
+  if (typeof STATE.maFbNoteDraft !== "string") STATE.maFbNoteDraft = "";
 }
 
 function _maSourceLabel(src) {
@@ -327,6 +331,9 @@ function _maStripMarkdownLinks(rawText) {
 }
 
 function _maCleanMarkdownPlain(text) {
+  if (typeof stripMarkdownForPreview === "function") {
+    return stripMarkdownForPreview(text, 0, { preserveNewlines: true });
+  }
   return _maStripMarkdownLinks(text)
     .replace(/^#{1,6}\s+/gm, "")
     .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
@@ -341,6 +348,9 @@ function _maCleanMarkdownPlain(text) {
 }
 
 function _maCleanMarkdownHtml(text) {
+  if (typeof renderSafeMarkdown === "function") {
+    return renderSafeMarkdown(text, { compact: true, enableWikiLinks: true, emptyText: "" });
+  }
   const escaped = esc(_maStripMarkdownLinks(text));
   return escaped
     .replace(/^#{1,6}\s+/gm, "")
@@ -1340,6 +1350,11 @@ function navigateToMemoryItem(itemId, artifactKind, opts) {
   STATE.maSelectedProfileKey = null;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
+  STATE.maEditDraft = null;
+  STATE.maEditPreviewMode = "edit";
+  STATE.maComposePreviewMode = "edit";
+  STATE.maFbPreviewOpen = false;
+  STATE.maFbNoteDraft = "";
   STATE.maMoreMenuOpen = false;
   STATE.maProjectPopOpen = false;
   STATE.maSelectedKey = `${kind}:${id}`;
@@ -1905,9 +1920,13 @@ function _maNormalizeSupersessionChain(provData, currentId) {
 // ==================== Left Scannable Editorial Rail Renderers (REC-256) ====================
 
 function _maRailPreview(it) {
-  const raw = _maCleanMarkdownPlain(it && it.body ? it.body : "").replace(/\s+/g, " ").trim();
+  const raw = typeof stripMarkdownForPreview === "function"
+    ? stripMarkdownForPreview(it && it.body ? it.body : "", 0)
+    : _maCleanMarkdownPlain(it && it.body ? it.body : "").replace(/\s+/g, " ").trim();
   if (!raw || _maIsDuplicateTitleBody(it && it.title, raw)) return "";
-  return raw.length > 68 ? `${raw.slice(0, 66)}…` : raw;
+  return typeof stripMarkdownForPreview === "function"
+    ? stripMarkdownForPreview(raw, 68)
+    : (raw.length > 68 ? `${raw.slice(0, 66)}…` : raw);
 }
 
 function _maRenderRailRow(it, isSelected, opts) {
@@ -2069,9 +2088,9 @@ function _maRenderAboutProfileStrip(part, memoryCount) {
                 aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === tr.key ? "true" : "false"}"
                 data-ma-action="select-profile-item"
                 data-profile-key="${esc(tr.key)}"
-                title="${esc(tr.title)}"
+                title="${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(tr.title, 100) : tr.title)}"
               >
-                <span class="mv2-rail-title">${esc(tr.title)}</span>
+                <span class="mv2-rail-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(tr.title, 90) : tr.title)}</span>
                 <span class="mv2-rail-foot">
                   <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(tr.kind_label || "长期画像")}</span></span>
                 </span>
@@ -2085,9 +2104,9 @@ function _maRenderAboutProfileStrip(part, memoryCount) {
                 aria-selected="${!STATE.maShowCompose && STATE.maSelectedProfileKey === fc.key ? "true" : "false"}"
                 data-ma-action="select-profile-item"
                 data-profile-key="${esc(fc.key)}"
-                title="${esc(fc.title)}"
+                title="${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(fc.title, 100) : fc.title)}"
               >
-                <span class="mv2-rail-title">${esc(fc.title)}</span>
+                <span class="mv2-rail-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(fc.title, 90) : fc.title)}</span>
                 <span class="mv2-rail-foot">
                   <span class="mv2-rail-foot-l"><span class="mv2-rail-kind">${esc(fc.project_display || "近期焦点")}</span></span>
                   ${fc.remain ? `<span class="mv2-rail-meta tnum">${esc(fc.remain)}</span>` : ""}
@@ -2199,6 +2218,7 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
     tags: "",
   };
   const projDisabled = dr.scope !== "project";
+  const composeMode = STATE.maComposePreviewMode === "preview" ? "preview" : "edit";
   return `
     <div class="mv2-sheet ma-sheet ma-form-sheet">
       <div class="mv2-sheet-util">
@@ -2218,7 +2238,19 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
       </div>
       <div class="edit-grid ma-form-grid">
         <div class="edit-field full"><label for="ma_new_title">标题</label><input id="ma_new_title" type="text" data-ma-draft="title" value="${esc(dr.title)}" placeholder="用一句话概括这条记忆或决策…" /></div>
-        <div class="edit-field full"><label for="ma_new_body">详细说明</label><textarea id="ma_new_body" style="min-height:112px;" data-ma-draft="body" placeholder="写明约束条件、理由、偏好细节或操作步骤…">${esc(dr.body)}</textarea></div>
+        <div class="edit-field full">
+          <div class="md-editor-bar">
+            <label for="ma_new_body">详细说明（支持 Markdown）</label>
+            <div class="md-seg md-editor-seg" role="tablist" aria-label="新记忆编辑与预览">
+              <button type="button" class="md-seg-btn ${composeMode !== "preview" ? "on" : ""}" role="tab" aria-selected="${composeMode !== "preview" ? "true" : "false"}" data-ma-action="set-compose-mode" data-mode="edit">编辑</button>
+              <button type="button" class="md-seg-btn ${composeMode === "preview" ? "on" : ""}" role="tab" aria-selected="${composeMode === "preview" ? "true" : "false"}" data-ma-action="set-compose-mode" data-mode="preview">预览</button>
+            </div>
+          </div>
+          <textarea id="ma_new_body" class="${composeMode === "preview" ? "hidden" : ""}" style="min-height:112px;" data-ma-draft="body" placeholder="写明约束条件、理由、偏好细节或操作步骤…">${esc(dr.body)}</textarea>
+          ${composeMode === "preview" ? `
+            <div class="md-editor-preview md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(dr.body, { enableWikiLinks: true, emptyText: "（输入 Markdown 后可在此实时预览）" }) : esc(dr.body)}</div>
+          ` : ""}
+        </div>
         <div class="edit-field"><label for="ma_new_scope">生效范围</label><select id="ma_new_scope" data-ma-draft="scope"><option value="global" ${dr.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${dr.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${dr.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
         <div class="edit-field" id="ma_new_proj_field" style="${projDisabled ? "opacity:0.55;" : ""}"><label for="ma_new_proj">归属项目</label><input id="ma_new_proj" type="text" data-ma-draft="project" value="${esc(projDisabled ? "" : dr.project)}" placeholder="${projDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${projDisabled ? "disabled" : ""} /></div>
         <div class="edit-field"><label for="ma_new_priv">可见性</label><select id="ma_new_priv" data-ma-draft="privacy_tier"><option value="shareable" ${dr.privacy_tier !== "local_only" ? "selected" : ""}>Agent 可用</option><option value="local_only" ${dr.privacy_tier === "local_only" ? "selected" : ""}>仅本机</option></select></div>
@@ -2235,7 +2267,10 @@ function _maRenderComposeDrawer(defaultLens, activeProject) {
 function _maRenderProfileCard(profItem) {
   if (!profItem) return "";
   const isFocus = profItem.profile_kind === "focus";
-  const displayTitle = isFocus && profItem.body ? profItem.body : profItem.title;
+  const rawTitleTxt = isFocus && profItem.body ? profItem.body : profItem.title;
+  const displayTitle = typeof stripMarkdownForPreview === "function"
+    ? stripMarkdownForPreview(rawTitleTxt, 120, { keepHtmlTags: true })
+    : rawTitleTxt;
   const metaLine = isFocus && profItem.project_display
     ? `${profItem.project_display} · ${profItem.scope}`
     : profItem.scope;
@@ -2259,7 +2294,7 @@ function _maRenderProfileCard(profItem) {
       </div>
       <h2 class="ma-sheet-title mv2-sheet-title">${esc(displayTitle)}</h2>
       <div class="mv2-sheet-meta">${esc(metaLine)}</div>
-      ${showBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose"><p>${esc(profItem.body)}</p></div>` : ""}
+      ${showBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(profItem.body, { enableWikiLinks: true }) : `<p>${esc(profItem.body)}</p>`}</div>` : ""}
       <div class="mv2-evidence-sec">
         <div class="mv2-ev-static">${isFocus ? "近期焦点由日常对话自动汇总，到期后自动衰减，无需手动维护。" : "来自你的长期个人画像，AI 协作时会自动参考。"}</div>
       </div>
@@ -2360,13 +2395,13 @@ function _maRenderEvidenceDisclosure(cur, prov) {
                                       ${turnActor ? `<span>· ${esc(turnActor)}</span>` : ""}
                                       ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
                                     </div>
-                                    <div class="ma-turn-body ${isCited ? "" : "is-ctx-clamped"}">${_maCleanMarkdownHtml(turnRaw)}</div>
+                                    <div class="ma-turn-body md-prose md-prose--compact ${isCited ? "" : "is-ctx-clamped"}">${_maCleanMarkdownHtml(turnRaw)}</div>
                                   </div>
                                 `;
                               }).join("")}
                             </div>
                           ` : `
-                            <div class="ma-ev-body ${isExpanded ? "" : "is-clamped"}">${_maCleanMarkdownHtml(rawBody)}</div>
+                            <div class="ma-ev-body md-prose md-prose--compact ${isExpanded ? "" : "is-clamped"}">${_maCleanMarkdownHtml(rawBody)}</div>
                           `}
                           <div class="ma-ev-foot">
                             <div class="ma-ev-meta">
@@ -2500,7 +2535,7 @@ function _maRenderSupersessionSection(cur, prov) {
                 <span class="ma-leaf-kind">${step.is_current ? "当前查看" : (step.status === "active" ? "生效中" : (step.status === "superseded" ? "已被取代" : esc(step.status)))}</span>
                 ${step.valid_at ? `<span class="mono ma-ev-time">${esc(fmtTimeShort(step.valid_at))}</span>` : ""}
               </span>
-              ${step.body ? `<span class="ma-chain-excerpt">${esc(step.body.slice(0, 140))}</span>` : ""}
+              ${step.body ? `<span class="ma-chain-excerpt">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(step.body, 140) : step.body.slice(0, 140))}</span>` : ""}
             </span>
           </button>
         `).join("")}
@@ -2575,6 +2610,7 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
           ${proposal ? _maReviewProposalBtn(cur.id) : `
           ${isEditing ? "" : `
             ${_maRenderCenterActionBtn(cur.artifact_type, cur.id, cur.title)}
+            <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="copy-markdown" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" title="复制 Markdown 原文">复制 Markdown</button>
             <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="toggle-edit" data-id="${esc(cur.id)}">编辑</button>
             <label class="md-switch-wrap mv2-priv-toggle">
               <span class="mv2-priv-lbl">${esc(priv.label)}</span>
@@ -2620,23 +2656,47 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
       </div>
 
       ${isEditing ? (() => {
-        const edProjDisabled = cur.scope !== "project";
+        const draft = (STATE.maEditDraft && STATE.maEditDraft.id === cur.id) ? STATE.maEditDraft : {
+          id: cur.id,
+          title: cur.raw_title || cur.title,
+          body: cur.body || "",
+          kind: cur.kind,
+          scope: cur.scope,
+          project: cur.project || "",
+          privacy_tier: isAllow ? "shareable" : "local_only",
+          tags: (cur.tags || []).join(", "),
+        };
+        const edProjDisabled = draft.scope !== "project";
+        const edAllow = draft.privacy_tier !== "local_only";
+        const editMode = STATE.maEditPreviewMode === "preview" ? "preview" : "edit";
         return `
         <div class="ma-edit-panel ma-form-sheet">
           <div class="ma-sec-title">编辑${cur.artifact_type === "decision" ? "决策" : "记忆"}</div>
           <div class="edit-grid ma-form-grid">
-            <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" value="${esc(cur.raw_title || cur.title)}" /></div>
-            <div class="edit-field full"><label for="ma_ed_body">详细说明</label><textarea id="ma_ed_body" style="min-height:120px;">${esc(cur.body)}</textarea></div>
+            <div class="edit-field full"><label for="ma_ed_title">标题</label><input id="ma_ed_title" type="text" data-ma-ed-draft="title" value="${esc(draft.title)}" /></div>
+            <div class="edit-field full">
+              <div class="md-editor-bar">
+                <label for="ma_ed_body">详细说明（支持 Markdown）</label>
+                <div class="md-seg md-editor-seg" role="tablist" aria-label="编辑与预览切换">
+                  <button type="button" class="md-seg-btn ${editMode !== "preview" ? "on" : ""}" role="tab" aria-selected="${editMode !== "preview" ? "true" : "false"}" data-ma-action="set-edit-mode" data-mode="edit">编辑</button>
+                  <button type="button" class="md-seg-btn ${editMode === "preview" ? "on" : ""}" role="tab" aria-selected="${editMode === "preview" ? "true" : "false"}" data-ma-action="set-edit-mode" data-mode="preview">预览</button>
+                </div>
+              </div>
+              <textarea id="ma_ed_body" class="${editMode === "preview" ? "hidden" : ""}" data-ma-ed-draft="body" style="min-height:120px;">${esc(draft.body)}</textarea>
+              ${editMode === "preview" ? `
+                <div class="md-editor-preview md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(draft.body, { enableWikiLinks: true, emptyText: "（暂无正文预览）" }) : esc(draft.body)}</div>
+              ` : ""}
+            </div>
             ${cur.artifact_type === "memory" ? `
-              <div class="edit-field"><label for="ma_ed_kind">记忆类型</label><select id="ma_ed_kind">${ATLAS_KIND_CATALOG.filter((t) => t.key !== "decision").map((t) => `<option value="${esc(t.key)}" ${cur.kind === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
-              <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
-              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
-              <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" value="${esc(edProjDisabled ? "" : cur.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
-              <div class="edit-field full"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" value="${esc(cur.tags.join(", "))}" placeholder="空格或逗号分隔" /></div>
+              <div class="edit-field"><label for="ma_ed_kind">记忆类型</label><select id="ma_ed_kind" data-ma-ed-draft="kind">${ATLAS_KIND_CATALOG.filter((t) => t.key !== "decision").map((t) => `<option value="${esc(t.key)}" ${draft.kind === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select></div>
+              <div class="edit-field"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv" data-ma-ed-draft="privacy_tier"><option value="shareable" ${edAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!edAllow ? "selected" : ""}>仅本机</option></select></div>
+              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope" data-ma-ed-draft="scope"><option value="global" ${draft.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${draft.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${draft.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
+              <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" data-ma-ed-draft="project" value="${esc(edProjDisabled ? "" : draft.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
+              <div class="edit-field full"><label for="ma_ed_tags">标签</label><input id="ma_ed_tags" type="text" data-ma-ed-draft="tags" value="${esc(draft.tags)}" placeholder="空格或逗号分隔" /></div>
             ` : `
-              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope"><option value="global" ${cur.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${cur.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${cur.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
-              <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" value="${esc(edProjDisabled ? "" : cur.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
-              <div class="edit-field full"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv"><option value="shareable" ${isAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!isAllow ? "selected" : ""}>仅本机</option></select></div>
+              <div class="edit-field"><label for="ma_ed_scope">生效范围</label><select id="ma_ed_scope" data-ma-ed-draft="scope"><option value="global" ${draft.scope === "global" ? "selected" : ""}>全局生效</option><option value="project" ${draft.scope === "project" ? "selected" : ""}>仅指定项目</option><option value="ephemeral" ${draft.scope === "ephemeral" ? "selected" : ""}>短期生效（7 天）</option></select></div>
+              <div class="edit-field" id="ma_ed_proj_field" style="${edProjDisabled ? "opacity:0.55;" : ""}"><label for="ma_ed_proj">归属项目</label><input id="ma_ed_proj" type="text" data-ma-ed-draft="project" value="${esc(edProjDisabled ? "" : draft.project)}" placeholder="${edProjDisabled ? "仅指定项目时可填写" : "输入项目名，如 raw-memory"}" ${edProjDisabled ? "disabled" : ""} /></div>
+              <div class="edit-field full"><label for="ma_ed_priv">可见性</label><select id="ma_ed_priv" data-ma-ed-draft="privacy_tier"><option value="shareable" ${edAllow ? "selected" : ""}>Agent 可用</option><option value="local_only" ${!edAllow ? "selected" : ""}>仅本机</option></select></div>
             `}
           </div>
           <div class="ma-row-end ma-form-actions">
@@ -2673,14 +2733,21 @@ function _maRenderArtifactDrawer(cur, projectProfiles) {
         <article class="mv2-sheet-hero">
           <h2 class="ma-sheet-title mv2-sheet-title">${esc(cur.title)}</h2>
           <div class="mv2-sheet-meta">${esc(metaParts.join(" · "))}</div>
-          ${showDetailBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(finalBodySrc) : esc(finalBodySrc)}</div>` : ""}
+          ${showDetailBody ? `<div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(finalBodySrc, { enableWikiLinks: true }) : esc(finalBodySrc)}</div>` : ""}
         </article>
       `;
       })()}
 
       ${fbOpen ? `
         <div class="mv2-fb-inline">
-          <input id="ma_fb_note" type="text" class="ma-fb-input" placeholder="写下批注或纠偏说明（如：补充边界条件、已经过时、限定某个项目…）" />
+          <div class="md-editor-bar">
+            <span class="md-editor-hint">支持 Markdown 批注</span>
+            <button type="button" class="ma-ev-btn ${STATE.maFbPreviewOpen ? "is-open" : ""}" data-ma-action="toggle-fb-preview">${STATE.maFbPreviewOpen ? "返回编辑" : "预览"}</button>
+          </div>
+          <input id="ma_fb_note" type="text" class="ma-fb-input ${STATE.maFbPreviewOpen ? "hidden" : ""}" value="${esc(STATE.maFbNoteDraft || "")}" placeholder="写下批注或纠偏说明（如：补充边界条件、已经过时、限定某个项目…）" />
+          ${STATE.maFbPreviewOpen ? `
+            <div class="md-editor-preview md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(STATE.maFbNoteDraft || "", { compact: true, emptyText: "（输入批注后可预览效果）" }) : esc(STATE.maFbNoteDraft || "")}</div>
+          ` : ""}
           <div class="ma-fb-acts">
             <div class="ma-fb-btns">
               <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-ma-action="feedback-submit" data-kind="${esc(cur.artifact_type)}" data-id="${esc(cur.id)}" data-verdict="annotated">保存批注</button>
@@ -2773,12 +2840,12 @@ function _maRenderReverseRawDrawer(rawId) {
                         ${turnActor ? `<span>· ${esc(turnActor)}</span>` : ""}
                         ${t.t_start ? `<span class="mono">· ${esc(fmtTimeShort(t.t_start))}</span>` : ""}
                       </div>
-                      <div class="ma-turn-body">${_maCleanMarkdownHtml(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
+                      <div class="ma-turn-body md-prose md-prose--compact">${_maCleanMarkdownHtml(isCited && rawFullTxt ? rawFullTxt : (t.quote || ""))}</div>
                     </div>
                   `;
                 }).join("")}
               </div>
-            ` : `<div class="ma-ev-body">${_maCleanMarkdownHtml(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
+            ` : `<div class="ma-ev-body md-prose md-prose--compact">${_maCleanMarkdownHtml(rawFullTxt || target.body_preview || target.body_text || target.snippet || target.text || "（无正文摘录）")}</div>`}
           </div>
         </section>
       ` : ""}
@@ -2810,7 +2877,7 @@ function _maRenderReverseRawDrawer(rawId) {
             ${l1Links.map((lk) => `
               <button type="button" class="ma-related-row" data-ma-action="inspect-raw" data-raw-id="${esc(lk.peer_raw_id || "")}">
                 <span class="ma-leaf-kind">${esc(lk.peer_source_label || _maSourceLabel(lk.peer_source))}</span>
-                <span class="ma-related-title">${esc(lk.peer_title || lk.peer_snippet || lk.peer_raw_id || "")}</span>
+                <span class="ma-related-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(lk.peer_title || lk.peer_snippet || lk.peer_raw_id || "", 120) : (lk.peer_title || lk.peer_snippet || lk.peer_raw_id || ""))}</span>
                 <span class="ma-chev">→</span>
               </button>
             `).join("")}
@@ -2879,7 +2946,7 @@ function _maRenderEpisodeDrawer(epNode) {
       <div class="mv2-sheet-hero">
         <h2 class="ma-sheet-title mv2-sheet-title">${esc(epNode.label || epNode.id)}</h2>
         <div class="mv2-sheet-meta">${[epNode.project || "", rangeTxt || ""].filter(Boolean).map(esc).join(" · ")}</div>
-        ${meta.summary || epNode.sublabel ? `<div class="ma-sheet-body mv2-sheet-body">${esc(meta.summary || epNode.sublabel || "")}</div>` : ""}
+        ${meta.summary || epNode.sublabel ? `<div class="ma-sheet-body mv2-sheet-body md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(meta.summary || epNode.sublabel || "", { compact: true, enableWikiLinks: true }) : esc(meta.summary || epNode.sublabel || "")}</div>` : ""}
       </div>
       <section class="ma-sheet-section">
         <div class="ma-sec-title">该情景衍生的记忆与决策（${artPeers.length}）</div>
@@ -3284,9 +3351,10 @@ function _maRenderHistoryView(atlas, part, projectProfiles) {
                     <div class="mv2-history-expand-meta">
                       <span class="mv2-kind-pill">${esc(it.kind_label)}</span>
                       <span>${esc(projLabel)} · ${esc(statusText)}</span>
+                      <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="copy-markdown" data-kind="${esc(it.artifact_type)}" data-id="${esc(it.id)}" title="复制 Markdown 原文">复制 Markdown</button>
                       <button type="button" class="md-btn md-btn--text md-btn--compact mv2-util-btn" data-ma-action="open-graph-ego" data-kind="${esc(it.artifact_type)}" data-id="${esc(it.id)}" data-label="${esc(it.title)}">${_MA_SVG.graph}<span>关系图</span></button>
                     </div>
-                    <div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(it.body || "（暂无详细正文）") : esc(it.body || "（暂无详细正文）")}</div>
+                    <div class="ma-sheet-body mv2-sheet-body md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(it.body || "（暂无详细正文）", { enableWikiLinks: true }) : esc(it.body || "（暂无详细正文）")}</div>
                     ${_maRenderSupersessionSection(it, prov)}
                     ${_maRenderEvidenceDisclosure(it, prov)}
                   </div>
@@ -3631,6 +3699,22 @@ function _maCaptureComposeDraft() {
   };
 }
 
+function _maCaptureEditDraft() {
+  const titleEl = document.getElementById("ma_ed_title");
+  if (!titleEl || !STATE.maEditingId) return;
+  const prev = (STATE.maEditDraft && STATE.maEditDraft.id === STATE.maEditingId) ? STATE.maEditDraft : {};
+  STATE.maEditDraft = {
+    id: STATE.maEditingId,
+    title: titleEl.value || "",
+    body: document.getElementById("ma_ed_body")?.value || "",
+    kind: document.getElementById("ma_ed_kind")?.value || prev.kind || "fact",
+    scope: document.getElementById("ma_ed_scope")?.value || prev.scope || "global",
+    project: document.getElementById("ma_ed_proj")?.value ?? prev.project ?? "",
+    privacy_tier: document.getElementById("ma_ed_priv")?.value || prev.privacy_tier || "shareable",
+    tags: document.getElementById("ma_ed_tags")?.value ?? prev.tags ?? "",
+  };
+}
+
 function _maSelectItem(kind, id, opts) {
   if (!id) return;
   const fromTree = Boolean(opts && opts.fromTree);
@@ -3653,6 +3737,11 @@ function _maSelectItem(kind, id, opts) {
   STATE.maSelectedProfileKey = null;
   STATE.maShowCompose = false;
   STATE.maEditingId = null;
+  STATE.maEditDraft = null;
+  STATE.maEditPreviewMode = "edit";
+  STATE.maComposePreviewMode = "edit";
+  STATE.maFbPreviewOpen = false;
+  STATE.maFbNoteDraft = "";
   STATE.maMoreMenuOpen = false;
   STATE.maProjectPopOpen = false;
   STATE.maSelectedKey = `${kind}:${id}`;
@@ -3731,6 +3820,8 @@ async function _maSaveStudioEdit(id, artifactType) {
       return;
     }
     STATE.maEditingId = null;
+    STATE.maEditDraft = null;
+    STATE.maEditPreviewMode = "edit";
     STATE.maProvenanceCache = {};
     if (d.id && d.id !== id && artifactType === "decision") {
       STATE.maSelectedKey = `decision:${d.id}`;
@@ -4694,6 +4785,9 @@ function _maBindEvents(host) {
     } else if (act === "toggle-compose") {
       STATE.maShowCompose = !STATE.maShowCompose;
       STATE.maEditingId = null;
+      STATE.maEditDraft = null;
+      STATE.maEditPreviewMode = "edit";
+      STATE.maComposePreviewMode = "edit";
       STATE.maReverseRawId = null;
       STATE.maSelectedEpisodeNode = null;
       STATE.maMoreMenuOpen = false;
@@ -4703,6 +4797,9 @@ function _maBindEvents(host) {
     } else if (act === "open-compose") {
       STATE.maShowCompose = true;
       STATE.maEditingId = null;
+      STATE.maEditDraft = null;
+      STATE.maEditPreviewMode = "edit";
+      STATE.maComposePreviewMode = "edit";
       STATE.maReverseRawId = null;
       STATE.maSelectedEpisodeNode = null;
       STATE.maMoreMenuOpen = false;
@@ -4711,10 +4808,15 @@ function _maBindEvents(host) {
     } else if (act === "close-compose") {
       STATE.maShowCompose = false;
       STATE.maComposeDraft = null;
+      STATE.maComposePreviewMode = "edit";
       renderMemory();
     } else if (act === "set-compose-type") {
       _maCaptureComposeDraft();
       STATE.maComposeType = btn.dataset.value || "preference";
+      renderMemory();
+    } else if (act === "set-compose-mode") {
+      _maCaptureComposeDraft();
+      STATE.maComposePreviewMode = btn.dataset.mode === "preview" ? "preview" : "edit";
       renderMemory();
     } else if (act === "create-submit") {
       _maCreateStudioItem();
@@ -4723,12 +4825,25 @@ function _maBindEvents(host) {
       const id = btn.dataset.id || "";
       STATE.maMoreMenuOpen = false;
       STATE.maEditingId = STATE.maEditingId === id ? null : id;
+      STATE.maEditDraft = null;
+      STATE.maEditPreviewMode = "edit";
+      renderMemory();
+    } else if (act === "set-edit-mode") {
+      _maCaptureEditDraft();
+      STATE.maEditPreviewMode = btn.dataset.mode === "preview" ? "preview" : "edit";
       renderMemory();
     } else if (act === "cancel-edit") {
       STATE.maEditingId = null;
+      STATE.maEditDraft = null;
+      STATE.maEditPreviewMode = "edit";
       renderMemory();
     } else if (act === "save-edit") {
       _maSaveStudioEdit(btn.dataset.id || "", btn.dataset.kind || "memory");
+    } else if (act === "toggle-fb-preview") {
+      const noteEl = document.getElementById("ma_fb_note");
+      if (noteEl) STATE.maFbNoteDraft = noteEl.value || "";
+      STATE.maFbPreviewOpen = !STATE.maFbPreviewOpen;
+      renderMemory();
     } else if (act === "toggle-privacy") {
       STATE.maMoreMenuOpen = false;
       _maTogglePrivacy(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.tier || "local_only");
@@ -4754,8 +4869,32 @@ function _maBindEvents(host) {
       renderMemory();
       _maRestoreItem(id, kind);
     } else if (act === "feedback-submit") {
-      const note = (document.getElementById("ma_fb_note")?.value || "").trim();
+      const note = (document.getElementById("ma_fb_note")?.value || STATE.maFbNoteDraft || "").trim();
+      STATE.maFbPreviewOpen = false;
+      STATE.maFbNoteDraft = "";
       _maSubmitFeedback(btn.dataset.id || "", btn.dataset.kind || "memory", btn.dataset.verdict || "annotated", note);
+    } else if (act === "copy-markdown") {
+      ev.stopPropagation();
+      const id = btn.dataset.id || "";
+      const kind = btn.dataset.kind || "memory";
+      const allItems = _maAllItemsFromAtlas(STATE.memAtlas);
+      let cur = allItems.find((x) => x.id === id && x.artifact_type === kind);
+      if (!cur) {
+        const cached = STATE.maProvenanceCache[_maProvCacheKey(kind, id)];
+        if (cached && cached.target) cur = _maNormalizeArtifact(cached.target, kind);
+      }
+      if (cur) {
+        const rawBody = String(cur.body || "").trim();
+        const rawTitle = String(cur.raw_title || cur.title || "").trim();
+        const mdPayload = rawBody && /^(?:---|#\s)/.test(rawBody)
+          ? rawBody
+          : (rawTitle ? `# ${rawTitle}\n\n${rawBody}` : rawBody);
+        if (typeof copyTextVal === "function") {
+          copyTextVal(mdPayload, "已复制 Markdown 原文");
+        } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(mdPayload).then(() => showToast("已复制 Markdown 原文")).catch(() => {});
+        }
+      }
     } else if (act === "copy-artifact") {
       ev.stopPropagation();
       const id = btn.dataset.id || "";
@@ -4800,6 +4939,10 @@ function _maBindEvents(host) {
       }, 220);
     } else if (t.dataset && t.dataset.maDraft) {
       _maCaptureComposeDraft();
+    } else if (t.dataset && t.dataset.maEdDraft) {
+      _maCaptureEditDraft();
+    } else if (t.id === "ma_fb_note") {
+      STATE.maFbNoteDraft = t.value || "";
     }
   });
 
@@ -4827,8 +4970,11 @@ function _maBindEvents(host) {
         if (!isProj) projInp.value = "";
       }
       if (projField) projField.style.opacity = isProj ? "" : "0.55";
+      _maCaptureEditDraft();
     } else if (t.dataset && t.dataset.maDraft) {
       _maCaptureComposeDraft();
+    } else if (t.dataset && t.dataset.maEdDraft) {
+      _maCaptureEditDraft();
     }
   });
 

@@ -507,8 +507,11 @@ let _toastActionCb = null;
 function showToast(msg, opts) {
   const el = document.getElementById("toast");
   if (!el) return;
-  const text = String(msg ?? "");
-  const isErr = _isErrorToastMessage(text, opts);
+  const rawText = String(msg ?? "");
+  const isErr = _isErrorToastMessage(rawText, opts);
+  const text = (!isErr && (!opts || opts.stripMarkdown !== false) && typeof stripMarkdownForPreview === "function")
+    ? stripMarkdownForPreview(rawText, 0)
+    : rawText;
   const hasAction = Boolean(opts && opts.actionLabel && typeof opts.onAction === "function");
   el.classList.toggle("is-error", isErr);
   el.classList.toggle("has-action", isErr || hasAction);
@@ -621,17 +624,25 @@ function formatReadableTitle(rawTitle, body) {
   if (!raw) return raw;
   const prefMatch = raw.match(_PREFIXED_SNAKE_TITLE_RE);
   const isPureSnake = _SNAKE_CASE_TITLE_RE.test(raw);
-  if (!isPureSnake && !prefMatch) return raw;
+  if (!isPureSnake && !prefMatch) {
+    if (typeof stripMarkdownForPreview === "function" && /(?:^#{1,6}\s|^>\s|\*\*|__|~~|`|\]\((?:https?:|file:|mailto:|javascript:|data:|vbscript:)|\[\[)/i.test(raw)) {
+      const cleaned = stripMarkdownForPreview(raw, 0, { keepHtmlTags: true });
+      return cleaned || raw;
+    }
+    return raw;
+  }
   const snakePart = prefMatch ? prefMatch[2] : raw;
-  const bodyClean = String(body || "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/^\s*(?:[-*•>]|(?:\d+\.))\s+/gm, "")
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/__(.+?)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .trim();
+  const bodyClean = typeof stripMarkdownForPreview === "function"
+    ? stripMarkdownForPreview(body || "", 0, { preserveNewlines: true })
+    : String(body || "")
+        .replace(/\r\n?/g, "\n")
+        .replace(/```[\s\S]*?```/g, " ")
+        .replace(/^#{1,6}\s+/gm, "")
+        .replace(/^\s*(?:[-*•>]|(?:\d+\.))\s+/gm, "")
+        .replace(/\*\*(.+?)\*\*/g, "$1")
+        .replace(/__(.+?)__/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
   if (!bodyClean) return _humanizeSnakeFallback(snakePart);
   const firstLine = bodyClean.split("\n").map((ln) => ln.trim()).find(Boolean) || "";
   if (!firstLine) return _humanizeSnakeFallback(snakePart);
@@ -864,25 +875,45 @@ function _mdInline(rawEscaped, opts) {
     tokens.push(html);
     return `\u0000T${idx}\u0000`;
   };
-  const restoreOne = (txt) => txt.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+  const restoreAll = (txt) => {
+    let cur = String(txt || "");
+    for (let pass = 0; pass < 4; pass++) {
+      if (!cur.includes("\u0000T")) break;
+      cur = cur.replace(/\u0000T(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+    }
+    return cur;
+  };
+  const unwrapCodeTokens = (txt) => String(txt || "").replace(
+    /\u0000T(\d+)\u0000/g,
+    (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""),
+  );
+
+  // 1. Protect inline code spans FIRST (double-backtick then single-backtick)
+  s = s.replace(/``([^\n]+?)``/g, (_, inner) => {
+    let body = inner;
+    if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && body.trim()) {
+      body = body.slice(1, -1);
+    }
+    return stash(`<code>${body}</code>`);
+  });
   s = s.replace(/`([^`\n]+)`/g, (_, inner) => stash(`<code>${inner}</code>`));
-  // Optional XSS-safe [[wiki-link]] / [[target|alias]] buttons for Knowledge read-only Markdown reader.
-  // Input is already HTML-escaped via esc(); unescape entities for target resolution & reject dangerous schemes strictly.
+
+  // 2. Protect backslash-escaped Markdown ASCII punctuation outside code spans
+  s = s.replace(/\\([\\`*_{}\[\]()#+\-.!~|])/g, (_, ch) => stash(ch));
+
+  // 3. Optional XSS-safe [[wiki-link]] / [[target|alias]] unified across views
   if (options.enableWikiLinks) {
     s = s.replace(/\[\[([^\[\]\n]{1,220})\]\]/g, (_, rawInner) => {
       const pipeIdx = rawInner.indexOf("|");
       const targetPart = (pipeIdx >= 0 ? rawInner.slice(0, pipeIdx) : rawInner).trim();
       const aliasPart = pipeIdx >= 0 ? rawInner.slice(pipeIdx + 1).trim() : "";
-      const unwrappedTargetEsc = targetPart.replace(
-        /\u0000T(\d+)\u0000/g,
-        (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""),
-      );
+      const unwrappedTargetEsc = unwrapCodeTokens(targetPart);
       const rawTarget = _unescapeHtmlEntities(unwrappedTargetEsc).trim();
-      if (!rawTarget || /^(?:javascript|vbscript|data)\s*:/i.test(rawTarget)) {
-        return stash(`<code>[[${restoreOne(rawInner)}]]</code>`);
+      if (!rawTarget || _mdIsDangerousScheme(rawTarget)) {
+        return stash(`<code>[[${restoreAll(rawInner)}]]</code>`);
       }
       const cleanRawTarget = (rawTarget.split("#")[0] || "").trim() || rawTarget;
-      let labelHtml = aliasPart ? restoreOne(aliasPart) : "";
+      let labelHtml = aliasPart ? restoreAll(_mdFormatEmphasis(aliasPart)) : "";
       if (!labelHtml) {
         if (typeof options.resolveWikiLabel === "function") {
           try {
@@ -900,13 +931,13 @@ function _mdInline(rawEscaped, opts) {
       );
     });
   }
-  // Handle file:// Markdown images/links BEFORE emitting any <a> tags and stash emitted HTML
-  // so no later regex can cross tag boundaries (prevents stored XSS & `*` mangling in filenames).
+
+  // 4. Handle file:// Markdown images/links & bare file:// URLs BEFORE emitting <a> tags
   s = s.replace(_MD_FILE_IMG_RE, (_, alt) => String(alt || "").trim());
   s = s.replace(_MD_FILE_LINK_RE, (_, label) => {
     const trimmed = String(label || "").trim();
     if (/^\u0000T\d+\u0000$/.test(trimmed)) return trimmed;
-    const unwrapped = trimmed.replace(/\u0000T(\d+)\u0000/g, (_, idx) => (tokens[Number(idx)] || "").replace(/^<code>|<\/code>$/g, ""));
+    const unwrapped = unwrapCodeTokens(trimmed);
     return stash(`<code>${unwrapped}</code>`);
   });
   s = s.replace(_MD_BARE_FILE_URL_RE, (rawMatch) => {
@@ -915,18 +946,201 @@ function _mdInline(rawEscaped, opts) {
     const trail = m ? m[2] : "";
     return stash(`<code>${_mdBareFileLabel(urlPart)}</code>`) + trail;
   });
-  // Strictly allow only http:// and https:// links; neutralize javascript:/data:/vbscript: links into inert text
-  s = s.replace(
-    /\[([^\]\n]{1,240})\]\((https?:\/\/[^\s<>'"\)\u0000]{1,1024})\)/g,
-    (_, label, url) => stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${restoreOne(label)}</a>`),
-  );
-  s = s.replace(
-    /\[([^\]\n]{1,240})\]\((?:javascript|vbscript|data)\s*:[^)\n]*\)/gi,
-    (_, label) => stash(`<span class="md-blocked-link">${restoreOne(label)}</span>`),
-  );
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-  return restoreOne(s);
+
+  // 5. Linear balanced-paren scan for Markdown images ![alt](url) & links [label](url)
+  //    Strictly allows ONLY https://, http://, mailto:; blocks javascript:/vbscript:/data: (including obfuscated variants)
+  //    and NEVER emits <img> tags from untrusted Markdown.
+  s = _mdScanMarkdownLinks(s, stash, restoreAll);
+
+  // 6. Angle-bracket autolinks <https://...> / <mailto:...> (input is already HTML-escaped)
+  s = s.replace(/&lt;((?:https?:\/\/|mailto:)[^\s&<>'"\u0000]{3,1024})&gt;/gi, (full, rawUrl) => {
+    const safeHref = _mdSanitizeHref(rawUrl);
+    if (!safeHref) return full;
+    const display = safeHref.startsWith("mailto:") ? safeHref.slice(7) : safeHref;
+    return stash(`<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">${esc(display)}</a>`);
+  });
+
+  // 7. Inline emphasis (Bold+Italic, Bold, Italic, Strikethrough) with CJK punctuation adjacency & snake_case protection
+  s = _mdFormatEmphasis(s);
+
+  return restoreAll(s);
+}
+
+function _mdFormatEmphasis(str) {
+  let s = String(str || "");
+  // Bold + Italic: ***text***
+  s = s.replace(/\*\*\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  // Bold: **text** (supports CJK punctuation adjacent inside & outside, e.g. 这是**「核心」**，请看)
+  s = s.replace(/\*\*([^\s*\n](?:(?:(?!\*\*).)*?[^\s*\n])?)\*\*/g, "<strong>$1</strong>");
+  // Bold: __text__ (guarded against ASCII identifiers like foo__bar__baz)
+  s = s.replace(/(^|[^A-Za-z0-9_])__([^\s_\n](?:(?:(?!__).)*?[^\s_\n])?)__(?![A-Za-z0-9_])/g, "$1<strong>$2</strong>");
+  // Strikethrough: ~~text~~
+  s = s.replace(/~~([^\s~\n](?:(?:(?!~~).)*?[^\s~\n])?)~~/g, "<del>$1</del>");
+  // Italic: *text* (non-space adjacent to inner delimiters so `2 * 3 * 4` is untouched)
+  s = s.replace(/(^|[^*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?!\*)/g, "$1<em>$2</em>");
+  // Italic: _text_ (guarded against snake_case identifiers like local_first_storage; allows internal _ like _latin_italic_)
+  s = s.replace(/(^|[^A-Za-z0-9_])_([^\s_\n](?:[^\n]*?[^\s_\n])?)_(?![A-Za-z0-9_])/g, "$1<em>$2</em>");
+  return s;
+}
+
+function _mdDecodeEntitiesDeep(s) {
+  let out = String(s || "");
+  for (let pass = 0; pass < 3; pass++) {
+    const next = out
+      .replace(/&#x0*([0-9a-fA-F]{1,6});?/gi, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&#0*(\d{1,7});?/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&colon;/gi, ":")
+      .replace(/&tab;/gi, "\t")
+      .replace(/&newline;/gi, "\n")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&quot;/gi, "\"")
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&amp;/gi, "&");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function _mdNormalizeSchemeProbe(raw) {
+  let decoded = _mdDecodeEntitiesDeep(raw);
+  try {
+    if (decoded.includes("%")) decoded = decodeURIComponent(decoded);
+  } catch (_) {}
+  return decoded.replace(/[\u0000-\u0020\u007f-\u009f\u200b-\u200f\u2028-\u202f\ufeff]+/g, "").toLowerCase();
+}
+
+function _mdIsDangerousScheme(raw) {
+  const probe = _mdNormalizeSchemeProbe(raw);
+  return /^(?:javascript|vbscript|data|blob|filesystem):/.test(probe);
+}
+
+function _mdSanitizeHref(rawEscapedTarget) {
+  const raw = String(rawEscapedTarget || "");
+  if (!raw || raw.includes("\u0000")) return "";
+  // Strip optional Markdown link title after whitespace: (https://example.com "Title")
+  const unescaped = _mdDecodeEntitiesDeep(raw).trim();
+  if (!unescaped) return "";
+  if (_mdIsDangerousScheme(raw) || _mdIsDangerousScheme(unescaped)) return "";
+  // Extract URL portion before optional quoted title
+  let urlPart = unescaped;
+  const titleSplit = unescaped.match(/^(\S+)(?:\s+(?:"[^"]*"|'[^']*'))$/);
+  if (titleSplit) urlPart = titleSplit[1];
+  // Reject any remaining whitespace, control chars, angle brackets, quotes, or backticks
+  if (/[\u0000-\u0020\u007f<>'"`]/.test(urlPart)) return "";
+  if (/^mailto:/i.test(urlPart)) {
+    return /^mailto:[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:\?[A-Za-z0-9_=&%.+-]*)?$/i.test(urlPart)
+      ? urlPart
+      : "";
+  }
+  if (/^https?:\/\//i.test(urlPart)) {
+    try {
+      const parsed = new URL(urlPart);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return urlPart;
+      }
+      return "";
+    } catch (_) {
+      return "";
+    }
+  }
+  return "";
+}
+
+function _mdScanMarkdownLinks(str, stash, restoreAll) {
+  const s = String(str || "");
+  let out = "";
+  let i = 0;
+  const len = s.length;
+  while (i < len) {
+    const isImg = s[i] === "!" && i + 1 < len && s[i + 1] === "[";
+    const isLinkStart = !isImg && s[i] === "[" && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]));
+    if (!isImg && !isLinkStart) {
+      out += s[i++];
+      continue;
+    }
+    const labelStart = isImg ? i + 2 : i + 1;
+    // Find matching ']' on the same line (supporting one level of nested brackets)
+    let j = labelStart;
+    let bracketDepth = 1;
+    while (j < len && j - labelStart <= 320) {
+      const ch = s[j];
+      if (ch === "\n") break;
+      if (ch === "[") bracketDepth++;
+      else if (ch === "]") {
+        bracketDepth--;
+        if (bracketDepth === 0) break;
+      }
+      j++;
+    }
+    if (bracketDepth !== 0 || j + 1 >= len || s[j + 1] !== "(") {
+      out += s[i++];
+      continue;
+    }
+    // Scan balanced '(...)' target on the same line
+    let k = j + 2;
+    let parenDepth = 1;
+    while (k < len && k - (j + 2) <= 1024) {
+      const ch = s[k];
+      if (ch === "\n") break;
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") {
+        parenDepth--;
+        if (parenDepth === 0) break;
+      }
+      k++;
+    }
+    if (parenDepth !== 0) {
+      out += s[i++];
+      continue;
+    }
+    const rawLabel = s.slice(labelStart, j);
+    const rawTarget = s.slice(j + 2, k);
+    const formattedLabel = restoreAll(_mdFormatEmphasis(rawLabel));
+
+    if (_mdIsDangerousScheme(rawTarget)) {
+      const fallback = isImg ? (formattedLabel || "已拦截图片") : (formattedLabel || "已拦截链接");
+      out += stash(`<span class="md-blocked-link">${fallback}</span>`);
+      i = k + 1;
+      continue;
+    }
+
+    const safeHref = _mdSanitizeHref(rawTarget);
+    if (safeHref) {
+      if (isImg) {
+        out += stash(
+          `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer" class="md-img-link">${formattedLabel || "查看图片"}</a>`,
+        );
+      } else {
+        out += stash(
+          `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">${formattedLabel}</a>`,
+        );
+      }
+      i = k + 1;
+      continue;
+    }
+
+    // Reject unknown URI schemes (e.g. custom-proto:payload) without breaking prose like [raw-memory](核心引擎)
+    const probe = _mdNormalizeSchemeProbe(rawTarget);
+    if (/^[a-z][a-z0-9+.-]{1,20}:/.test(probe) && !/^https?:\/\//.test(probe)) {
+      const fallback = isImg ? (formattedLabel || "已拦截图片") : (formattedLabel || "已拦截链接");
+      out += stash(`<span class="md-blocked-link">${fallback}</span>`);
+      i = k + 1;
+      continue;
+    }
+
+    // Leave non-URL bracketed prose (like [raw-memory](核心引擎)) literal
+    out += s[i++];
+  }
+  return out;
 }
 
 const _MD_FILE_URL_TARGET =
@@ -951,11 +1165,15 @@ function _splitMdTableCells(line) {
   if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
   const cells = [];
   let cur = "";
+  let inCode = false;
   for (let i = 0; i < s.length; i++) {
-    if (s[i] === "\\" && s[i + 1] === "|") {
+    if (s[i] === "`") {
+      inCode = !inCode;
+      cur += s[i];
+    } else if (!inCode && s[i] === "\\" && s[i + 1] === "|") {
       cur += "|";
       i++;
-    } else if (s[i] === "|") {
+    } else if (!inCode && s[i] === "|") {
       cells.push(cur.trim());
       cur = "";
     } else {
@@ -970,7 +1188,9 @@ function _isMdTableSep(line) {
   const s = String(line || "").trim();
   if (!s.includes("-") || !s.includes("|")) return false;
   const cells = _splitMdTableCells(s);
-  return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
+  if (cells.length < 1) return false;
+  if (cells.length === 1 && !(s.startsWith("|") && s.endsWith("|"))) return false;
+  return cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 
 function _unescapeHtmlEntities(s) {
@@ -982,72 +1202,360 @@ function _unescapeHtmlEntities(s) {
     .replace(/&amp;/g, "&");
 }
 
-function _stripYamlFrontmatter(text) {
-  const s = String(text || "").replace(/\r\n/g, "\n");
-  if (!s.startsWith("---\n") && !s.startsWith("---\r\n")) return s;
-  const endMatch = s.slice(4).match(/^---[ \t]*(?:\n|$)/m);
-  if (!endMatch || typeof endMatch.index !== "number") return s;
-  const fmBlock = s.slice(4, 4 + endMatch.index);
+function _parseYamlFrontmatter(text) {
+  const s = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!s.startsWith("---\n") && !/^---[ \t]+\n/.test(s)) {
+    return { body: s, entries: [], raw: "" };
+  }
+  const firstNl = s.indexOf("\n");
+  const rest = s.slice(firstNl + 1);
+  const endMatch = rest.match(/^---[ \t]*(?:\n|$)/m);
+  if (!endMatch || typeof endMatch.index !== "number") {
+    return { body: s, entries: [], raw: "" };
+  }
+  const fmBlock = rest.slice(0, endMatch.index);
   // Require at least one YAML key: value line so a leading horizontal rule is not mistakenly stripped
-  if (!/^[A-Za-z0-9_.\u4e00-\u9fff-]+\s*:/m.test(fmBlock)) return s;
-  return s.slice(4 + endMatch.index + endMatch[0].length);
+  if (!/^[A-Za-z0-9_.\u4e00-\u9fff-]+\s*:/m.test(fmBlock)) {
+    return { body: s, entries: [], raw: "" };
+  }
+  const entries = [];
+  const fmLines = fmBlock.split("\n");
+  for (let i = 0; i < fmLines.length; i++) {
+    const ln = fmLines[i];
+    const kv = ln.match(/^([A-Za-z0-9_.\u4e00-\u9fff-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1].trim();
+    let val = kv[2].trim();
+    if (!val) {
+      const listVals = [];
+      while (i + 1 < fmLines.length && /^\s*-\s+(.+)$/.test(fmLines[i + 1])) {
+        i++;
+        listVals.push(fmLines[i].replace(/^\s*-\s+/, "").trim().replace(/^["']|["']$/g, ""));
+      }
+      val = listVals.join(", ");
+    } else if (val.startsWith("[") && val.endsWith("]")) {
+      val = val
+        .slice(1, -1)
+        .split(",")
+        .map((x) => x.trim().replace(/^["']|["']$/g, ""))
+        .filter(Boolean)
+        .join(", ");
+    } else {
+      val = val.replace(/^["']|["']$/g, "");
+    }
+    if (key && val) entries.push({ key, value: val });
+  }
+  const body = rest.slice(endMatch.index + endMatch[0].length);
+  return { body, entries, raw: fmBlock };
 }
 
-function renderSafeMarkdown(text, opts) {
-  const options = opts || {};
-  let rawSrc = String(text || "").replace(/\r\n/g, "\n");
-  if (options.stripFrontmatter !== false) {
-    rawSrc = _stripYamlFrontmatter(rawSrc);
-  }
-  const src = rawSrc.trim();
-  if (!src) return `<p style="color:var(--muted);">（暂无正文内容）</p>`;
-  const lines = src.split("\n");
-  const out = [];
-  let inCode = false;
-  let codeBuf = [];
-  let listType = null;
-  let paraBuf = [];
+function _stripYamlFrontmatter(text) {
+  return _parseYamlFrontmatter(text).body;
+}
 
+const _MD_CALLOUT_META = {
+  note: {
+    label: "备注",
+    icon: `<svg class="md-callout-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`,
+  },
+  tip: {
+    label: "技巧",
+    icon: `<svg class="md-callout-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>`,
+  },
+  important: {
+    label: "重要",
+    icon: `<svg class="md-callout-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="12" y1="7" x2="12" y2="11"/><line x1="12" y1="14" x2="12.01" y2="14"/></svg>`,
+  },
+  warning: {
+    label: "注意",
+    icon: `<svg class="md-callout-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
+  },
+  caution: {
+    label: "警告",
+    icon: `<svg class="md-callout-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`,
+  },
+};
+
+const _MD_CODE_KW_SETS = {
+  js: new Set(["async", "await", "break", "case", "catch", "class", "const", "continue", "default", "delete", "else", "export", "extends", "false", "finally", "for", "from", "function", "if", "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "yield", "interface", "type", "enum", "implements", "private", "public", "readonly"]),
+  py: new Set(["and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield"]),
+  sh: new Set(["if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "case", "esac", "function", "local", "export", "return", "exit", "echo", "set", "cd", "true", "false"]),
+  sql: new Set(["SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "INDEX", "ALTER", "DROP", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "AS", "AND", "OR", "NOT", "NULL", "IS", "IN", "EXISTS", "DISTINCT", "HAVING", "UNION", "WITH", "PRIMARY", "KEY", "DEFAULT"]),
+  sys: new Set(["auto", "bool", "break", "case", "char", "class", "const", "continue", "default", "defer", "else", "enum", "extern", "false", "fn", "for", "func", "go", "if", "impl", "import", "in", "int", "interface", "let", "loop", "map", "match", "mod", "mut", "nil", "package", "private", "pub", "public", "range", "return", "self", "Self", "static", "struct", "switch", "trait", "true", "type", "use", "var", "void", "where", "while"]),
+};
+
+function _mdResolveCodeLangGroup(lang) {
+  const l = String(lang || "").toLowerCase();
+  if (!l) return "";
+  if (["js", "jsx", "ts", "tsx", "javascript", "typescript", "mjs", "cjs"].includes(l)) return "js";
+  if (["py", "python", "python3"].includes(l)) return "py";
+  if (["sh", "bash", "zsh", "shell"].includes(l)) return "sh";
+  if (["sql", "sqlite", "postgres", "postgresql", "mysql"].includes(l)) return "sql";
+  if (l === "json" || l === "jsonc") return "json";
+  if (["swift", "rust", "rs", "go", "golang", "java", "c", "cpp", "c++", "h", "hpp", "kotlin"].includes(l)) return "sys";
+  return "";
+}
+
+function _mdHighlightCode(rawCode, lang) {
+  const src = String(rawCode || "");
+  const grp = _mdResolveCodeLangGroup(lang);
+  if (!grp || src.length > 16000) return esc(src);
+  const kwSet = _MD_CODE_KW_SETS[grp] || null;
+  const tokRe = grp === "py" || grp === "sh"
+    ? /(#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+    : (grp === "sql"
+      ? /(--[^\n]*)|('(?:''|[^'\n])*'|"(?:\\.|[^"\\\n])*")|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+      : (grp === "json"
+        ? /("(?:\\.|[^"\\\n])*")(?=\s*:)|("(?:\\.|[^"\\\n])*")|(\b(?:true|false|null)\b)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)/g
+        : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`)|(\b\d+(?:\.\d+)?\b)|(\b[A-Za-z_][A-Za-z0-9_]*\b)/g));
+  let out = "";
+  let lastIdx = 0;
+  let m;
+  while ((m = tokRe.exec(src)) !== null) {
+    if (m.index > lastIdx) out += esc(src.slice(lastIdx, m.index));
+    const full = m[0];
+    if (grp === "json") {
+      if (m[1]) out += `<span class="md-hl-fn">${esc(full)}</span>`;
+      else if (m[2]) out += `<span class="md-hl-str">${esc(full)}</span>`;
+      else if (m[3]) out += `<span class="md-hl-kw">${esc(full)}</span>`;
+      else if (m[4]) out += `<span class="md-hl-num">${esc(full)}</span>`;
+      else out += esc(full);
+    } else if (m[1]) {
+      out += `<span class="md-hl-com">${esc(full)}</span>`;
+    } else if (m[2]) {
+      out += `<span class="md-hl-str">${esc(full)}</span>`;
+    } else if (m[3]) {
+      out += `<span class="md-hl-num">${esc(full)}</span>`;
+    } else if (m[4]) {
+      const probe = grp === "sql" ? full.toUpperCase() : full;
+      if (kwSet && kwSet.has(probe)) {
+        out += `<span class="md-hl-kw">${esc(full)}</span>`;
+      } else {
+        out += esc(full);
+      }
+    } else {
+      out += esc(full);
+    }
+    lastIdx = tokRe.lastIndex;
+  }
+  if (lastIdx < src.length) out += esc(src.slice(lastIdx));
+  return out;
+}
+
+function _mdRenderCodeBlock(codeText, rawLang) {
+  const cleanLang = String(rawLang || "").trim().match(/^([A-Za-z0-9_+#.-]{1,24})/)?.[1] || "";
+  const langLower = cleanLang.toLowerCase();
+  const codeHtml = _mdHighlightCode(codeText, langLower);
+  const langAttr = langLower ? ` class="language-${esc(langLower)}"` : "";
+  return `<div class="md-code-block" data-lang="${esc(langLower || "text")}"><div class="md-code-head"><span class="md-code-lang">${esc(cleanLang || "code")}</span><button type="button" class="md-code-copy" data-md-action="copy-code" aria-label="复制代码" title="复制代码">复制</button></div><pre><code${langAttr}>${codeHtml}</code></pre></div>`;
+}
+
+function _mdIndentWidth(str) {
+  let w = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === " ") w += 1;
+    else if (str[i] === "\t") w += 2;
+    else break;
+  }
+  return w;
+}
+
+function _mdStripIndent(line, cols) {
+  let rem = cols;
+  let idx = 0;
+  while (idx < line.length && rem > 0) {
+    if (line[idx] === " ") {
+      rem -= 1;
+      idx += 1;
+    } else if (line[idx] === "\t") {
+      rem -= 2;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(idx);
+}
+
+function _mdIsHrLine(line) {
+  return /^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(String(line || ""));
+}
+
+function _mdMatchFenceOpen(line) {
+  const m = String(line || "").match(/^([ \t]{0,3})(`{3,}|~{3,})[ \t]*([^\s`~]*)(.*)$/);
+  if (!m) return null;
+  const ch = m[2][0];
+  // Backtick fence info string cannot contain backticks (CommonMark)
+  if (ch === "`" && (m[3].includes("`") || m[4].includes("`"))) return null;
+  return { ch, len: m[2].length, lang: m[3] || "" };
+}
+
+function _mdMatchListLine(line) {
+  const s = String(line || "");
+  if (_mdIsHrLine(s)) return null;
+  const ul = s.match(/^([ \t]*)([-*+])[ \t]+(.*)$/);
+  if (ul) {
+    return { indent: _mdIndentWidth(ul[1]), type: "ul", startNum: 1, content: ul[3] };
+  }
+  const ol = s.match(/^([ \t]*)(\d{1,9})[.)][ \t]+(.*)$/);
+  if (ol) {
+    return { indent: _mdIndentWidth(ol[1]), type: "ol", startNum: Number(ol[2]) || 1, content: ol[3] };
+  }
+  return null;
+}
+
+function _mdParseListBlock(lines, startIdx, options, depth) {
+  const first = _mdMatchListLine(lines[startIdx]);
+  if (!first) return { html: "", nextIdx: startIdx + 1 };
+  const listType = first.type;
+  const baseIndent = first.indent;
+  const startNum = first.startNum;
+  const itemsHtml = [];
+  let hasTaskItem = false;
+  let i = startIdx;
+
+  while (i < lines.length) {
+    const m = _mdMatchListLine(lines[i]);
+    if (!m || m.type !== listType || m.indent > baseIndent + 1 || m.indent < baseIndent) {
+      break;
+    }
+    const itemIndent = m.indent;
+    let itemText = m.content;
+    i++;
+
+    // Gather child/continuation lines belonging to this list item
+    const childLines = [];
+    while (i < lines.length) {
+      const ln = lines[i];
+      if (!ln.trim()) {
+        // Peek ahead: only include blank line if followed by an indented child line
+        let peek = i + 1;
+        while (peek < lines.length && !lines[peek].trim()) peek++;
+        if (peek < lines.length && _mdIndentWidth(lines[peek]) > itemIndent) {
+          childLines.push("");
+          i++;
+          continue;
+        }
+        break;
+      }
+      const curInd = _mdIndentWidth(ln);
+      if (curInd > itemIndent) {
+        childLines.push(ln);
+        i++;
+        continue;
+      }
+      // Sibling item or outer block starts here
+      break;
+    }
+
+    // Consume single blank line between loose sibling list items of the same list
+    if (i < lines.length && !lines[i].trim()) {
+      let peek = i + 1;
+      while (peek < lines.length && !lines[peek].trim()) peek++;
+      const nextM = peek < lines.length ? _mdMatchListLine(lines[peek]) : null;
+      if (nextM && nextM.type === listType && nextM.indent >= baseIndent && nextM.indent <= baseIndent + 1) {
+        i = peek;
+      }
+    }
+
+    // Dedent child lines cleanly
+    let nestedHtml = "";
+    const extraInline = [];
+    if (childLines.length) {
+      let minChildIndent = Infinity;
+      for (const cl of childLines) {
+        if (cl.trim()) minChildIndent = Math.min(minChildIndent, _mdIndentWidth(cl));
+      }
+      if (!Number.isFinite(minChildIndent)) minChildIndent = itemIndent + 2;
+      const dedented = childLines.map((cl) => (cl.trim() ? _mdStripIndent(cl, minChildIndent) : ""));
+      const firstNonEmpty = dedented.find((cl) => cl.trim()) || "";
+      const isBlockChild = Boolean(
+        _mdMatchListLine(firstNonEmpty)
+        || _mdMatchFenceOpen(firstNonEmpty)
+        || /^[ \t]{0,3}>/.test(firstNonEmpty)
+        || /^(#{1,6})\s+/.test(firstNonEmpty)
+        || _mdIsHrLine(firstNonEmpty)
+        || dedented.some((cl) => !cl.trim())
+        || dedented.some((cl) => _mdMatchListLine(cl)),
+      );
+      if (isBlockChild && depth < 8) {
+        nestedHtml = _mdRenderBlocks(dedented, options, depth + 1);
+      } else {
+        for (const cl of dedented) {
+          if (cl.trim()) extraInline.push(cl.trim());
+        }
+      }
+    }
+
+    const fullInlineText = extraInline.length ? [itemText, ...extraInline] : [itemText];
+    const taskMatch = listType === "ul" ? itemText.match(/^\[([ xX])\][ \t]+(.*)$/) : null;
+    if (taskMatch) {
+      hasTaskItem = true;
+      const checked = taskMatch[1].toLowerCase() === "x";
+      const taskBodyLines = extraInline.length ? [taskMatch[2], ...extraInline] : [taskMatch[2]];
+      const taskInlineHtml = taskBodyLines.map((l) => _mdInline(esc(l), options)).join("<br />");
+      itemsHtml.push(
+        `<li class="md-task-item"><span class="md-task-box ${checked ? "is-checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span><span class="md-task-text">${taskInlineHtml}${nestedHtml}</span></li>`,
+      );
+    } else {
+      const inlineHtml = fullInlineText.map((l) => _mdInline(esc(l), options)).join("<br />");
+      itemsHtml.push(`<li>${inlineHtml}${nestedHtml}</li>`);
+    }
+  }
+
+  const tag = listType === "ol" ? "ol" : "ul";
+  const openAttrs = listType === "ol"
+    ? (startNum !== 1 ? ` start="${startNum}"` : "")
+    : (hasTaskItem ? ` class="md-task-list"` : "");
+  return { html: `<${tag}${openAttrs}>${itemsHtml.join("")}</${tag}>`, nextIdx: i };
+}
+
+function _mdRenderBlocks(lines, options, depth) {
+  if (!Array.isArray(lines) || !lines.length) return "";
+  if (depth > 8) {
+    return `<p>${lines.map((l) => _mdInline(esc(l), options)).join("<br />")}</p>`;
+  }
+  const out = [];
+  let paraBuf = [];
   const flushPara = () => {
     if (!paraBuf.length) return;
-    out.push(`<p>${paraBuf.map(l => _mdInline(esc(l), options)).join("<br />")}</p>`);
+    out.push(`<p>${paraBuf.map((l) => _mdInline(esc(l), options)).join("<br />")}</p>`);
     paraBuf = [];
-  };
-  const closeList = () => {
-    if (!listType) return;
-    out.push(listType === "ol" ? "</ol>" : "</ul>");
-    listType = null;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i];
-    if (ln.trim().startsWith("```")) {
+
+    // 1. Fenced code block (``` or ~~~)
+    const fence = _mdMatchFenceOpen(ln);
+    if (fence) {
       flushPara();
-      closeList();
-      if (inCode) {
-        out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
-        codeBuf = [];
-        inCode = false;
-      } else {
-        inCode = true;
+      const codeLines = [];
+      i++;
+      while (i < lines.length) {
+        const closeM = lines[i].match(/^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
+          break;
+        }
+        codeLines.push(lines[i]);
+        i++;
       }
+      out.push(_mdRenderCodeBlock(codeLines.join("\n"), fence.lang));
       continue;
     }
-    if (inCode) {
-      codeBuf.push(ln);
-      continue;
-    }
+
+    // 2. Blank line
     if (!ln.trim()) {
       flushPara();
-      closeList();
       continue;
     }
+
+    // 3. GFM Table
     if (ln.includes("|") && i + 1 < lines.length && _isMdTableSep(lines[i + 1])) {
       flushPara();
-      closeList();
       const headers = _splitMdTableCells(ln);
       const sepCells = _splitMdTableCells(lines[i + 1]);
-      const aligns = sepCells.map(c => {
+      const aligns = sepCells.map((c) => {
         if (c.startsWith(":") && c.endsWith(":")) return "center";
         if (c.endsWith(":")) return "right";
         return "left";
@@ -1055,6 +1563,7 @@ function renderSafeMarkdown(text, opts) {
       i += 2;
       const bodyRows = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        if (_mdMatchFenceOpen(lines[i])) break;
         bodyRows.push(_splitMdTableCells(lines[i]));
         i++;
       }
@@ -1064,7 +1573,7 @@ function renderSafeMarkdown(text, opts) {
         const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
         return `<th${align}>${_mdInline(esc(headers[ci] || ""), options)}</th>`;
       }).join("");
-      const bodyHtml = bodyRows.map(row => `<tr>${
+      const bodyHtml = bodyRows.map((row) => `<tr>${
         Array.from({ length: colCount }, (_, ci) => {
           const align = aligns[ci] ? ` style="text-align:${aligns[ci]};"` : "";
           return `<td${align}>${_mdInline(esc(row[ci] || ""), options)}</td>`;
@@ -1073,56 +1582,528 @@ function renderSafeMarkdown(text, opts) {
       out.push(`<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead>${bodyHtml ? `<tbody>${bodyHtml}</tbody>` : ""}</table></div>`);
       continue;
     }
-    const hMatch = ln.match(/^(#{1,6})\s+(.+)$/);
+
+    // 4. Headings H1-H6
+    const hMatch = ln.match(/^[ \t]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/);
     if (hMatch) {
       flushPara();
-      closeList();
       const lvl = hMatch[1].length;
       out.push(`<h${lvl}>${_mdInline(esc(hMatch[2].trim()), options)}</h${lvl}>`);
       continue;
     }
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(ln.trim())) {
+
+    // 5. Horizontal Rule
+    if (_mdIsHrLine(ln)) {
       flushPara();
-      closeList();
       out.push("<hr />");
       continue;
     }
-    const bqMatch = ln.match(/^>\s?(.*)$/);
-    if (bqMatch) {
+
+    // 6. Continuous Multi-line Blockquote & GitHub-style Callouts (> [!NOTE] etc.)
+    if (/^[ \t]{0,3}>/.test(ln)) {
       flushPara();
-      closeList();
-      out.push(`<blockquote>${_mdInline(esc(bqMatch[1]), options)}</blockquote>`);
-      continue;
-    }
-    const ulMatch = ln.match(/^\s*[-*+]\s+(.+)$/);
-    if (ulMatch) {
-      flushPara();
-      if (listType !== "ul") { closeList(); out.push("<ul>"); listType = "ul"; }
-      const taskMatch = ulMatch[1].match(/^\[([ xX])\]\s+(.+)$/);
-      if (taskMatch) {
-        const checked = taskMatch[1].toLowerCase() === "x";
-        out.push(`<li class="md-task-item"><span class="md-task-box ${checked ? "is-checked" : ""}" aria-hidden="true">${checked ? "✓" : ""}</span><span>${_mdInline(esc(taskMatch[2]), options)}</span></li>`);
+      const bqLines = [];
+      while (i < lines.length && /^[ \t]{0,3}>/.test(lines[i])) {
+        bqLines.push(lines[i].replace(/^[ \t]{0,3}>[ \t]?/, ""));
+        i++;
+      }
+      i--;
+      const calloutM = bqLines.length
+        ? bqLines[0].match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.*))?$/i)
+        : null;
+      if (calloutM) {
+        const cType = calloutM[1].toLowerCase();
+        const meta = _MD_CALLOUT_META[cType] || _MD_CALLOUT_META.note;
+        const customTitle = (calloutM[2] || "").trim();
+        const titleHtml = customTitle ? _mdInline(esc(customTitle), options) : esc(meta.label);
+        const innerHtml = _mdRenderBlocks(bqLines.slice(1), options, depth + 1);
+        out.push(
+          `<div class="md-callout md-callout--${cType}" data-callout="${cType}" role="note"><div class="md-callout-head">${meta.icon}<span class="md-callout-title">${titleHtml}</span></div>${innerHtml ? `<div class="md-callout-body">${innerHtml}</div>` : ""}</div>`,
+        );
       } else {
-        out.push(`<li>${_mdInline(esc(ulMatch[1]), options)}</li>`);
+        const innerHtml = _mdRenderBlocks(bqLines, options, depth + 1);
+        out.push(`<blockquote>${innerHtml}</blockquote>`);
       }
       continue;
     }
-    const olMatch = ln.match(/^\s*\d+\.\s+(.+)$/);
-    if (olMatch) {
+
+    // 7. Nested Lists (ul / ol / task lists)
+    if (_mdMatchListLine(ln)) {
       flushPara();
-      if (listType !== "ol") { closeList(); out.push("<ol>"); listType = "ol"; }
-      out.push(`<li>${_mdInline(esc(olMatch[1]), options)}</li>`);
+      const listRes = _mdParseListBlock(lines, i, options, depth);
+      if (listRes.html) out.push(listRes.html);
+      i = listRes.nextIdx - 1;
       continue;
     }
-    closeList();
+
+    // 8. Paragraph text
     paraBuf.push(ln);
   }
-  if (inCode && codeBuf.length) {
-    out.push(`<pre><code>${esc(codeBuf.join("\n"))}</code></pre>`);
-  }
+
   flushPara();
-  closeList();
   return out.join("");
+}
+
+function _mdRenderFrontmatterHtml(entries) {
+  if (!Array.isArray(entries) || !entries.length) return "";
+  const previewChips = entries.slice(0, 3)
+    .map((e) => `<span class="md-frontmatter-chip">${esc(e.key)}: ${esc(e.value.length > 28 ? `${e.value.slice(0, 26)}…` : e.value)}</span>`)
+    .join("");
+  const dlRows = entries
+    .map((e) => `<div class="md-frontmatter-row"><dt>${esc(e.key)}</dt><dd>${esc(e.value)}</dd></div>`)
+    .join("");
+  return `<details class="md-frontmatter"><summary class="md-frontmatter-summary"><span class="md-frontmatter-badge">元信息</span><span class="md-frontmatter-chips">${previewChips}${entries.length > 3 ? `<span class="md-frontmatter-more">+${entries.length - 3}</span>` : ""}</span></summary><dl class="md-frontmatter-dl">${dlRows}</dl></details>`;
+}
+
+function renderSafeMarkdown(text, opts) {
+  const options = opts || {};
+  const rawInput = String(text || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const fm = options.stripFrontmatter !== false
+    ? _parseYamlFrontmatter(rawInput)
+    : { body: rawInput, entries: [], raw: "" };
+  const fmHtml = (options.showFrontmatter === true && fm.entries.length)
+    ? _mdRenderFrontmatterHtml(fm.entries)
+    : "";
+  const src = fm.body.trim();
+  if (!src) {
+    if (fmHtml) return fmHtml;
+    if (options.emptyText === "") return "";
+    return `<p class="md-empty" style="color:var(--muted);">${esc(options.emptyText || "（暂无正文内容）")}</p>`;
+  }
+  const bodyHtml = _mdRenderBlocks(src.split("\n"), options, 0);
+  return fmHtml + bodyHtml;
+}
+
+function _mdCompactPreviewUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "";
+  if (/^file:\/\//i.test(s)) {
+    const noHash = s.replace(/^file:\/\//i, "").split(/[?#]/)[0];
+    let decoded = noHash;
+    try { decoded = decodeURIComponent(noHash); } catch (_) {}
+    const parts = decoded.split("/").filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : "本地文件";
+  }
+  if (/^https?:\/\//i.test(s)) {
+    if (s.length <= 44) return s;
+    try {
+      const u = new URL(s);
+      const segs = (u.pathname || "").split("/").filter(Boolean);
+      const tail = segs.length ? `/${segs[0]}${segs.length > 1 ? "/…" : ""}` : "";
+      return `${u.hostname}${tail}`;
+    } catch (_) {
+      return s.slice(0, 38) + "…";
+    }
+  }
+  if (/^mailto:/i.test(s)) return s.slice(7);
+  return s;
+}
+
+function _mdTruncatePreview(text, maxLen) {
+  const s = String(text || "").trim();
+  const limit = Number(maxLen || 0);
+  if (!limit || limit <= 0 || s.length <= limit) return s;
+  let cut = s.slice(0, limit).trimEnd();
+  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(s.slice(cut.length))) {
+    const lastSpace = cut.lastIndexOf(" ");
+    if (lastSpace >= Math.floor(limit * 0.55)) {
+      cut = cut.slice(0, lastSpace).trimEnd();
+    }
+  }
+  cut = cut.replace(/[，,、：:（(「『【\[\-\s]+$/g, "").trim();
+  return cut ? cut + "…" : s.slice(0, Math.max(1, limit - 1)).trimEnd() + "…";
+}
+
+function _mdStripLinksPlain(input) {
+  const s = String(input || "");
+  let out = "";
+  let i = 0;
+  const len = s.length;
+  const urlLikeRe = /^(?:https?:\/\/|file:\/\/|mailto:|javascript:|vbscript:|data:|obsidian:|vscode:|\/(?!\/)|\.{1,2}\/|[A-Za-z0-9_.-]+\/|#)/i;
+  while (i < len) {
+    const isImg = s[i] === "!" && i + 1 < len && s[i + 1] === "[";
+    const isLink = !isImg && s[i] === "[" && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]));
+    if (!isImg && !isLink) {
+      out += s[i++];
+      continue;
+    }
+    const labelStart = isImg ? i + 2 : i + 1;
+    let j = labelStart;
+    let bDepth = 1;
+    while (j < len && j - labelStart <= 320) {
+      if (s[j] === "\n") break;
+      if (s[j] === "[") bDepth++;
+      else if (s[j] === "]") {
+        bDepth--;
+        if (bDepth === 0) break;
+      }
+      j++;
+    }
+    if (bDepth !== 0 || j + 1 >= len || s[j + 1] !== "(") {
+      out += s[i++];
+      continue;
+    }
+    let k = j + 2;
+    let pDepth = 1;
+    while (k < len && k - (j + 2) <= 1024) {
+      if (s[k] === "\n") break;
+      if (s[k] === "(") pDepth++;
+      else if (s[k] === ")") {
+        pDepth--;
+        if (pDepth === 0) break;
+      }
+      k++;
+    }
+    if (pDepth !== 0) {
+      out += s[i++];
+      continue;
+    }
+    const label = s.slice(labelStart, j).trim();
+    const target = s.slice(j + 2, k).trim();
+    if (isImg || urlLikeRe.test(target) || _mdIsDangerousScheme(target)) {
+      out += label;
+      i = k + 1;
+      continue;
+    }
+    out += s[i++];
+  }
+  return out;
+}
+
+const _MD_PREV_CJK_STOP = "\\u3000-\\u303F\\uFF00-\\uFFEF";
+const _MD_PREV_BARE_FILE_RE = new RegExp(`file:\\/\\/[^\\s<>'"\\)\\]${_MD_PREV_CJK_STOP}]+`, "gi");
+const _MD_PREV_BARE_HTTP_RE = new RegExp(`https?:\\/\\/[^\\s<>'"\\)\\]${_MD_PREV_CJK_STOP}]+`, "gi");
+const _MD_PREV_BARE_PATH_RE = new RegExp(
+  `(^|[\\s（(「【:：])\\/(?:Users|home|private\\/var|Volumes)\\/[^\\s<>'"\\)\\]${_MD_PREV_CJK_STOP}]{24,}`,
+  "g",
+);
+
+function stripMarkdownForPreview(text, maxLen, opts) {
+  const options = opts || {};
+  let s = _stripYamlFrontmatter(String(text || ""));
+  if (!s.trim()) return "";
+
+  // 1. Strip fenced code block markers (keep inner code content cleanly without backticks)
+  s = s.replace(/^[ \t]{0,3}(?:`{3,}|~{3,})[^\n]*$/gm, "");
+
+  // 2. Strip [[wikilinks]] -> alias or basename
+  s = s.replace(/\[\[([^\[\]\n]{1,220})\]\]/g, (_, inner) => {
+    const pipeIdx = inner.indexOf("|");
+    if (pipeIdx >= 0) return inner.slice(pipeIdx + 1).trim();
+    const clean = inner.split("#")[0].trim().replace(/\.md$/i, "");
+    return clean.includes("/") ? clean.split("/").pop() : clean;
+  });
+
+  // 3. Strip Markdown images ![alt](url) -> alt and links [text](url) -> text (preserving code & prose brackets)
+  s = _mdStripLinksPlain(s);
+
+  // 4. Compact angle-bracket autolinks & bare URLs / local paths
+  s = s.replace(/<((?:file|https?|mailto):[^>\s]+)>/gi, (_, url) => _mdCompactPreviewUrl(url));
+  s = s.replace(_MD_PREV_BARE_FILE_RE, (m) => _mdCompactPreviewUrl(m));
+  s = s.replace(_MD_PREV_BARE_HTTP_RE, (m) => _mdCompactPreviewUrl(m));
+  s = s.replace(_MD_PREV_BARE_PATH_RE, (m, pre) => {
+    const rawPath = m.slice(pre.length);
+    const segs = rawPath.split("/").filter(Boolean);
+    const leaf = segs.length ? segs[segs.length - 1] : rawPath;
+    return `${pre}${leaf}`;
+  });
+
+  // 5. Strip HTML tags (unless explicitly kept) and decode common HTML entities
+  if (!options.keepHtmlTags) {
+    s = s.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ");
+    s = s.replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*?)?\/?>/g, " ");
+  }
+  s = s
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+
+  // 6. Clean line-level Markdown syntax: tables, callouts, blockquotes, headings, hr, lists, task boxes
+  const rawLines = s.split("\n");
+  const cleanLines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    let ln = rawLines[i];
+    if (_isMdTableSep(ln)) continue;
+    if (_mdIsHrLine(ln)) continue;
+    // Strip nested blockquote prefixes (> > ...)
+    ln = ln.replace(/^(?:[ \t]*>[ \t]?)+/, "");
+    // Strip GitHub callout markers ([!NOTE] etc.)
+    const coM = ln.match(/^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(.*)$/i);
+    if (coM) {
+      if (coM[1].trim()) ln = coM[1].trim();
+      else continue;
+    }
+    // Strip heading hashes
+    ln = ln.replace(/^[ \t]*#{1,6}[ \t]+/, "").replace(/[ \t]+#+[ \t]*$/, "");
+    // Strip task checkboxes & list markers
+    ln = ln.replace(/^[ \t]*(?:[-*+•]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/, "");
+    // Convert GFM table row pipes into clean separators
+    if (ln.includes("|") && (/^\s*\|/.test(ln) || /\|\s*$/.test(ln) || (ln.match(/\|/g) || []).length >= 2)) {
+      const cells = _splitMdTableCells(ln).filter(Boolean);
+      ln = cells.join(" · ");
+    }
+    cleanLines.push(ln);
+  }
+  s = cleanLines.join("\n");
+
+  // 7. Strip inline code backticks, emphasis, strikethrough, backslash escapes
+  s = s
+    .replace(/``([^\n]+?)``/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\\([\\`*_{}\[\]()#+\-.!~|])/g, "$1")
+    .replace(/\*\*\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*\*\*/g, "$1")
+    .replace(/\*\*([^\s*\n](?:(?:(?!\*\*).)*?[^\s*\n])?)\*\*/g, "$1")
+    .replace(/(^|[^A-Za-z0-9_])__([^\s_\n](?:(?:(?!__).)*?[^\s_\n])?)__(?![A-Za-z0-9_])/g, "$1$2")
+    .replace(/~~([^\s~\n](?:(?:(?!~~).)*?[^\s~\n])?)~~/g, "$1")
+    .replace(/(^|[^*])\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*(?!\*)/g, "$1$2")
+    .replace(/(^|[^A-Za-z0-9_])_([^\s_\n](?:[^\n]*?[^\s_\n])?)_(?![A-Za-z0-9_])/g, "$1$2")
+    // Clean any residual inline heading/hr/marker artifacts
+    .replace(/\s+(?:-{3,}|\*{3,})\s+(?:#{1,6}\s+)?/g, " · ")
+    .replace(/(?:^|\s)#{1,6}[ \t]+/g, " ")
+    .replace(/\*\*|~~|`/g, "");
+
+  if (options.preserveNewlines) {
+    s = s
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n[ \t]+/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  } else {
+    s = s.replace(/\s+/g, " ").trim();
+  }
+
+  return maxLen ? _mdTruncatePreview(s, maxLen) : s;
+}
+
+if (typeof window !== "undefined") {
+  window.renderSafeMarkdown = renderSafeMarkdown;
+  window.stripMarkdownForPreview = stripMarkdownForPreview;
+  window.parseYamlFrontmatter = _parseYamlFrontmatter;
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function" && !document.__rmMdActionsBound) {
+  document.__rmMdActionsBound = true;
+  document.addEventListener("click", (ev) => {
+    const target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+
+    const mdBtn = target.closest("[data-md-action]");
+    if (mdBtn) {
+      const act = mdBtn.dataset.mdAction;
+      if (act === "copy-code") {
+        ev.stopPropagation();
+        const block = mdBtn.closest(".md-code-block");
+        const codeEl = block ? block.querySelector("pre code") : null;
+        const codeTxt = codeEl ? (codeEl.textContent || "") : "";
+        if (typeof copyTextVal === "function") {
+          copyTextVal(codeTxt, "已复制代码块");
+        } else if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(codeTxt).then(() => {
+            if (typeof showToast === "function") showToast("已复制代码块");
+          }).catch(() => {});
+        }
+        const origLabel = mdBtn.dataset.origLabel || mdBtn.textContent || "复制";
+        mdBtn.dataset.origLabel = origLabel;
+        mdBtn.textContent = "已复制 ✓";
+        mdBtn.classList.add("is-copied");
+        clearTimeout(mdBtn.__copyTimer);
+        mdBtn.__copyTimer = setTimeout(() => {
+          mdBtn.textContent = origLabel;
+          mdBtn.classList.remove("is-copied");
+        }, 1400);
+        return;
+      }
+      if (act === "copy-cmdk-md") {
+        ev.stopPropagation();
+        const items = (typeof STATE !== "undefined" && Array.isArray(STATE.cmdkItems)) ? STATE.cmdkItems : [];
+        const sel = items[(typeof STATE !== "undefined" && STATE.cmdkSelectedIdx) || 0];
+        if (sel) {
+          const title = String(sel.title || "").trim();
+          const body = String(sel.body || "").trim();
+          const mdText = body && (/^(?:---|#\s)/.test(body)) ? body : (title ? `# ${title}\n\n${body}` : body);
+          if (typeof copyTextVal === "function") copyTextVal(mdText, "已复制 Markdown 原文");
+          else if (typeof navigator !== "undefined" && navigator.clipboard) navigator.clipboard.writeText(mdText).catch(() => {});
+        }
+        return;
+      }
+      if (act === "copy-profile-md") {
+        ev.stopPropagation();
+        const slug = mdBtn.dataset.project || "";
+        const profs = (typeof STATE !== "undefined" && STATE.overview && Array.isArray(STATE.overview.project_profiles))
+          ? STATE.overview.project_profiles
+          : [];
+        const prof = profs.find((p) => p && p.project === slug);
+        if (prof) {
+          const lines = [`# ${prof.display_name || prof.project}`, ""];
+          if (prof.summary) lines.push(String(prof.summary).trim(), "");
+          if ((prof.repos || []).length) lines.push(`- 仓库: ${prof.repos.join(", ")}`);
+          if ((prof.domains || []).length) lines.push(`- 域名: ${prof.domains.join(", ")}`);
+          if ((prof.status_pointers || []).length) {
+            lines.push("", "## 状态入口", ...prof.status_pointers.map((sp) => `- **${sp.label}**: ${sp.how_to_check}`));
+          }
+          if ((prof.tech_notes || []).length) {
+            lines.push("", "## 技术备忘", ...prof.tech_notes.map((n) => `- ${n}`));
+          }
+          const mdText = lines.join("\n").trim();
+          if (typeof copyTextVal === "function") copyTextVal(mdText, "已复制项目档案 Markdown");
+          else if (typeof navigator !== "undefined" && navigator.clipboard) navigator.clipboard.writeText(mdText).catch(() => {});
+        }
+        return;
+      }
+    }
+
+    // Unified [[wikilink]] fallback handler when clicked outside #tab-knowledge
+    const wikiBtn = target.closest('[data-kn-action="vault-wikilink"]');
+    if (wikiBtn && !wikiBtn.closest("#tab-knowledge")) {
+      ev.stopPropagation();
+      const rawTarget = (wikiBtn.dataset.wikiTarget || "").trim();
+      if (!rawTarget) return;
+      if (typeof KN_STATE !== "undefined" && KN_STATE && KN_STATE.vaultAvailable && typeof _knResolveWikiLinkTarget === "function") {
+        const hit = _knResolveWikiLinkTarget(rawTarget);
+        if (hit && hit.rel_path) {
+          KN_STATE.vaultSelectedPath = hit.rel_path;
+          KN_STATE.vaultReaderExpanded = true;
+          if (typeof switchTab === "function") switchTab("knowledge");
+          if (typeof loadVaultPageFull === "function") loadVaultPageFull(hit.rel_path);
+          return;
+        }
+      }
+      if (typeof STATE !== "undefined") {
+        STATE.maQuery = rawTarget;
+        if (typeof switchTab === "function") switchTab("memory");
+        if (typeof showToast === "function") showToast(`已在记忆中检索「${rawTarget}」`);
+      }
+    }
+  });
+}
+
+function _installMarkdownSurfaceEnhancers() {
+  if (typeof window === "undefined") return;
+  if (typeof window.renderCmdK === "function" && !window.renderCmdK.__rmMdWrapped) {
+    const origCmdK = window.renderCmdK;
+    const wrappedCmdK = function renderCmdKWithMarkdown() {
+      const res = origCmdK.apply(this, arguments);
+      try {
+        const box = document.getElementById("cmdkBody");
+        const items = (typeof STATE !== "undefined" && Array.isArray(STATE.cmdkItems)) ? STATE.cmdkItems : [];
+        if (!box || !items.length) return res;
+        // 1. Clean raw Markdown syntax from left-list titles & subtitles
+        const rows = box.querySelectorAll(".cmdk-list .cmdk-row");
+        rows.forEach((rowEl, idx) => {
+          const it = items[idx];
+          if (!it) return;
+          const titleSpan = rowEl.querySelector("div:first-child > span:first-child");
+          if (titleSpan) {
+            titleSpan.textContent = stripMarkdownForPreview(titleSpan.textContent || "", 84);
+          }
+          const subDiv = rowEl.querySelector("div:nth-child(2)");
+          if (subDiv) {
+            subDiv.textContent = stripMarkdownForPreview(it.subtitle || subDiv.textContent || "", 96);
+          }
+        });
+        // 2. Render right-side preview body cleanly with renderSafeMarkdown(..., { compact: true })
+        const selIdx = (typeof STATE !== "undefined" && STATE.cmdkSelectedIdx) ? STATE.cmdkSelectedIdx : 0;
+        const sel = items[selIdx] || items[0];
+        const preview = box.querySelector(".cmdk-preview");
+        if (sel && preview) {
+          const topWrap = preview.firstElementChild;
+          if (topWrap) {
+            const titleEl = topWrap.children[1];
+            const cleanTitle = titleEl ? stripMarkdownForPreview(titleEl.textContent || "", 120) : "";
+            if (titleEl && cleanTitle) titleEl.textContent = cleanTitle;
+            const bodyEl = topWrap.children[2];
+            const rawBody = String(sel.body || "").trim();
+            const normDup = (x) => stripMarkdownForPreview(x, 0).replace(/[。！？!?；;，,、：:\s]+$/g, "");
+            const isDup = !rawBody || normDup(rawBody) === normDup(cleanTitle);
+            if (bodyEl) {
+              if (!isDup) {
+                bodyEl.className = "cmdk-preview-body md-prose md-prose--compact";
+                bodyEl.removeAttribute("style");
+                bodyEl.innerHTML = renderSafeMarkdown(rawBody, { compact: true, enableWikiLinks: true });
+              } else {
+                bodyEl.textContent = stripMarkdownForPreview(sel.subtitle || bodyEl.textContent || "", 140);
+              }
+            }
+          }
+          const footWrap = preview.lastElementChild;
+          if (footWrap && !footWrap.querySelector('[data-md-action="copy-cmdk-md"]')) {
+            const copyMdBtn = document.createElement("button");
+            copyMdBtn.type = "button";
+            copyMdBtn.className = "md-btn md-btn--text md-btn--compact";
+            copyMdBtn.dataset.mdAction = "copy-cmdk-md";
+            copyMdBtn.textContent = "复制 Markdown";
+            footWrap.insertBefore(copyMdBtn, footWrap.firstChild);
+          }
+        }
+      } catch (_) {}
+      return res;
+    };
+    wrappedCmdK.__rmMdWrapped = true;
+    window.renderCmdK = wrappedCmdK;
+  }
+
+  if (typeof window.renderProfiles === "function" && !window.renderProfiles.__rmMdWrapped) {
+    const origProfiles = window.renderProfiles;
+    const wrappedProfiles = function renderProfilesWithMarkdown() {
+      const res = origProfiles.apply(this, arguments);
+      try {
+        const el = document.getElementById("tab-profiles");
+        const profs = (typeof STATE !== "undefined" && STATE.overview && Array.isArray(STATE.overview.project_profiles))
+          ? STATE.overview.project_profiles
+          : [];
+        if (!el || !profs.length) return res;
+        const cards = el.querySelectorAll(".prof-grid > .prof-card");
+        cards.forEach((cardEl, idx) => {
+          const prof = profs[idx];
+          if (!prof) return;
+          const mainDiv = cardEl.firstElementChild;
+          if (mainDiv) {
+            const titleEl = mainDiv.querySelector("strong");
+            if (titleEl && prof.display_name) {
+              titleEl.textContent = stripMarkdownForPreview(prof.display_name, 80);
+            }
+            const pillRow = mainDiv.querySelector(".pill-row");
+            const sumEl = pillRow ? pillRow.previousElementSibling : null;
+            if (sumEl && prof.summary && !sumEl.classList.contains("chip")) {
+              sumEl.className = "prof-summary md-prose md-prose--compact";
+              sumEl.removeAttribute("style");
+              sumEl.innerHTML = renderSafeMarkdown(prof.summary, { compact: true, enableWikiLinks: true });
+            }
+          }
+          const footEl = cardEl.lastElementChild;
+          if (footEl && !footEl.querySelector('[data-md-action="copy-profile-md"]')) {
+            footEl.style.gap = "8px";
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "md-btn md-btn--text md-btn--compact";
+            copyBtn.dataset.mdAction = "copy-profile-md";
+            copyBtn.dataset.project = String(prof.project || "");
+            copyBtn.textContent = "复制 Markdown";
+            footEl.insertBefore(copyBtn, footEl.firstChild);
+          }
+        });
+      } catch (_) {}
+      return res;
+    };
+    wrappedProfiles.__rmMdWrapped = true;
+    window.renderProfiles = wrappedProfiles;
+  }
+}
+
+if (typeof document !== "undefined" && typeof document.addEventListener === "function" && !document.__rmMdEnhancerBound) {
+  document.__rmMdEnhancerBound = true;
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", _installMarkdownSurfaceEnhancers);
+  } else {
+    setTimeout(_installMarkdownSurfaceEnhancers, 0);
+  }
 }
 
 function channelIconSvg(source) {
@@ -1384,6 +2365,7 @@ function switchTab(name, channelSource) {
   }
   if (STATE.tab === "vault") loadVault();
   if (STATE.tab === "profiles") {
+    _installMarkdownSurfaceEnhancers();
     if (STATE.overview) {
       renderProfiles();
     } else {
@@ -1645,6 +2627,7 @@ function _bindSidebarEvents() {
     if (!btn || !aside.contains(btn)) return;
     const act = btn.dataset.sbAction;
     if (act === "open-cmdk") {
+      _installMarkdownSurfaceEnhancers();
       if (typeof openCmdK === "function") openCmdK();
     } else if (act === "cycle-theme") {
       cycleTheme();

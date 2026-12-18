@@ -44,6 +44,9 @@ const KN_STATE = {
   vaultLastResult: null,      // { ok, message, at }
   vaultSelectedPath: "",      // currently inspected wiki page or local note rel_path
   vaultReaderExpanded: false, // strictly read-only full Markdown reader expansion state
+  vaultReaderViewMode: "preview", // preview | raw
+  vaultReaderShowFrontmatter: false,
+  markdownDrawerMode: "preview",  // preview | raw (for Knowledge Card .md drawer)
   vaultPageCache: {},         // rel_path -> full /api/v1/knowledge/vault/page payload
   vaultPageLoading: {},       // rel_path -> boolean
   vaultPageError: {},         // rel_path -> string
@@ -1726,18 +1729,18 @@ function _knRenderOverlayDrawerHtml(card) {
           ${item && item.detail ? `
             <div class="kn-ev-card is-detail">
               <div class="kn-ev-meta">补充细节与出处</div>
-              <div class="kn-ev-text">${esc(item.detail)}</div>
+              <div class="kn-ev-text md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(item.detail, { compact: true, enableWikiLinks: true }) : esc(item.detail)}</div>
             </div>
           ` : ""}
           ${records.length ? records.map((r) => `
             <div class="kn-ev-card">
               <div class="kn-ev-meta">${esc(r.source_label || r.source)}${r.actor ? ` · ${esc(_knActorLabel(r.actor))}` : ""} · ${esc(r.date || "")} ${esc(r.time || "")}</div>
-              <div class="kn-ev-text">${esc(r.body_text || r.title || "")}</div>
+              <div class="kn-ev-text md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(r.body_text || r.title || "", { compact: true, enableWikiLinks: true }) : esc(r.body_text || r.title || "")}</div>
             </div>
           `).join("") : `
             <div class="kn-ev-card">
               <div class="kn-ev-meta">${esc((item && item.source_label) || "摘录")}</div>
-              <div class="kn-ev-text">${esc((item && item.evidence_quote) || "正在读取原始上下文…")}</div>
+              <div class="kn-ev-text md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown((item && item.evidence_quote) || "正在读取原始上下文…", { compact: true, enableWikiLinks: true }) : esc((item && item.evidence_quote) || "正在读取原始上下文…")}</div>
             </div>
           `}
         </div>
@@ -1767,11 +1770,11 @@ function _knRenderOverlayDrawerHtml(card) {
             <div class="kn-evo-grid">
               <div class="kn-evo-col">
                 <div class="kn-evo-lbl">当时观点（${esc(olderDate || "")}）</div>
-                <div class="kn-evo-txt">${esc(lk.before_summary || lk.peer_conclusion || "—")}</div>
+                <div class="kn-evo-txt md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(lk.before_summary || lk.peer_conclusion || "—", { compact: true, enableWikiLinks: true }) : esc(lk.before_summary || lk.peer_conclusion || "—")}</div>
               </div>
               <div class="kn-evo-col is-new">
                 <div class="kn-evo-lbl">演进后结论（${esc(newerDate || "")}）</div>
-                <div class="kn-evo-txt">${esc(lk.after_summary || card.conclusion || "—")}</div>
+                <div class="kn-evo-txt md-prose md-prose--compact">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(lk.after_summary || card.conclusion || "—", { compact: true, enableWikiLinks: true }) : esc(lk.after_summary || card.conclusion || "—")}</div>
               </div>
             </div>
             ${lk.explanation ? `<div class="kn-insp-foot">关联依据：${esc(lk.explanation)}</div>` : ""}
@@ -1782,6 +1785,8 @@ function _knRenderOverlayDrawerHtml(card) {
   }
 
   if (KN_STATE.inspectorMode === "markdown") {
+    const mdMode = KN_STATE.markdownDrawerMode === "raw" ? "raw" : "preview";
+    const mdRaw = card.markdown_preview || "";
     return `
       <section class="kn-inspector is-drawer" aria-label="本地独立 Markdown 档案">
         <div class="kn-insp-head">
@@ -1791,12 +1796,22 @@ function _knRenderOverlayDrawerHtml(card) {
             ${card.markdown_conflict ? `<span class="chip amber">已保留你在外部编辑器的修改</span>` : ""}
           </div>
           <div class="kn-insp-acts">
-            ${card.markdown_preview ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="copy-markdown">复制 Markdown</button>` : ""}
+            ${mdRaw ? `
+              <div class="md-seg md-editor-seg" role="tablist" aria-label="Markdown 视图切换">
+                <button type="button" class="md-seg-btn ${mdMode !== "raw" ? "on" : ""}" role="tab" aria-selected="${mdMode !== "raw" ? "true" : "false"}" data-kn-action="set-md-drawer-mode" data-mode="preview">预览</button>
+                <button type="button" class="md-seg-btn ${mdMode === "raw" ? "on" : ""}" role="tab" aria-selected="${mdMode === "raw" ? "true" : "false"}" data-kn-action="set-md-drawer-mode" data-mode="raw">原文</button>
+              </div>
+              <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="copy-markdown">复制 Markdown</button>
+            ` : ""}
             <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="close-inspector">收起</button>
           </div>
         </div>
         <div class="kn-insp-body">
-          <pre class="kn-md-pre">${esc(card.markdown_preview || "点击「收纳并生成纯净重点图」后，将自动落盘一份干净的独立 Markdown 文件，并支持 Git 自动留历史版本。")}</pre>
+          ${mdRaw
+            ? (mdMode === "raw"
+                ? `<pre class="kn-md-pre">${esc(mdRaw)}</pre>`
+                : `<div class="kn-md-rendered md-prose">${typeof renderSafeMarkdown === "function" ? renderSafeMarkdown(mdRaw, { enableWikiLinks: true }) : `<pre class="kn-md-pre">${esc(mdRaw)}</pre>`}</div>`)
+            : `<pre class="kn-md-pre">点击「收纳并生成纯净重点图」后，将自动落盘一份干净的独立 Markdown 文件，并支持 Git 自动留历史版本。</pre>`}
         </div>
       </section>
     `;
@@ -2460,19 +2475,40 @@ function _knAtlasRenderInspectorHtml(ov) {
         </div>`;
     } else if (fullData) {
       const mdSrc = fullData.markdown !== undefined ? fullData.markdown : (fullData.excerpt_markdown || "");
+      const fmParsed = typeof _parseYamlFrontmatter === "function" ? _parseYamlFrontmatter(mdSrc) : { entries: [] };
+      const fmCount = Array.isArray(fmParsed.entries) ? fmParsed.entries.length : 0;
+      const viewMode = KN_STATE.vaultReaderViewMode === "raw" ? "raw" : "preview";
+      const showFm = Boolean(KN_STATE.vaultReaderShowFrontmatter);
       const rendered = typeof renderSafeMarkdown === "function"
-        ? renderSafeMarkdown(mdSrc, { stripFrontmatter: true, enableWikiLinks: true, resolveWikiLabel })
+        ? renderSafeMarkdown(mdSrc, {
+            stripFrontmatter: true,
+            showFrontmatter: showFm,
+            enableWikiLinks: true,
+            resolveWikiLabel,
+          })
         : `<pre>${esc(mdSrc)}</pre>`;
       readerBodyHtml = `
         <div class="kn-reader-bar">
           <span class="kn-reader-ro-badge">只读 Markdown 预览</span>
           ${fullData.vault_name ? `<span class="kn-reader-meta-chip">${esc(fullData.vault_name)}</span>` : ""}
           ${fullData.total_chars ? `<span class="kn-reader-meta-chip tnum">${fmtNum(fullData.total_chars)} 字</span>` : ""}
+          ${fmCount > 0 && viewMode !== "raw" ? `
+            <button type="button" class="md-btn md-btn--text md-btn--compact" data-kn-action="vault-toggle-frontmatter" aria-pressed="${showFm ? "true" : "false"}">${showFm ? "隐藏元信息" : `元信息 (${fmCount})`}</button>
+          ` : ""}
+          <div class="kn-reader-bar-r">
+            <div class="md-seg md-editor-seg" role="tablist" aria-label="知识页视图切换">
+              <button type="button" class="md-seg-btn ${viewMode !== "raw" ? "on" : ""}" role="tab" aria-selected="${viewMode !== "raw" ? "true" : "false"}" data-kn-action="vault-reader-mode" data-mode="preview">预览</button>
+              <button type="button" class="md-seg-btn ${viewMode === "raw" ? "on" : ""}" role="tab" aria-selected="${viewMode === "raw" ? "true" : "false"}" data-kn-action="vault-reader-mode" data-mode="raw">源码</button>
+            </div>
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-kn-action="vault-copy-markdown" data-rel-path="${esc(pg.rel_path)}">复制 Markdown</button>
+          </div>
         </div>
         ${fullData.truncated ? `
           <div class="kn-reader-trunc-note tnum">全文共 ${fmtNum(fullData.total_chars || 0)} 字，当前已只读展示前 ${fmtNum(fullData.max_chars || 0)} 字；如需编辑或阅读超长原文，请点击下方在 Obsidian 中打开。</div>
         ` : ""}
-        <div class="kn-reader-prose md-prose" data-readonly-reader="1">${rendered}</div>
+        ${viewMode === "raw"
+          ? `<pre class="kn-md-pre kn-reader-raw" data-readonly-reader="1">${esc(mdSrc)}</pre>`
+          : `<div class="kn-reader-prose md-prose" data-readonly-reader="1">${rendered}</div>`}
       `;
     } else {
       readerBodyHtml = `
@@ -2498,13 +2534,13 @@ function _knAtlasRenderInspectorHtml(ov) {
         </div>
 
         ${expanded ? readerBodyHtml : `
-          ${pg.summary ? `<p class="kn-atlas-inspector-summary">${esc(pg.summary)}</p>` : ""}
+          ${pg.summary ? `<p class="kn-atlas-inspector-summary">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(pg.summary, 320) : pg.summary)}</p>` : ""}
 
           ${(pg.bullets || []).length ? `
             <div>
               <div class="kn-atlas-sec-lbl">核心要点</div>
               <ul class="kn-atlas-bullets">
-                ${(pg.bullets || []).slice(0, 4).map((b) => `<li>${esc(b)}</li>`).join("")}
+                ${(pg.bullets || []).slice(0, 4).map((b) => `<li>${_knRenderInlineMd(b)}</li>`).join("")}
               </ul>
             </div>
           ` : ""}
@@ -2867,7 +2903,7 @@ function renderKnowledgeVaultView(el) {
                         <div class="kn-stage-item ${itemOrg ? "is-organizing" : ""}">
                           <div class="kn-stage-item-top">
                             <input type="checkbox" data-kn-vault-target="${esc(pf.rel_path)}" ${KN_STATE.vaultSelectedTargets[pf.rel_path] ? "checked" : ""} ${isOrg ? "disabled" : ""} aria-label="选择 ${esc(pf.title)}" />
-                            <div class="kn-stage-item-title">${esc(pf.title)}</div>
+                            <div class="kn-stage-item-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(pf.title || "", 120) : (pf.title || ""))}</div>
                             ${itemOrg ? `<span class="kn-stage-status-pill"><span class="kn-live-dot" aria-hidden="true"></span>整理中…</span>` : ""}
                           </div>
                           <div class="kn-stage-item-sub">${esc(pf.folder)} · ${esc(pf.date)} · ${fmtNum(pf.char_len)} 字</div>
@@ -2893,7 +2929,7 @@ function renderKnowledgeVaultView(el) {
                           <div class="kn-stage-item-top">
                             <input type="checkbox" data-kn-raw-target="${esc(rk)}" ${rk && KN_STATE.vaultSelectedRawKeys[rk] ? "checked" : ""} ${isOrg ? "disabled" : ""} aria-label="选择 ${esc(rc.title)}" />
                             <span class="kn-pill-tag">${esc(_knSourceDisplayLabel(rc.source_label, rc.source))}</span>
-                            <div class="kn-stage-item-title">${esc(rc.title)}</div>
+                            <div class="kn-stage-item-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(rc.title || "", 120) : (rc.title || ""))}</div>
                             ${itemOrg ? `<span class="kn-stage-status-pill"><span class="kn-live-dot" aria-hidden="true"></span>整理中…</span>` : ""}
                           </div>
                           <div class="kn-stage-item-sub">${rc.project ? `${esc(rc.project)} · ` : ""}${fmtNum(rc.event_count)} 条记录</div>
@@ -3190,9 +3226,9 @@ function renderKnowledgeVaultView(el) {
                   <div class="kn-atlas-list-main">
                     <div class="kn-atlas-list-title-wrap">
                       <span class="kn-atlas-dot ${pg.category === "map" || (pg._deg || 0) >= 13 ? "is-hub" : "is-concept"}"></span>
-                      <span class="kn-atlas-serif kn-atlas-list-title">${esc(pg.title)}</span>
+                      <span class="kn-atlas-serif kn-atlas-list-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(pg.title || "", 120) : (pg.title || ""))}</span>
                     </div>
-                    <span class="kn-atlas-list-sum">${esc(pg.summary || "")}</span>
+                    <span class="kn-atlas-list-sum">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(pg.summary || "", 180) : (pg.summary || ""))}</span>
                   </div>
                   <div class="kn-atlas-list-right tnum">
                     <button type="button" class="md-btn md-btn--outlined md-btn--compact kn-atlas-list-open" data-kn-action="vault-open" data-rel-path="${esc(pg.rel_path)}" data-open-mode="auto">打开原文件</button>
@@ -3216,13 +3252,13 @@ function renderKnowledgeVaultView(el) {
                 <div class="kn-atlas-list-main">
                   <div class="kn-atlas-list-title-wrap">
                     <span class="kn-atlas-dot ${nt.is_structured_wiki ? "is-hub" : "is-concept"}"></span>
-                    <span class="kn-atlas-serif kn-atlas-list-title">${esc(nt.title)}</span>
+                    <span class="kn-atlas-serif kn-atlas-list-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(nt.title || "", 120) : (nt.title || ""))}</span>
                   </div>
                   <div class="kn-note-meta-line">
                     <span class="kn-note-folder-chip">${esc(nt.folder || "根目录")}</span>
                     ${nt.is_daily_note ? `<span class="kn-note-tag-chip">每日笔记</span>` : ""}
                     ${nt.source_vault_id && nt.source_vault_id !== "primary" ? `<span class="kn-note-tag-chip">只读挂载 · ${esc(nt.source_vault_name || "")}</span>` : ""}
-                    <span class="kn-atlas-list-sum">${esc(nt.summary || nt.display_path || "")}</span>
+                    <span class="kn-atlas-list-sum">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(nt.summary || nt.display_path || "", 180) : (nt.summary || nt.display_path || ""))}</span>
                   </div>
                 </div>
                 <div class="kn-atlas-list-right tnum">
@@ -3592,10 +3628,10 @@ function renderKnowledge() {
                   return `
                     <button type="button" class="kn-rail-item ${isOn ? "on" : ""}" data-kn-action="select-card" data-card-id="${esc(it.id)}">
                       <div class="kn-rail-item-top">
-                        <span class="kn-rail-title">${esc(it.title)}</span>
+                        <span class="kn-rail-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(it.title || "", 100) : (it.title || ""))}</span>
                         <span class="kn-state-dot ${it.status === "draft" ? "is-draft" : "is-archived"}" title="${it.status === "draft" ? "待勾选收口" : "已收纳"}"></span>
                       </div>
-                      <div class="kn-rail-conc">${esc(it.conclusion)}</div>
+                      <div class="kn-rail-conc">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(it.conclusion || "", 140) : (it.conclusion || ""))}</div>
                       <div class="kn-rail-meta">
                         <span>${it.card_type_label ? `${esc(it.card_type_label)} · ` : ""}${esc((it.source_labels || []).slice(0, 2).join(" · ") || "上下文")}${it.project ? ` · ${esc(it.project)}` : ""}</span>
                         <span class="tnum">${it.strong_count > 0 ? `强 ${it.strong_count} · ` : ""}${esc(it.date || "")}</span>
@@ -3630,7 +3666,7 @@ function renderKnowledge() {
           ${cands.length ? cands.map((c) => `
             <div class="kn-cand-row">
               <div class="kn-cand-info">
-                <div class="kn-cand-title">${esc(c.title)}</div>
+                <div class="kn-cand-title">${esc(typeof stripMarkdownForPreview === "function" ? stripMarkdownForPreview(c.title || "", 120) : (c.title || ""))}</div>
                 <div class="kn-cand-meta">${esc(_knSourceDisplayLabel(c.source_label, c.source))}${c.project ? ` · ${esc(c.project)}` : ""} · ${fmtNum(c.event_count)} 条记录 · ${c.idle_ready ? `已静默 ${fmtNum(c.idle_minutes_ago)} 分钟` : "近期活跃"}</div>
               </div>
               <button
@@ -4010,6 +4046,8 @@ function _knBindEvents(host) {
       const rp = actEl.dataset.relPath || "";
       if (rp) {
         KN_STATE.vaultSelectedPath = rp;
+        KN_STATE.vaultReaderViewMode = "preview";
+        KN_STATE.vaultReaderShowFrontmatter = false;
         KN_STATE.vaultShowInbox = false;
         KN_STATE.showSettings = false;
         const idx = _KN_ATLAS.pages.findIndex((p) => p.rel_path === rp);
@@ -4027,9 +4065,30 @@ function _knBindEvents(host) {
       ev.stopPropagation();
       const rp = actEl.dataset.relPath || KN_STATE.vaultSelectedPath || "";
       KN_STATE.vaultReaderExpanded = !KN_STATE.vaultReaderExpanded;
+      KN_STATE.vaultReaderViewMode = "preview";
+      KN_STATE.vaultReaderShowFrontmatter = false;
       _knRefreshAtlasInspectorOnly();
       if (KN_STATE.vaultReaderExpanded && rp) {
         loadVaultPageFull(rp);
+      }
+    } else if (act === "vault-reader-mode") {
+      ev.stopPropagation();
+      KN_STATE.vaultReaderViewMode = actEl.dataset.mode === "raw" ? "raw" : "preview";
+      _knRefreshAtlasInspectorOnly();
+    } else if (act === "vault-toggle-frontmatter") {
+      ev.stopPropagation();
+      KN_STATE.vaultReaderShowFrontmatter = !KN_STATE.vaultReaderShowFrontmatter;
+      _knRefreshAtlasInspectorOnly();
+    } else if (act === "vault-copy-markdown") {
+      ev.stopPropagation();
+      const rp = actEl.dataset.relPath || KN_STATE.vaultSelectedPath || "";
+      const fullData = rp ? KN_STATE.vaultPageCache[rp] : null;
+      const mdSrc = fullData ? (fullData.markdown !== undefined ? fullData.markdown : (fullData.excerpt_markdown || "")) : "";
+      if (mdSrc) {
+        if (typeof copyTextVal === "function") copyTextVal(mdSrc, "已复制 Markdown 原文");
+        else if (navigator.clipboard) navigator.clipboard.writeText(mdSrc).then(() => showToast("已复制 Markdown 原文")).catch(() => {});
+      } else if (rp) {
+        copyVaultPageForAgent(rp);
       }
     } else if (act === "vault-reload-reader") {
       ev.stopPropagation();
@@ -4067,6 +4126,8 @@ function _knBindEvents(host) {
     } else if (act === "vault-close-inspector") {
       KN_STATE.vaultSelectedPath = "";
       KN_STATE.vaultReaderExpanded = false;
+      KN_STATE.vaultReaderViewMode = "preview";
+      KN_STATE.vaultReaderShowFrontmatter = false;
       if (KN_STATE.vaultViewMode === "graph") {
         _knRefreshAtlasInspectorOnly();
         _knAtlasStartLoop();
@@ -4187,6 +4248,10 @@ function _knBindEvents(host) {
       dismissActiveKnowledgeCard(actEl.dataset.cardId || KN_STATE.selectedCardId || "");
     } else if (act === "toggle-markdown") {
       KN_STATE.inspectorMode = KN_STATE.inspectorMode === "markdown" ? "guide" : "markdown";
+      KN_STATE.markdownDrawerMode = "preview";
+      renderKnowledge();
+    } else if (act === "set-md-drawer-mode") {
+      KN_STATE.markdownDrawerMode = actEl.dataset.mode === "raw" ? "raw" : "preview";
       renderKnowledge();
     } else if (act === "copy-markdown") {
       const card = KN_STATE.selectedCardId ? KN_STATE.cardCache[KN_STATE.selectedCardId] : null;
