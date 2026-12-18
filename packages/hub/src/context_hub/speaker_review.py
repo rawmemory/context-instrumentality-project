@@ -103,7 +103,12 @@ def daily_audio_batch(
             if automatic(ctx):
                 if not ctx.get("speaker_assessment"):
                     pending.append((retry_order.get(row["id"], 0), not _intentional(ctx), index))
-                continue
+                    continue
+                if not (
+                    ctx.get("speaker_assessment") == "personal_note"
+                    and ctx.get("voice_fast_path_l3_pending") is True
+                ):
+                    continue
         other.append(index)
     chosen = sorted(index for _, _, index in sorted(pending)[: max(0, available)])
     return [rows[i] for i in other], [rows[i] for i in chosen], len(pending) - len(chosen)
@@ -119,16 +124,18 @@ def review_episodes(brief: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return pending
 
 
-def finish_voice_reviews(conn: sqlite3.Connection, brief: dict[str, Any], curator: str) -> None:
-    """Finish purely automatic episodes when every eligible clip has a verdict.
-
-    A mixed media episode cannot safely carry a free-form episode summary.
-    Record the completed per-clip review without inventing such a summary or
-    changing the episode's search index. Corrections and new clips reopen it.
-    """
+def finish_voice_episodes(
+    conn: sqlite3.Connection,
+    episode_ids: list[str] | set[str],
+    curator: str,
+    *,
+    deferred: dict[str, Any] | set[str] | None = None,
+) -> None:
+    """Finish purely automatic voice episodes once every eligible clip has a verdict."""
     now = now_ms()
-    for ep in review_episodes(brief):
-        if ep in (brief.get("audio_review_deferred") or {}):
+    skip_ids = set(deferred or ())
+    for ep in episode_ids:
+        if ep in skip_ids:
             continue
         verdicts: set[str] = set()
         rows = conn.execute(
@@ -143,6 +150,8 @@ def finish_voice_reviews(conn: sqlite3.Connection, brief: dict[str, Any], curato
                 break
             ctx = json.loads(row["event_json"]).get("context") or {}
             if not isinstance(ctx, dict) or not automatic(ctx):
+                break
+            if ctx.get("voice_fast_path_l3_pending") is True:
                 break
             value = ctx.get("speaker_assessment")
             if value in ("personal_note", "dialogue", "ambient_media", "uncertain"):
@@ -161,6 +170,21 @@ def finish_voice_reviews(conn: sqlite3.Connection, brief: dict[str, Any], curato
                      AND privacy_tier IN ('shareable','redacted')""",
                 (status, curator, now, ep),
             )
+
+
+def finish_voice_reviews(conn: sqlite3.Connection, brief: dict[str, Any], curator: str) -> None:
+    """Finish purely automatic episodes when every eligible clip has a verdict.
+
+    A mixed media episode cannot safely carry a free-form episode summary.
+    Record the completed per-clip review without inventing such a summary or
+    changing the episode's search index. Corrections and new clips reopen it.
+    """
+    finish_voice_episodes(
+        conn,
+        list(review_episodes(brief)),
+        curator,
+        deferred=brief.get("audio_review_deferred") or {},
+    )
 
 
 def _single_voice(payload: dict[str, Any]) -> bool:

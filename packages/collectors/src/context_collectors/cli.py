@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
+import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -87,6 +91,149 @@ def _parse_collector_selection(selected: str) -> list[str]:
         if tok not in out:
             out.append(tok)
     return out
+
+
+_CURATION_LOG_MAX_BYTES = 4 * 1024 * 1024
+
+
+class _BackgroundCurationDispatcher:
+    """Non-blocking background spawner for Voice Fast-Path and Slow-Track AutoDream catch-up.
+
+    Runs at most one detached child process at a time so `raw-collectors watch` ticks
+    stay fast and never block channel syncs.
+    """
+
+    def __init__(
+        self,
+        store: HubStore,
+        *,
+        voice_due_fn: Callable[[HubStore], bool] | None = None,
+        dream_due_fn: Callable[[HubStore], bool] | None = None,
+        popen_fn: Callable[..., Any] | None = None,
+        dream_check_interval_seconds: float = 300.0,
+    ) -> None:
+        self._store = store
+        self._voice_due_fn = voice_due_fn
+        self._dream_due_fn = dream_due_fn
+        self._popen_fn = popen_fn or subprocess.Popen
+        self._dream_check_interval_seconds = max(0.0, float(dream_check_interval_seconds))
+        self._proc: Any = None
+        self._active_kind: str | None = None
+        self._next_dream_check_mono: float = 0.0
+
+    def _reap_if_done(self) -> bool:
+        """Return True if a background curation process is still actively running."""
+        if self._proc is None:
+            return False
+        if self._proc.poll() is None:
+            return True
+        self._proc = None
+        self._active_kind = None
+        return False
+
+    def _open_log(self, filename: str) -> Any:
+        logs_dir = self._store.data_dir / "logs"
+        if logs_dir.is_symlink():
+            raise OSError("Refusing symlink logs directory")
+        logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        log_path = logs_dir / filename
+        if log_path.is_symlink():
+            raise OSError(f"Refusing symlink log file: {filename}")
+        should_rotate = False
+        with contextlib.suppress(OSError):
+            should_rotate = log_path.exists() and log_path.stat().st_size > _CURATION_LOG_MAX_BYTES
+        if should_rotate:
+            prev = log_path.with_suffix(log_path.suffix + ".1")
+            if prev.is_symlink():
+                raise OSError(f"Refusing symlink backup log file: {prev.name}")
+            with contextlib.suppress(OSError):
+                os.replace(log_path, prev)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(log_path), flags, 0o600)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            return os.fdopen(fd, "a", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _spawn(self, kind: str, extra_args: list[str], log_name: str) -> str | None:
+        from context_hub.dream_runner import _extended_search_path, _resolve_raw_memory_argv
+
+        base_argv = _resolve_raw_memory_argv(self._store.data_dir)
+        argv = [*base_argv, "--data-dir", str(self._store.data_dir), *extra_args]
+        tmpdir = ensure_valid_tempdir()
+        env = {
+            **os.environ,
+            "PATH": _extended_search_path(),
+            "TMPDIR": tmpdir,
+            "CONTEXT_HUB_DATA_DIR": str(self._store.data_dir),
+        }
+        try:
+            fh = self._open_log(log_name)
+        except OSError as exc:
+            print(f"[watch] failed to open log for {kind}: {exc}", file=sys.stderr)
+            return None
+        try:
+            proc = self._popen_fn(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            print(f"[watch] failed to spawn {kind}: {exc}", file=sys.stderr)
+            return None
+        finally:
+            with contextlib.suppress(OSError):
+                fh.close()
+        self._proc = proc
+        self._active_kind = kind
+        return kind
+
+    def maybe_dispatch(self) -> str | None:
+        if self._reap_if_done():
+            return None
+
+        voice_fn = self._voice_due_fn
+        if voice_fn is None:
+            from context_hub.voice_fast_path import has_due_voice_fast_path
+
+            voice_fn = has_due_voice_fast_path
+
+        try:
+            if voice_fn(self._store):
+                return self._spawn("voice_fast_path", ["dream", "voice-fast", "--json"], "voice_fast_path.log")
+        except Exception as exc:
+            print(f"[watch] voice fast-path check error: {exc}", file=sys.stderr)
+
+        now_mono = time.monotonic()
+        if now_mono < self._next_dream_check_mono:
+            return None
+        self._next_dream_check_mono = now_mono + self._dream_check_interval_seconds
+
+        dream_fn = self._dream_due_fn
+        if dream_fn is None:
+            from context_hub.dream_runner import is_scheduled_dream_retry_due
+
+            dream_fn = is_scheduled_dream_retry_due
+
+        try:
+            if dream_fn(self._store):
+                return self._spawn(
+                    "dream_retry",
+                    ["dream", "run", "--trigger", "scheduled", "--if-due"],
+                    "dream.catchup.log",
+                )
+        except Exception as exc:
+            print(f"[watch] scheduled dream retry check error: {exc}", file=sys.stderr)
+        return None
+
+    def close(self) -> None:
+        self._reap_if_done()
 
 
 def _build_collectors(
@@ -544,6 +691,11 @@ def main(argv: list[str] | None = None) -> int:
             workbench_url=args.workbench_url,
         )
         log_tick = make_watch_tick_logger(resolved_data_dir, stream=sys.stderr)
+        curation_dispatcher = (
+            _BackgroundCurationDispatcher(sink.store)
+            if isinstance(sink, DirectHubSink) and args.max_ticks is None
+            else None
+        )
 
         def _on_tick(reports: list[Any]) -> None:
             log_tick(reports)
@@ -553,17 +705,23 @@ def main(argv: list[str] | None = None) -> int:
                 mobile = sync_if_enabled(sink.store)
                 if mobile and not mobile["ok"]:
                     print("Mobile sync incomplete. Check mobile settings and file availability.", file=sys.stderr)
+                if curation_dispatcher is not None:
+                    curation_dispatcher.maybe_dispatch()
 
-        watch_collectors(
-            cols,
-            sink,
-            checkpoints,
-            interval_seconds=args.interval,
-            max_ticks=args.max_ticks,
-            on_tick=_on_tick,
-            pause_check=lambda: is_privacy_paused(resolved_data_dir),
-            data_dir=resolved_data_dir,
-        )
+        try:
+            watch_collectors(
+                cols,
+                sink,
+                checkpoints,
+                interval_seconds=args.interval,
+                max_ticks=args.max_ticks,
+                on_tick=_on_tick,
+                pause_check=lambda: is_privacy_paused(resolved_data_dir),
+                data_dir=resolved_data_dir,
+            )
+        finally:
+            if curation_dispatcher is not None:
+                curation_dispatcher.close()
         return 0
 
     if args.command == "import-chat":

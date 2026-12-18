@@ -102,6 +102,7 @@ from .speaker_review import (
     DAILY_REVIEW_LIMIT,
     apply_reviews,
     daily_audio_batch,
+    finish_voice_episodes,
     finish_voice_reviews,
     render_sample,
     review_episodes,
@@ -114,6 +115,9 @@ from .voice_calendar import draft_date_conflicts
 HEADLESS_DREAM_SENTINEL = "<raw_memory_headless_dream>"
 DREAM_CONFIG_FILENAME = "dream_config.json"
 DREAM_LOCK_FILENAME = "dream.lock"
+VOICE_FAST_PATH_LOCK_FILENAME = "voice_fast_path.lock"
+STALE_INVENTORY_COOLDOWN_MINUTES = 30
+DEFAULT_SCHEDULED_EPISODE_IDLE_MINUTES = 15
 
 CLI_RUNNER_ORDER: tuple[str, ...] = ("claude", "codex", "gemini", "agy")
 VALID_RUNNER_MODES = frozenset({"auto", *CLI_RUNNER_ORDER, "openai_compat", "vertex_ai", "manual"})
@@ -184,6 +188,10 @@ DEFAULT_DREAM_CONFIG: dict[str, Any] = {
     "auto_triage_noise": True,
     "auto_promote_procedural": False,
     "allow_local_only": False,
+    "voice_fast_path_enabled": True,
+    "voice_fast_path_idle_minutes": 10,
+    "voice_fast_path_max_wait_minutes": 30,
+    "voice_fast_path_max_clips": 16,
     "openai_compat": {
         "base_url": "",
         "model": "",
@@ -284,7 +292,13 @@ def dream_config_path(data_dir: Path) -> Path:
     return Path(data_dir).expanduser() / DREAM_CONFIG_FILENAME
 
 
-_DREAM_SWITCHES = ("enabled", "auto_triage_noise", "auto_promote_procedural", "allow_local_only")
+_DREAM_SWITCHES = (
+    "enabled",
+    "auto_triage_noise",
+    "auto_promote_procedural",
+    "allow_local_only",
+    "voice_fast_path_enabled",
+)
 
 
 def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
@@ -323,6 +337,18 @@ def _sanitize_dream_config(raw: dict[str, Any]) -> dict[str, Any]:
     with contextlib.suppress(TypeError, ValueError):
         cfg["failure_cooldown_hours"] = max(
             0, min(72, int(raw.get("failure_cooldown_hours", cfg["failure_cooldown_hours"])))
+        )
+    with contextlib.suppress(TypeError, ValueError):
+        cfg["voice_fast_path_idle_minutes"] = max(
+            1, min(120, int(raw.get("voice_fast_path_idle_minutes", cfg["voice_fast_path_idle_minutes"])))
+        )
+    with contextlib.suppress(TypeError, ValueError):
+        cfg["voice_fast_path_max_wait_minutes"] = max(
+            5, min(240, int(raw.get("voice_fast_path_max_wait_minutes", cfg["voice_fast_path_max_wait_minutes"])))
+        )
+    with contextlib.suppress(TypeError, ValueError):
+        cfg["voice_fast_path_max_clips"] = max(
+            1, min(64, int(raw.get("voice_fast_path_max_clips", cfg["voice_fast_path_max_clips"])))
         )
     oai_raw = raw.get("openai_compat")
     if isinstance(oai_raw, dict):
@@ -365,7 +391,12 @@ def load_dream_config(data_dir: Path) -> dict[str, Any]:
     if corrupt:
         # Absence on a fresh install is different from losing an owner's
         # consent settings. Never infer a runner or silently enable a job.
-        raw = {"enabled": False, "runner_mode": "manual", "auto_triage_noise": False}
+        raw = {
+            "enabled": False,
+            "runner_mode": "manual",
+            "auto_triage_noise": False,
+            "voice_fast_path_enabled": False,
+        }
     return _sanitize_dream_config(raw or DEFAULT_DREAM_CONFIG)
 
 
@@ -842,6 +873,7 @@ def prepare_daily_dream_brief(
     run_key: str | None = None,
     expand_on_empty: bool | None = None,
     dry_run: bool = False,
+    min_episode_idle_minutes: int = 0,
 ) -> dict[str, Any]:
     """Deterministically package a redacted, high-signal Daily Dream Brief (zero LLM)."""
     now = now_ms()
@@ -894,6 +926,16 @@ def prepare_daily_dream_brief(
 
     future_cal_end_ms = window_end_ms + 14 * 86_400_000
     sync_floor_ms = now - 180 * 86_400_000
+    idle_cutoff_ms = (
+        now - max(0, int(min_episode_idle_minutes)) * 60_000
+        if int(min_episode_idle_minutes or 0) > 0
+        else None
+    )
+    idle_clause = (
+        "AND (primary_source = 'calendar.local' OR COALESCE(t_end, created_at) <= ?)"
+        if idle_cutoff_ms is not None
+        else ""
+    )
     # Rank voice sessions before the 80-session limit. A full batch of
     # unanswered clips in one recent session must not hide every older one.
     with store._tx(False) as conn:
@@ -930,6 +972,7 @@ def prepare_daily_dream_brief(
                       COALESCE(t_end, created_at) <= ?
                       OR (primary_source = 'calendar.local' AND COALESCE(t_end, created_at) <= ?)
                   )
+                  {idle_clause}
                   {priv_clause}
             )
             SELECT * FROM ranked
@@ -942,15 +985,31 @@ def prepare_daily_dream_brief(
             END DESC
             LIMIT 600"""
 
+    def _ep_query_params(start_ms: int) -> tuple[Any, ...]:
+        base = (json.dumps(preview_skips), start_ms, start_ms, sync_floor_ms, window_end_ms, future_cal_end_ms)
+        return (*base, idle_cutoff_ms) if idle_cutoff_ms is not None else base
+
+    active_idle_deferred_count = 0
     with store._tx(False) as conn:
-        ep_rows = conn.execute(
-            ep_query_sql,
-            (json.dumps(preview_skips), window_start_ms, window_start_ms, sync_floor_ms, window_end_ms, future_cal_end_ms),
-        ).fetchall()
+        ep_rows = conn.execute(ep_query_sql, _ep_query_params(window_start_ms)).fetchall()
+        if idle_cutoff_ms is not None:
+            active_idle_deferred_count = int(
+                conn.execute(
+                    f"""SELECT COUNT(*) FROM episodes
+                        WHERE status = 'pending_curation'
+                          AND id NOT IN (SELECT value FROM json_each(?))
+                          AND primary_source NOT IN ('notes.manual', 'vault', 'agent.memory', 'calendar.local')
+                          AND COALESCE(t_end, created_at) > ?
+                          AND COALESCE(t_end, created_at) <= ?
+                          {priv_clause}""",
+                    (json.dumps(preview_skips), idle_cutoff_ms, window_end_ms),
+                ).fetchone()[0]
+                or 0
+            )
 
     # On first-ever Dream (run_count == 0) or explicit `--force`, widen lookback up to 180 days
     # when the default 72h window has 0 episodes so fresh installs with historical AI chats work.
-    if target_date is None and not ep_rows:
+    if target_date is None and not ep_rows and active_idle_deferred_count == 0:
         should_expand = expand_on_empty
         if should_expand is None:
             dream_st_check = store.get_dream_status(agent=not allow_local_only)
@@ -971,14 +1030,7 @@ def prepare_daily_dream_brief(
                 with store._tx(False) as conn:
                     expanded_rows = conn.execute(
                         ep_query_sql,
-                        (
-                            json.dumps(preview_skips),
-                            expanded_start_ms,
-                            expanded_start_ms,
-                            sync_floor_ms,
-                            window_end_ms,
-                            future_cal_end_ms,
-                        ),
+                        _ep_query_params(expanded_start_ms),
                     ).fetchall()
                 if expanded_rows:
                     ep_rows = expanded_rows
@@ -1314,6 +1366,7 @@ def prepare_daily_dream_brief(
         "lookback_expanded": lookback_expanded,
         "has_work": has_work,
         "episodes_count": len(episodes_packed),
+        "active_idle_deferred_count": active_idle_deferred_count,
         "source_distribution": dict(packed_per_source),
         "triaged_noise_count": triaged_noise,
         "vault_receipts_count": len(vault_receipts),
@@ -1402,8 +1455,15 @@ def _build_headless_dream_prompt(*, run_key: str, brief_md: str, today_str: str)
 class DreamRunLock:
     """Process-safe atomic file lock (`<data_dir>/dream.lock`) with stale-PID eviction."""
 
-    def __init__(self, data_dir: Path, *, run_key: str, max_stale_seconds: int = 900):
-        self.lock_path = Path(data_dir).expanduser() / DREAM_LOCK_FILENAME
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        run_key: str,
+        max_stale_seconds: int = 900,
+        filename: str = DREAM_LOCK_FILENAME,
+    ):
+        self.lock_path = Path(data_dir).expanduser() / filename
         self.run_key = run_key
         self.max_stale_seconds = max(60, int(max_stale_seconds))
         self.acquired = False
@@ -1475,6 +1535,144 @@ class DreamRunLock:
 
     def __exit__(self, *_exc: Any) -> None:
         self.release()
+
+
+def is_lock_file_active(lock_path: Path, *, max_stale_seconds: int = 900) -> bool:
+    """Read-only check whether a DreamRunLock file is currently held by a live process."""
+    target = Path(lock_path).expanduser()
+    if target.is_symlink():
+        return True
+    if not target.exists():
+        return False
+    if not target.is_file():
+        return True
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        pid = int(existing.get("pid") or 0)
+        return DreamRunLock._pid_alive(pid)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        try:
+            return (time.time() - target.stat().st_mtime) < max(60, int(max_stale_seconds))
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
+def _most_recent_scheduled_slot(
+    cfg: dict[str, Any],
+    now_dt: datetime.datetime,
+) -> datetime.datetime:
+    """Return the most recent local scheduled AutoDream wall-clock slot at or before `now_dt`."""
+    sched_dt = now_dt.replace(
+        hour=int(cfg.get("schedule_hour") or 0),
+        minute=int(cfg.get("schedule_minute") or 0),
+        second=0,
+        microsecond=0,
+    )
+    return sched_dt if now_dt >= sched_dt else sched_dt - datetime.timedelta(days=1)
+
+
+def _effective_failure_cooldown_ms(cfg: dict[str, Any], latest: dict[str, Any]) -> int:
+    """Return effective retry cooldown in ms: 30m for transient `stale_inventory`, configured hours otherwise."""
+    cooldown_h = max(0, int(cfg.get("failure_cooldown_hours") or 0))
+    if cooldown_h <= 0:
+        return 0
+    base_ms = cooldown_h * 3_600_000
+    if str(latest.get("error_code") or "").strip().lower() == "stale_inventory":
+        return min(base_ms, STALE_INVENTORY_COOLDOWN_MINUTES * 60_000)
+    return base_ms
+
+
+def is_scheduled_dream_retry_due(
+    store: HubStore,
+    *,
+    now_ts_ms: int | None = None,
+    min_episode_idle_minutes: int = DEFAULT_SCHEDULED_EPISODE_IDLE_MINUTES,
+) -> bool:
+    """Lightweight read-only check for periodic catch-up after missed or `stale_inventory`-failed scheduled runs."""
+    now = now_ms() if now_ts_ms is None else int(now_ts_ms)
+    data_dir = store.data_dir
+    cfg = load_dream_config(data_dir)
+    if not cfg.get("enabled", True):
+        return False
+    requested_mode = str(cfg.get("runner_mode") or "auto").strip().lower()
+    if requested_mode == "manual":
+        return False
+    if cfg.get("allow_local_only") and (
+        not _private_model_route("openai_compat", cfg)
+        or requested_mode not in {"openai_compat", "auto"}
+    ):
+        return False
+    if is_capture_privacy_paused(data_dir):
+        return False
+    if is_lock_file_active(
+        data_dir / DREAM_LOCK_FILENAME,
+        max_stale_seconds=int(cfg.get("timeout_seconds") or 300) + 180,
+    ):
+        return False
+    if is_lock_file_active(
+        data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
+        max_stale_seconds=600,
+    ):
+        return False
+
+    local_tz = datetime.datetime.now().astimezone().tzinfo
+    now_dt = datetime.datetime.fromtimestamp(now / 1000.0, tz=local_tz)
+    last_sched = _most_recent_scheduled_slot(cfg, now_dt)
+    # Yield 2 minutes after the scheduled trigger so catch-up never races launchd startup,
+    # while still catching up across midnight (e.g. 23:30 failure retrying at 00:05).
+    if now_dt < last_sched + datetime.timedelta(minutes=2):
+        return False
+
+    run_key = f"daily-{last_sched.strftime('%Y-%m-%d')}"
+    if store.has_successful_dream_run(run_key):
+        return False
+
+    latest = store.get_latest_dream_run()
+    if latest:
+        st = str(latest.get("status") or "")
+        finished = int(latest.get("finished_at") or latest.get("started_at") or 0)
+        if st in {"failed", "timeout", "auth_required", "rate_limited"}:
+            cd_ms = _effective_failure_cooldown_ms(cfg, latest)
+            if cd_ms > 0 and finished > 0 and (now - finished) < cd_ms:
+                return False
+        elif st == "runner_missing" and finished > 0 and (now - finished) < 3_600_000:
+            return False
+
+    lookback_start_ms = now - max(6, int(cfg.get("lookback_hours") or 72)) * 3_600_000
+    idle_cutoff_ms = now - max(0, int(min_episode_idle_minutes)) * 60_000
+    future_cal_end_ms = now + 14 * 86_400_000
+    allow_local = bool(cfg.get("allow_local_only"))
+    priv_clause = (
+        ""
+        if allow_local
+        else (
+            "AND (privacy_tier != 'local_only' OR EXISTS ("
+            "SELECT 1 FROM episode_events ee JOIN raw_events r ON r.id = ee.raw_id "
+            "WHERE ee.episode_id = episodes.id AND r.deleted = 0 AND r.privacy_tier != 'local_only'))"
+        )
+    )
+    with store._tx(False) as conn:
+        has_ep = conn.execute(
+            f"""SELECT 1 FROM episodes
+                WHERE status = 'pending_curation'
+                  AND primary_source NOT IN ('notes.manual', 'vault', 'agent.memory')
+                  AND COALESCE(t_end, created_at) >= ?
+                  AND (
+                      (primary_source = 'calendar.local' AND COALESCE(t_end, created_at) <= ?)
+                      OR (primary_source != 'calendar.local' AND COALESCE(t_end, created_at) <= ?)
+                  )
+                  {priv_clause}
+                LIMIT 1""",
+            (lookback_start_ms, future_cal_end_ms, idle_cutoff_ms),
+        ).fetchone()
+        if has_ep:
+            return True
+        has_ann = conn.execute(
+            "SELECT 1 FROM dream_diffs WHERE status = 'annotated' AND TRIM(COALESCE(user_annotation, '')) != '' LIMIT 1"
+        ).fetchone()
+        return has_ann is not None
 
 
 _FAST_ABORT_AUTH_MARKERS: tuple[str, ...] = (
@@ -3246,9 +3444,31 @@ def _commit_daily_dream(
         committed = result["committed"]
         brief["pending_review"] = len(committed.get("pending_review", ()))
 
-    if brief.get("audio_review_samples"):
+    if brief.get("audio_review_samples") or notes:
         with store._tx(True) as conn:
-            finish_voice_reviews(conn, review_brief, curator_agent)
+            if notes:
+                conn.execute(
+                    """UPDATE raw_events
+                       SET event_json = json_remove(event_json, '$.context.voice_fast_path_l3_pending')
+                       WHERE id IN (SELECT value FROM json_each(?)) AND source = 'voice'""",
+                    (json.dumps(sorted(notes)),),
+                )
+            if brief.get("audio_review_samples"):
+                finish_voice_reviews(conn, review_brief, curator_agent)
+            if notes:
+                note_voice_eps = [
+                    ep["id"]
+                    for ep in (review_brief.get("episodes_packed") or [])
+                    if ep.get("primary_source") == "voice"
+                    and any(s.get("id") in notes for s in (ep.get("samples") or []))
+                ]
+                if note_voice_eps:
+                    finish_voice_episodes(
+                        conn,
+                        note_voice_eps,
+                        curator_agent,
+                        deferred=review_brief.get("audio_review_deferred") or {},
+                    )
 
     # Optional evidence-verified project_profiles & user_profile updates
     for pp in ([] if deferred else parsed.get("project_profiles") or []):
@@ -3552,8 +3772,12 @@ def run_daily_dream(
         or str(cfg.get("extraction_goal") or "").strip()[:500]
         or str(curator_skill.get("default_goal") or "").strip()
     )
-    today_str, _, _ = local_calendar_day_bounds_ms(target_date)
-    run_key = f"daily-{today_str}"
+    if trigger == "scheduled" and if_due and not force and target_date is None:
+        slot_date = _most_recent_scheduled_slot(cfg, datetime.datetime.now().astimezone()).strftime("%Y-%m-%d")
+        run_key = f"daily-{slot_date}"
+    else:
+        today_str, _, _ = local_calendar_day_bounds_ms(target_date)
+        run_key = f"daily-{today_str}"
 
     # 1. Pre-flight gates when running in scheduled `--if-due` mode
     if if_due and not force:
@@ -3568,12 +3792,19 @@ def run_daily_dream(
             latest = store.get_latest_dream_run()
             if latest and latest.get("status") in {"failed", "timeout", "auth_required", "rate_limited"}:
                 finished = int(latest.get("finished_at") or latest.get("started_at") or 0)
-                if finished > 0 and (now_ms() - finished) < cooldown_h * 3_600_000:
+                eff_cd_ms = _effective_failure_cooldown_ms(cfg, latest)
+                if eff_cd_ms > 0 and finished > 0 and (now_ms() - finished) < eff_cd_ms:
+                    wait_desc = (
+                        f"{STALE_INVENTORY_COOLDOWN_MINUTES} 分钟"
+                        if str(latest.get("error_code") or "").strip().lower() == "stale_inventory"
+                        and eff_cd_ms < cooldown_h * 3_600_000
+                        else f"{cooldown_h} 小时"
+                    )
                     return {
                         "ok": True,
                         "status": "skipped_cooldown",
                         "run_key": run_key,
-                        "message": f"上次失败处于 {cooldown_h} 小时冷却期内，暂不重试",
+                        "message": f"上次失败处于 {wait_desc}冷却期内，暂不重试",
                         "last_error": latest.get("error_message") or "",
                     }
 
@@ -3618,6 +3849,16 @@ def run_daily_dream(
     run_id: str | None = None
     cand_kind = selected_runner
     try:
+        if not dry_run and is_lock_file_active(
+            data_dir / VOICE_FAST_PATH_LOCK_FILENAME,
+            max_stale_seconds=600,
+        ):
+            return {
+                "ok": True,
+                "status": "skipped_voice_running",
+                "run_key": run_key,
+                "message": "语音快轨正在整理中，稍后自动重试",
+            }
         if not dry_run:
             # Only the exclusive daily/backfill lock holder can know that a
             # previous daily process died before recording a terminal state.
@@ -3641,6 +3882,11 @@ def run_daily_dream(
         )
         dream_st_now = store.get_dream_status(agent=not bool(cfg["allow_local_only"]))
         is_first_dream = int(dream_st_now.get("run_count") or 0) == 0 and latest_ok_run is None
+        scheduled_idle_minutes = (
+            DEFAULT_SCHEDULED_EPISODE_IDLE_MINUTES
+            if (trigger == "scheduled" and not force and target_date is None)
+            else 0
+        )
         brief = prepare_daily_dream_brief(
             store,
             target_date=target_date,
@@ -3651,6 +3897,7 @@ def run_daily_dream(
             run_key=run_key,
             expand_on_empty=(bool(force) or is_first_dream),
             dry_run=dry_run,
+            min_episode_idle_minutes=scheduled_idle_minutes,
         )
 
         if dry_run:
@@ -3663,6 +3910,16 @@ def run_daily_dream(
                 "candidate_runners": candidate_kinds,
                 "runner_ready": bool(candidate_kinds),
                 "brief": {k: v for k, v in brief.items() if k != "prompt_text"},
+                "lifecycle": lifecycle,
+            }
+
+        if not brief["has_work"] and not force and int(brief.get("active_idle_deferred_count") or 0) > 0:
+            return {
+                "ok": True,
+                "status": "skipped_active_sessions",
+                "run_key": run_key,
+                "active_idle_deferred_count": int(brief["active_idle_deferred_count"]),
+                "message": f"当前 {brief['active_idle_deferred_count']} 段待整理会话仍处于 {scheduled_idle_minutes} 分钟活跃窗口，稍后自动重试",
                 "lifecycle": lifecycle,
             }
 

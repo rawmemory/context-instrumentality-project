@@ -867,6 +867,18 @@ def main(argv: list[str] | None = None) -> int:
     dream_run.add_argument("--goal", default=None, help="Optional extraction goal guiding the Agent Planner for this run")
     dream_run.add_argument("--trigger", default="manual", choices=("manual", "scheduled", "mcp_agent"))
 
+    dream_vf = dream_sub.add_parser(
+        "voice-fast",
+        help="Run high-frequency voice-only curation fast-path for mobile timelines",
+    )
+    dream_vf.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
+    dream_vf.add_argument("--force", action="store_true", help="Bypass idle/wait/interval/backoff gates")
+    dream_vf.add_argument("--dry-run", action="store_true", help="Preview selected voice clips without invoking model")
+    dream_vf.add_argument("--max-clips", type=int, default=None, help="Max voice clips to review in this batch (1-64)")
+    dream_vf.add_argument("--lookback-hours", type=int, default=72, help="Lookback window in hours (default: 72)")
+    dream_vf.add_argument("--runner", default=None, help="Override runner: auto|claude|codex|gemini|agy|openai_compat|vertex_ai")
+    dream_vf.add_argument("--json", dest="as_json", action="store_true", help="Print structured JSON result")
+
     dream_bf = dream_sub.add_parser(
         "backfill",
         help="Run FrontierMemory v3 Chronological Map-Reduce AutoDream across full historical episodes",
@@ -1997,6 +2009,19 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                     target_date=args.date,
                     runner_override=args.runner,
                     goal=args.goal,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res.get("ok") else 1
+            if action == "voice-fast":
+                from .voice_fast_path import run_voice_fast_path
+
+                res = run_voice_fast_path(
+                    store,
+                    force=bool(args.force),
+                    dry_run=bool(args.dry_run),
+                    max_clips=args.max_clips,
+                    lookback_hours=args.lookback_hours,
+                    runner_override=args.runner,
                 )
                 print(json.dumps(res, ensure_ascii=False, indent=2))
                 return 0 if res.get("ok") else 1

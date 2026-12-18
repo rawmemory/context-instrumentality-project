@@ -54,6 +54,10 @@ class DreamConfigPatchIn(BaseModel):
     auto_triage_noise: bool | None = None
     auto_promote_procedural: bool | None = None
     allow_local_only: bool | None = None
+    voice_fast_path_enabled: bool | None = None
+    voice_fast_path_idle_minutes: int | None = Field(default=None, ge=1, le=120)
+    voice_fast_path_max_wait_minutes: int | None = Field(default=None, ge=5, le=240)
+    voice_fast_path_max_clips: int | None = Field(default=None, ge=1, le=64)
     openai_compat: DreamOpenAICompatIn | None = None
 
 

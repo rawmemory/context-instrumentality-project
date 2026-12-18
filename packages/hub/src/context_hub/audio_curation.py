@@ -23,19 +23,22 @@ def transcript_hash(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
 
-def _prior_moments(path: Path) -> dict[str, dict[str, Any]]:
+def _prior_doc(path: Path) -> tuple[dict[str, dict[str, Any]], str | None]:
     if local_file_stat(path):
         try:
             doc = json.loads(path.read_text("utf-8"))
-            return {
+            moments = {
                 m["evidence_id"]: m
                 for s in doc["scenes"]
                 for m in s["moments"]
                 if isinstance(m.get("evidence_id"), str) and m.get("transcript_hash")
             }
+            raw_closing = doc.get("nightly_closing")
+            closing = raw_closing if isinstance(raw_closing, str) and raw_closing.strip() else None
+            return moments, closing
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-    return {}
+    return {}, None
 
 
 def save_audio_moments(
@@ -83,7 +86,8 @@ def save_audio_moments(
         path = target / f"{date}.json"
         if path.is_symlink() or (path.exists() and not local_file_stat(path)):
             continue
-        moments = _prior_moments(path)
+        moments, prior_closing = _prior_doc(path)
+        prior_hashes = {eid: m.get("transcript_hash") for eid, m in moments.items()}
         accepted: set[str] = set()
         for scene in day["scenes"]:
             for anchor in scene["moments"]:
@@ -123,6 +127,12 @@ def save_audio_moments(
                 if closing_dates_match(text, (by_id[i] for i in ids)):
                     closing = text
                     break
+        edited_prior = any(
+            eid in prior_hashes and prior_hashes[eid] != moments[eid]["transcript_hash"]
+            for eid in accepted
+        )
+        if closing is None and prior_closing is not None and not edited_prior:
+            closing = prior_closing
         # Only a description overlay. All audio anchors, dates, IDs and grouping are
         # rebuilt from the current eligible L0 events at export time.
         atomic_write_json(
