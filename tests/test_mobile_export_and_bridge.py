@@ -842,3 +842,64 @@ def test_receipt_io_failure_still_withdraws_stale_snapshot_and_outbox(tmp_path, 
         assert json.loads((blocked / "request.json").read_text())["status"] == "restricted"
     finally:
         store.close()
+
+
+def test_mobile_sync_retries_transient_409_and_honors_privacy_pause_and_non_409(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Transient 409 data_version collisions retry cleanly; privacy pause stops retry; non-409 fails closed."""
+    from context_hub import mobile_sync
+    from context_hub.store import HubStoreError
+
+    hub = tmp_path / "hub"
+    out = tmp_path / "RawMemory"
+    store = HubStore(hub)
+    try:
+        _seed_store(store)
+        mobile_sync.configure_mobile_sync(store, out, max_days=30)
+        monkeypatch.setattr(mobile_sync.time, "sleep", lambda _: None)
+
+        # 1. Two transient 409 conflicts followed by a clean export -> succeeds
+        real_export = mobile_sync.export_mobile_snapshot
+        calls = {"n": 0}
+
+        def _flaky_409(s: HubStore, o: Path, *, max_days: int = 30) -> dict:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise HubStoreError("Raw Memory changed while preparing mobile snapshot. Retry sync.", 409)
+            return real_export(s, o, max_days=max_days)
+
+        monkeypatch.setattr(mobile_sync, "export_mobile_snapshot", _flaky_409)
+        res = mobile_sync.sync_if_enabled(store, force_export=True)
+        assert res is not None and res["ok"] is True
+        assert calls["n"] == 3
+        assert (out / "snapshot_manifest.json").is_file()
+
+        # 2. Privacy pause engaged during retry aborts immediately without re-exporting
+        calls["n"] = 0
+
+        def _409_then_pause(s: HubStore, o: Path, *, max_days: int = 30) -> dict:
+            calls["n"] += 1
+            (hub / "privacy_pause.json").write_text(json.dumps({"paused": True}), encoding="utf-8")
+            raise HubStoreError("Raw Memory changed while preparing mobile snapshot. Retry sync.", 409)
+
+        monkeypatch.setattr(mobile_sync, "export_mobile_snapshot", _409_then_pause)
+        res_paused = mobile_sync.sync_if_enabled(store, force_export=True)
+        assert res_paused == {"ok": True, "skipped": "settings_changed"}
+        assert calls["n"] == 1
+        (hub / "privacy_pause.json").unlink()
+
+        # 3. Non-409 HubStoreError fails closed on first attempt without retrying
+        calls["n"] = 0
+
+        def _err_400(s: HubStore, o: Path, *, max_days: int = 30) -> dict:
+            calls["n"] += 1
+            raise HubStoreError("invalid export directory", 400)
+
+        monkeypatch.setattr(mobile_sync, "export_mobile_snapshot", _err_400)
+        res_err = mobile_sync.sync_if_enabled(store, force_export=True)
+        assert res_err == {"ok": False, "error": "HubStoreError"}
+        assert calls["n"] == 1
+    finally:
+        store.close()
+

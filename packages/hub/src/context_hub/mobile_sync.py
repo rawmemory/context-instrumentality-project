@@ -7,6 +7,8 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +124,34 @@ def _settings(data: Path) -> dict[str, Any] | None:
     return doc
 
 
+def export_mobile_snapshot_with_retry(
+    store: HubStore,
+    out: Path,
+    *,
+    max_days: int = 30,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.25,
+    pre_attempt: Callable[[], bool] | None = None,
+) -> dict[str, Any] | None:
+    """Retry transient 409 optimistic-concurrency conflicts while preserving strict snapshot consistency.
+
+    Returns ``None`` if ``pre_attempt()`` reports settings changed or privacy paused before a retry.
+    Non-409 errors fail closed immediately without retrying.
+    """
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        if pre_attempt is not None and not pre_attempt():
+            return None
+        try:
+            return export_mobile_snapshot(store, out, max_days=max_days)
+        except HubStoreError as exc:
+            if exc.status != 409 or attempt + 1 >= attempts:
+                raise
+            if retry_delay_s > 0:
+                time.sleep(retry_delay_s)
+    return None
+
+
 def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str, Any] | None:
     """Service tasks every collector tick. Refresh snapshots on writes or at least every 5 min."""
     lock = DreamRunLock(store.data_dir, run_key="mobile", max_stale_seconds=900)
@@ -185,9 +215,15 @@ def sync_if_enabled(store: HubStore, *, force_export: bool = False) -> dict[str,
             force_export |= bool(response.get("withdrawn") or response.get("completed"))
         manifest = local_file_stat(out / "snapshot_manifest.json")
         if force_export or not manifest or now_ms() - int(manifest.st_mtime * 1000) >= 300_000:
-            if settings != _settings(store.data_dir) or is_capture_privacy_paused(store.data_dir):
+            snapshot = export_mobile_snapshot_with_retry(
+                store,
+                out,
+                max_days=settings["max_days"],
+                pre_attempt=lambda: settings == _settings(store.data_dir)
+                and not is_capture_privacy_paused(store.data_dir),
+            )
+            if snapshot is None:
                 return {"ok": True, "skipped": "settings_changed"}
-            snapshot = export_mobile_snapshot(store, out, max_days=settings["max_days"])
             previously_ok = report["ok"]
             report.update(snapshot)
             report["ok"] = previously_ok and snapshot["ok"]

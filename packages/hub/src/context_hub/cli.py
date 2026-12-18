@@ -2099,12 +2099,11 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
     elif args.command == "export-mobile":
         from .mobile_export import (
             discover_default_mobile_export_dir,
-            export_mobile_snapshot,
             process_mobile_feedback_queues,
         )
 
         try:
-            from .mobile_sync import configure_mobile_sync
+            from .mobile_sync import configure_mobile_sync, export_mobile_snapshot_with_retry
             if args.disable_sync:
                 configure_mobile_sync(store, None)
                 print(json.dumps({"ok":True, "sync_enabled":False}))
@@ -2125,7 +2124,8 @@ def _dispatch_cli_args(args: argparse.Namespace) -> int:
                 if not queue_report["ok"]:
                     print(json.dumps(queue_report))
                     return 1
-            res = export_mobile_snapshot(store, out_dir, max_days=args.max_days)
+            res = export_mobile_snapshot_with_retry(store, out_dir, max_days=args.max_days)
+            assert res is not None
             if args.enable_sync:
                 configure_mobile_sync(store, out_dir, bridge=bdir, max_days=args.max_days, agent=args.agent)
                 res.update(sync_enabled=True, agent=args.agent)
