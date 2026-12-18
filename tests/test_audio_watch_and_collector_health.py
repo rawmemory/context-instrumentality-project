@@ -463,27 +463,39 @@ def test_stale_deleted_tmpdir_self_heals_for_browser_asr_and_launchctl(
     assert rows == ["https://example.com"]
 
     # 2. Audio PCM decode temp path must self-heal even if TMPDIR vanishes again mid-process
+    # (decode_audio_to_pcm16k requires optional [audio] extra numpy; verify core self-heal unconditionally
+    # and full PCM decode when numpy is installed).
+    import importlib.util
+
+    from context_hub.atomic_io import ensure_valid_tempdir
+
     ghost_dir2 = tmp_path / "vanished-session-tmp-2"
     monkeypatch.setenv("TMPDIR", str(ghost_dir2))
     monkeypatch.setattr(tempfile, "tempdir", str(ghost_dir2))
-    fake_m4a = tmp_path / "clip.m4a"
-    fake_m4a.write_bytes(b"not-a-real-m4a")
+    healed = ensure_valid_tempdir()
+    assert Path(healed).is_dir() and str(healed) != str(ghost_dir2)
 
-    def _fake_decode(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
-        import wave
+    if importlib.util.find_spec("numpy") is not None:
+        monkeypatch.setenv("TMPDIR", str(ghost_dir2))
+        monkeypatch.setattr(tempfile, "tempdir", str(ghost_dir2))
+        fake_m4a = tmp_path / "clip.m4a"
+        fake_m4a.write_bytes(b"not-a-real-m4a")
 
-        out_wav = Path(cmd[-1])
-        with wave.open(str(out_wav), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(16000)
-            wf.writeframes(b"\x00\x00" * 160)
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        def _fake_decode(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            import wave
 
-    monkeypatch.setattr(asr_mod.shutil, "which", lambda name: "/usr/bin/afconvert" if name == "afconvert" else None)
-    monkeypatch.setattr(asr_mod.subprocess, "run", _fake_decode)
-    samples, sr = asr_mod.decode_audio_to_pcm16k(fake_m4a)
-    assert sr == 16000 and len(samples) == 160
+            out_wav = Path(cmd[-1])
+            with wave.open(str(out_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 160)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(asr_mod.shutil, "which", lambda name: "/usr/bin/afconvert" if name == "afconvert" else None)
+        monkeypatch.setattr(asr_mod.subprocess, "run", _fake_decode)
+        samples, sr = asr_mod.decode_audio_to_pcm16k(fake_m4a)
+        assert sr == 16000 and len(samples) == 160
 
     # 3. launchctl invocation must strip ephemeral TMPDIR/TEMP/TMP so LaunchAgents never inherit dead session paths
     captured_env: dict[str, str] = {}
