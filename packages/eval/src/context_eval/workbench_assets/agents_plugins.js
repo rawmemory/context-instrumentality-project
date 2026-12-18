@@ -2834,7 +2834,22 @@ async function togglePluginDaemon(pluginId, start) {
   }
 }
 
-function _pluginRunStatusLabel(status, ok = true) {
+function _isPureICloudWaitHint(hint) {
+  const txt = Array.isArray(hint) ? hint.join(" ") : String(hint || "");
+  const low = txt.toLowerCase();
+  if (!low) return false;
+  const isWait = low.includes("icloud_wait_state=")
+    || low.includes("waiting for icloud")
+    || low.includes("icloud_pending_download=")
+    || low.includes("icloud_audio_waiting=")
+    || txt.includes("待下载");
+  if (!isWait) return false;
+  if (/\bskipped_errors\s*=\s*[1-9]\d*/i.test(low)) return false;
+  if (/(icloud_unverified|audio_unverified|traceback|exception:|failed)/i.test(low)) return false;
+  return true;
+}
+
+function _pluginRunStatusLabel(status, ok = true, hint = "") {
   const s = String(status || "").trim().toLowerCase();
   if (!s || s === "ok" || s === "success") return ok === false ? "同步异常" : "正常";
   if (s === "auth_required") return "需登录授权";
@@ -2842,7 +2857,15 @@ function _pluginRunStatusLabel(status, ok = true) {
   if (s === "permission_denied") return "缺少系统权限";
   if (s === "timeout") return "同步超时";
   if (s === "busy") return "同步进行中";
-  if (s === "degraded") return "部分异常";
+  if (s === "waiting_download" || s === "icloud_waiting" || s === "pending_download") return "待下载";
+  if (s === "syncing" || s === "downloading") return "同步中";
+  if (s === "degraded") {
+    if (_isPureICloudWaitHint(hint)) {
+      const txt = Array.isArray(hint) ? hint.join(" ") : String(hint || "");
+      return /icloud_wait_state=syncing|icloud_downloads_requested=[1-9]/i.test(txt) ? "同步中" : "待下载";
+    }
+    return "部分异常";
+  }
   return "同步异常";
 }
 
@@ -2850,10 +2873,10 @@ function _renderPluginLastRunHtml(lastRun, compact, sourceNamespace) {
   if (!lastRun || typeof lastRun !== "object") return "";
   const ok = lastRun.ok !== false;
   const ts = lastRun.at_ms ? fmtTimeShort(lastRun.at_ms) : "";
-  const statusLbl = _pluginRunStatusLabel(lastRun.status, ok);
   const notes = Array.isArray(lastRun.notes)
     ? lastRun.notes.map(x => String(x || "").trim()).filter(Boolean)
     : [];
+  const statusLbl = _pluginRunStatusLabel(lastRun.status, ok, notes);
   const note = notes[0] || "";
   const created = Number(lastRun.created || 0);
   const nsAttr = sourceNamespace ? ` data-source="${esc(sourceNamespace)}"` : "";
@@ -2895,7 +2918,7 @@ async function runPluginAction(pluginId, actionId, label) {
       const detailStr = typeof data.detail === "string" ? data.detail : "";
       const detailTxt = notes[0] || String(detailStr || data.stderr || "").trim();
       const statusLbl = data.status
-        ? _pluginRunStatusLabel(data.status, false)
+        ? _pluginRunStatusLabel(data.status, false, detailTxt)
         : (detailTxt ? "" : "同步异常");
       const reason = statusLbl && detailTxt
         ? `${statusLbl}：${detailTxt.slice(0, 120)}`

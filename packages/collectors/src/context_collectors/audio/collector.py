@@ -54,8 +54,11 @@ from .icloud import (
     INBOX_AUDIO_SUFFIXES,
     AudioCheck,
     check_audio_file,
+    default_audio_icloud_config_path,
+    evict_ingested_icloud_audio,
     has_pending_sibling_audio,
     is_macos_icloud_path,
+    load_audio_icloud_config,
     pending_download_groups,
     receipt_fields,
     recording_inventory,
@@ -523,6 +526,7 @@ class AudioCollector:
     DEFAULT_MAX_TRANSCRIBE_PER_SYNC = 10
     DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS = 7
     DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC = 12
+    DEFAULT_ICLOUD_KEEP_LOCAL_DAYS = 3
 
     def __init__(
         self,
@@ -536,7 +540,14 @@ class AudioCollector:
         auto_download_icloud: bool | None = None,
         icloud_auto_download_days: int | None = None,
         max_icloud_downloads_per_sync: int | None = None,
+        max_icloud_download_bytes_per_sync: int | None = None,
+        auto_evict_after_ingest: bool | None = None,
+        keep_local_days: int | None = None,
+        icloud_metadata_first: bool = False,
+        data_dir: Path | None = None,
+        config_path: Path | None = None,
         download_requester: Callable[[list[Path], Path], int] | None = None,
+        evict_requester: Callable[[list[Path], Path], int] | None = None,
     ):
         self.paths = paths or discover_audio_paths()
         self._transcriber = transcriber
@@ -544,20 +555,31 @@ class AudioCollector:
         self.upgrade_apple_transcripts = upgrade_apple_transcripts
         self.max_segments_per_sync = max(1, max_segments_per_sync)
         self.max_transcribe_per_sync = self._resolve_max_transcribe(max_transcribe_per_sync)
-        self.auto_download_icloud = self._resolve_auto_download_icloud(auto_download_icloud)
-        self.icloud_auto_download_days = self._resolve_icloud_auto_download_days(
-            icloud_auto_download_days
+        self._data_dir = Path(data_dir).expanduser() if data_dir is not None else None
+        self._explicit_config_path = (
+            Path(config_path).expanduser() if config_path is not None else None
         )
-        self.max_icloud_downloads_per_sync = self._resolve_max_icloud_downloads(
-            max_icloud_downloads_per_sync
-        )
+        self._explicit_auto_download_icloud = auto_download_icloud
+        self._explicit_icloud_auto_download_days = icloud_auto_download_days
+        self._explicit_max_icloud_downloads = max_icloud_downloads_per_sync
+        self._explicit_max_icloud_download_bytes = max_icloud_download_bytes_per_sync
+        self._explicit_auto_evict = auto_evict_after_ingest
+        self._explicit_keep_local_days = keep_local_days
+        self.icloud_metadata_first = bool(icloud_metadata_first)
         self._download_requester = download_requester
+        self._evict_requester = evict_requester
 
-    @classmethod
-    def _resolve_auto_download_icloud(cls, explicit: bool | None) -> bool | None:
-        if explicit is not None:
-            return bool(explicit)
-        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD")
+        init_policy = self._effective_icloud_policy()
+        self.auto_download_icloud: bool | None = init_policy["auto_download_override"]
+        self.icloud_auto_download_days: int | None = init_policy["recent_window_days"]
+        self.max_icloud_downloads_per_sync: int = init_policy["max_downloads_per_sync"]
+        self.max_icloud_download_bytes_per_sync: int = init_policy["max_download_bytes_per_sync"]
+        self.auto_evict_after_ingest: bool = init_policy["auto_evict_after_ingest"]
+        self.keep_local_days: int = init_policy["keep_local_days"]
+
+    @staticmethod
+    def _parse_bool_env(name: str) -> bool | None:
+        raw = os.environ.get(name)
         if raw is not None and raw.strip():
             low = raw.strip().lower()
             if low in {"1", "true", "yes", "on"}:
@@ -567,7 +589,18 @@ class AudioCollector:
         return None
 
     @classmethod
-    def _resolve_icloud_auto_download_days(cls, explicit: int | None) -> int | None:
+    def _resolve_auto_download_icloud(cls, explicit: bool | None) -> bool | None:
+        if explicit is not None:
+            return bool(explicit)
+        return cls._parse_bool_env("CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD")
+
+    @classmethod
+    def _resolve_icloud_auto_download_days(
+        cls,
+        explicit: int | None,
+        *,
+        default_days: int = DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS,
+    ) -> int | None:
         if explicit is not None:
             return None if explicit < 0 else int(explicit)
         raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS")
@@ -580,10 +613,15 @@ class AudioCollector:
                 return None if val < 0 else val
             except ValueError:
                 pass
-        return cls.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
+        return default_days
 
     @classmethod
-    def _resolve_max_icloud_downloads(cls, explicit: int | None) -> int:
+    def _resolve_max_icloud_downloads(
+        cls,
+        explicit: int | None,
+        *,
+        default_max: int = DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC,
+    ) -> int:
         if explicit is not None:
             return max(0, int(explicit))
         raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOADS_PER_SYNC")
@@ -592,33 +630,254 @@ class AudioCollector:
                 return max(0, int(raw.strip()))
             except ValueError:
                 pass
-        return cls.DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC
+        return default_max
 
-    def _should_auto_download_icloud(self, recordings_dir: Path) -> bool:
-        if self.max_icloud_downloads_per_sync <= 0 or self.icloud_auto_download_days == 0:
+    @classmethod
+    def _resolve_max_icloud_download_bytes(
+        cls,
+        explicit: int | None,
+        *,
+        default_bytes: int = 0,
+    ) -> int:
+        if explicit is not None:
+            return max(0, int(explicit))
+        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOAD_BYTES_PER_SYNC")
+        if raw is not None and raw.strip():
+            try:
+                return max(0, int(raw.strip()))
+            except ValueError:
+                pass
+        return max(0, int(default_bytes))
+
+    @classmethod
+    def _resolve_auto_evict(cls, explicit: bool | None, *, default_evict: bool = False) -> bool:
+        if explicit is not None:
+            return bool(explicit)
+        env_val = cls._parse_bool_env("CONTEXT_AUDIO_ICLOUD_AUTO_EVICT")
+        if env_val is not None:
+            return env_val
+        return bool(default_evict)
+
+    @classmethod
+    def _resolve_keep_local_days(
+        cls,
+        explicit: int | None,
+        *,
+        default_days: int = DEFAULT_ICLOUD_KEEP_LOCAL_DAYS,
+    ) -> int:
+        if explicit is not None:
+            return max(0, int(explicit))
+        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_KEEP_LOCAL_DAYS")
+        if raw is not None and raw.strip():
+            try:
+                return max(0, int(raw.strip()))
+            except ValueError:
+                pass
+        return max(0, int(default_days))
+
+    def _resolve_config_path(
+        self,
+        sink: HubSink | None = None,
+        checkpoints: CheckpointBackend | None = None,
+    ) -> Path | None:
+        if self._explicit_config_path is not None:
+            return self._explicit_config_path
+        if self._data_dir is not None:
+            return default_audio_icloud_config_path(self._data_dir)
+        if sink is not None:
+            store_dir = getattr(getattr(sink, "store", None), "data_dir", None)
+            if store_dir is not None:
+                cand = default_audio_icloud_config_path(Path(store_dir))
+                if cand.is_file():
+                    return cand
+        if checkpoints is not None:
+            db_p = getattr(checkpoints, "db_path", None)
+            if db_p is not None:
+                cand = default_audio_icloud_config_path(Path(db_p).parent)
+                if cand.is_file():
+                    return cand
+        return None
+
+    def _effective_icloud_policy(
+        self,
+        sink: HubSink | None = None,
+        checkpoints: CheckpointBackend | None = None,
+    ) -> dict[str, Any]:
+        cfg = load_audio_icloud_config(self._resolve_config_path(sink, checkpoints))
+        auto_dl_override = self._resolve_auto_download_icloud(self._explicit_auto_download_icloud)
+        if auto_dl_override is None and not cfg["auto_download_recent"]:
+            auto_dl_override = False
+        recent_days = self._resolve_icloud_auto_download_days(
+            self._explicit_icloud_auto_download_days,
+            default_days=int(cfg["recent_window_days"]),
+        )
+        max_dl = self._resolve_max_icloud_downloads(
+            self._explicit_max_icloud_downloads,
+            default_max=int(cfg["max_downloads_per_sync"]),
+        )
+        max_bytes = self._resolve_max_icloud_download_bytes(
+            self._explicit_max_icloud_download_bytes,
+            default_bytes=int(cfg["max_download_bytes_per_sync"]),
+        )
+        auto_evict = self._resolve_auto_evict(
+            self._explicit_auto_evict,
+            default_evict=bool(cfg["auto_evict_after_ingest"]),
+        )
+        keep_days = self._resolve_keep_local_days(
+            self._explicit_keep_local_days,
+            default_days=int(cfg["keep_local_days"]),
+        )
+        return {
+            "auto_download_recent": bool(
+                auto_dl_override if auto_dl_override is not None else cfg["auto_download_recent"]
+            ),
+            "auto_download_override": auto_dl_override,
+            "recent_window_days": recent_days,
+            "max_downloads_per_sync": max_dl,
+            "max_download_bytes_per_sync": max_bytes,
+            "auto_evict_after_ingest": auto_evict,
+            "keep_local_days": keep_days,
+        }
+
+    def _should_auto_download_icloud(
+        self,
+        recordings_dir: Path,
+        policy: dict[str, Any] | None = None,
+    ) -> bool:
+        pol = policy or {
+            "auto_download_override": self.auto_download_icloud,
+            "recent_window_days": self.icloud_auto_download_days,
+            "max_downloads_per_sync": self.max_icloud_downloads_per_sync,
+        }
+        if int(pol["max_downloads_per_sync"]) <= 0 or pol["recent_window_days"] == 0:
             return False
-        if self.auto_download_icloud is not None:
-            return self.auto_download_icloud
+        if pol["auto_download_override"] is not None:
+            return bool(pol["auto_download_override"])
         return is_macos_icloud_path(recordings_dir)
+
+    def _should_evict_icloud_audio(
+        self,
+        recordings_dir: Path,
+        policy: dict[str, Any] | None = None,
+    ) -> bool:
+        pol = policy or {"auto_evict_after_ingest": self.auto_evict_after_ingest}
+        if not bool(pol.get("auto_evict_after_ingest", False)):
+            return False
+        if self._evict_requester is not None:
+            return True
+        return is_macos_icloud_path(recordings_dir)
+
+    @staticmethod
+    def _is_segment_terminal_checkpoint(cp: dict[str, Any] | None) -> bool:
+        cursor = (cp or {}).get("cursor") or {}
+        return bool(
+            cursor.get("has_transcript") in (True, False)
+            or cursor.get("skipped") == "silence_vad"
+            or cursor.get("dedup_superseded_by")
+        )
+
+    @staticmethod
+    def _is_day_eligible_for_evict(
+        day_name: str,
+        keep_local_days: int,
+        *,
+        today: datetime.date | None = None,
+    ) -> bool:
+        try:
+            day_date = datetime.date.fromisoformat(day_name)
+        except ValueError:
+            return False
+        if keep_local_days <= 0:
+            return True
+        ref_day = today or datetime.date.today()
+        cutoff = ref_day - datetime.timedelta(days=keep_local_days)
+        return day_date < cutoff
+
+    def _evict_ingested_audio(
+        self,
+        recordings_dir: Path,
+        evict_items: list[tuple[str, Path, os.stat_result, dict[str, Any], Path]],
+        checkpoints: CheckpointBackend,
+        stats: dict[str, int],
+    ) -> int:
+        """Evict local copies of verified-ingested iCloud audio strictly AFTER L0 & checkpoint persistence."""
+        if not evict_items:
+            return 0
+        audio_paths = [item[4] for item in evict_items]
+        evictor = self._evict_requester or evict_ingested_icloud_audio
+        evicted = evictor(audio_paths, recordings_dir)
+        if evicted <= 0:
+            return 0
+        stats["icloud_audio_evicted"] = stats.get("icloud_audio_evicted", 0) + evicted
+        all_custom_evicted = self._evict_requester is not None and evicted >= len(evict_items)
+        for source_key, meta_path, st, cursor, audio_file in evict_items:
+            if all_custom_evicted or local_file_stat(audio_file) is None:
+                updated_assets = sibling_assets(meta_path)
+                if all_custom_evicted:
+                    updated_assets.pop(audio_file.suffix.lower(), None)
+                checkpoints.put(
+                    self.name,
+                    source_key,
+                    inode=st.st_ino,
+                    file_size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    cursor={
+                        **cursor,
+                        "assets": updated_assets,
+                        "evicted_after_ingest": True,
+                    },
+                )
+        return evicted
 
     def _request_pending_icloud_downloads(
         self,
         recordings_dir: Path,
         known: dict[str, dict[str, Any]] | None,
         checkpoints: CheckpointBackend,
-        stats: dict[str, int],
-    ) -> None:
-        """Schedule bounded newest-first async iCloud downloads for uncompleted recent segments."""
+        stats: dict[str, int] | None,
+        *,
+        max_day_age_days: int | None = None,
+        min_day_age_days: int | None = None,
+        max_segments: int | None = None,
+        max_bytes: int | None = None,
+        metadata_first: bool | None = None,
+        stop_check: Callable[[], bool] | None = None,
+        use_configured_window: bool = True,
+    ) -> tuple[int, int]:
+        """Schedule bounded newest-first async iCloud downloads for uncompleted segments.
+
+        Returns `(files_requested, segments_queued)`.
+        """
+        eff_max_days = self.icloud_auto_download_days if use_configured_window else max_day_age_days
+        eff_cap = (
+            max(0, int(max_segments))
+            if max_segments is not None
+            else self.max_icloud_downloads_per_sync
+        )
+        eff_max_bytes = (
+            max(0, int(max_bytes))
+            if max_bytes is not None
+            else self.max_icloud_download_bytes_per_sync
+        )
+        eff_meta_first = (
+            bool(metadata_first) if metadata_first is not None else self.icloud_metadata_first
+        )
+        if eff_cap <= 0:
+            return 0, 0
         groups = pending_download_groups(
             recordings_dir,
-            max_day_age_days=self.icloud_auto_download_days,
+            max_day_age_days=eff_max_days,
+            min_day_age_days=min_day_age_days,
         )
         if not groups:
-            return
+            return 0, 0
         batch: list[Path] = []
         segments_queued = 0
+        queued_bytes = 0
         for canonical_meta, placeholders in groups:
-            if segments_queued >= self.max_icloud_downloads_per_sync:
+            if stop_check is not None and stop_check():
+                break
+            if segments_queued >= eff_cap:
                 break
             rel_meta = canonical_meta.relative_to(recordings_dir).as_posix()
             source_key = f"icloud:{recordings_dir}/{rel_meta}"
@@ -627,17 +886,14 @@ class AudioCollector:
                 if known is not None
                 else checkpoints.get(self.name, source_key)
             )
-            cursor = (cp or {}).get("cursor") or {}
-            if (
-                cursor.get("has_transcript") in (True, False)
-                or cursor.get("skipped") == "silence_vad"
-                or cursor.get("dedup_superseded_by")
-            ):
+            if self._is_segment_terminal_checkpoint(cp):
                 continue
 
             # If sidecar is already local, skip fetching sibling audio for pure-silence or
             # already-transcribed segments when ASR upgrade is disabled.
-            if local_file_stat(canonical_meta) is not None:
+            doc_byte_count = 0
+            meta_is_local = local_file_stat(canonical_meta) is not None
+            if meta_is_local:
                 txt_path = canonical_meta.with_suffix(".txt")
                 txt_st = local_file_stat(txt_path)
                 if not self.upgrade_apple_transcripts and txt_st is not None and txt_st.st_size > 0:
@@ -651,6 +907,9 @@ class AudioCollector:
                 except (OSError, ValueError):
                     doc = None
                 if isinstance(doc, dict):
+                    raw_bc = doc.get("byteCount")
+                    if type(raw_bc) is int and raw_bc > 0:
+                        doc_byte_count = raw_bc
                     has_inline_text = bool(str(doc.get("transcript") or "").strip())
                     if has_inline_text and not self.upgrade_apple_transcripts:
                         continue
@@ -677,17 +936,95 @@ class AudioCollector:
                     ):
                         continue
 
-            batch.extend(placeholders)
+            selected = list(placeholders)
+            if not meta_is_local and eff_meta_first:
+                # Two-phase bandwidth-saving mode: fetch ~1 KB metadata sidecar first;
+                # defer .m4a until sidecar confirms the segment needs offline ASR.
+                meta_only = [
+                    p
+                    for p in placeholders
+                    if p.name.removesuffix(".icloud").lower().endswith(".json")
+                ]
+                if meta_only:
+                    selected = meta_only
+
+            if eff_max_bytes > 0:
+                budgeted: list[Path] = []
+                for p in selected:
+                    is_json = p.name.removesuffix(".icloud").lower().endswith(".json")
+                    if is_json:
+                        budgeted.append(p)
+                        continue
+                    est_bytes = doc_byte_count
+                    if est_bytes <= 0:
+                        try:
+                            est_bytes = max(0, int(p.stat(follow_symlinks=False).st_size))
+                        except OSError:
+                            est_bytes = 0
+                    if est_bytes > 0 and (queued_bytes + est_bytes) > eff_max_bytes:
+                        continue
+                    queued_bytes += est_bytes
+                    budgeted.append(p)
+                selected = budgeted
+                if not selected:
+                    continue
+
+            batch.extend(selected)
             segments_queued += 1
 
         if not batch:
-            return
+            return 0, 0
         requester = self._download_requester or request_icloud_downloads
         requested = requester(batch, recordings_dir)
-        if requested > 0:
+        if requested > 0 and stats is not None:
             stats["icloud_downloads_requested"] = (
                 stats.get("icloud_downloads_requested", 0) + requested
             )
+        return requested, segments_queued
+
+    def request_icloud_download_batch(
+        self,
+        checkpoints: CheckpointBackend,
+        *,
+        mode: str = "historical",
+        batch_size: int = 12,
+        recent_window_days: int | None = None,
+        metadata_first: bool = True,
+        stop_check: Callable[[], bool] | None = None,
+    ) -> dict[str, int]:
+        """Explicit user-controlled download trigger for recent window or historical backlog."""
+        policy = self._effective_icloud_policy(checkpoints=checkpoints)
+        win_days = (
+            max(1, int(recent_window_days))
+            if recent_window_days is not None
+            else max(1, int(policy["recent_window_days"] or self.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS))
+        )
+        remaining_quota = max(1, int(batch_size))
+        total_files = 0
+        total_segments = 0
+        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+        for ic_dir in self.paths.icloud_recordings_dirs:
+            if stop_check is not None and stop_check():
+                break
+            if remaining_quota <= 0 or not ic_dir.is_dir() or ic_dir.is_symlink():
+                continue
+            files_req, segs_req = self._request_pending_icloud_downloads(
+                ic_dir,
+                known,
+                checkpoints,
+                None,
+                max_day_age_days=win_days if mode == "recent" else None,
+                min_day_age_days=win_days if mode == "historical" else None,
+                max_segments=remaining_quota,
+                max_bytes=int(policy["max_download_bytes_per_sync"]),
+                metadata_first=metadata_first,
+                stop_check=stop_check,
+                use_configured_window=False,
+            )
+            total_files += files_req
+            total_segments += segs_req
+            remaining_quota = max(0, remaining_quota - segs_req)
+        return {"files_requested": total_files, "segments_requested": total_segments}
 
     @classmethod
     def _resolve_max_transcribe(cls, explicit: int | None) -> int | None:
@@ -741,9 +1078,13 @@ class AudioCollector:
             [p for p in inbox.glob("*.json") if p.is_file()] if inbox and inbox.is_dir() else []
         )
         icloud_info = []
+        policy = self._effective_icloud_policy()
+        win_days = int(
+            policy["recent_window_days"] or self.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
+        )
         for ic_dir in self.paths.icloud_recordings_dirs:
             if ic_dir.is_dir():
-                _, inventory = recording_inventory(ic_dir)
+                _, inventory = recording_inventory(ic_dir, recent_window_days=win_days)
                 icloud_info.append({"path": str(ic_dir), "available": True, **inventory})
         return {
             "collector": self.name,
@@ -754,6 +1095,9 @@ class AudioCollector:
                 "pending_sidecars": len(inbox_files),
             },
             "icloud_recordings": icloud_info,
+            "icloud_policy": {
+                k: v for k, v in policy.items() if k != "auto_download_override"
+            },
             "asr": sensevoice_model_status(self.paths.models_dir),
         }
 
@@ -1234,6 +1578,8 @@ class AudioCollector:
         report: SyncReport,
         transcriber: AudioTranscriber | None,
         stats: dict[str, int],
+        *,
+        policy: dict[str, Any] | None = None,
     ) -> None:
         """Scan native iCloud Drive `Documents/Recordings/YYYY-MM-DD/` without forcing materialization.
 
@@ -1243,7 +1589,11 @@ class AudioCollector:
         if not recordings_dir.is_dir() or recordings_dir.is_symlink():
             return
 
-        sidecars, inventory = recording_inventory(recordings_dir)
+        eff_policy = policy or self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
+        win_days = int(
+            eff_policy["recent_window_days"] or self.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
+        )
+        sidecars, inventory = recording_inventory(recordings_dir, recent_window_days=win_days)
         pending = inventory["metadata_pending_download"]
         report.sources_scanned += pending
         stats["icloud_pending_download"] = stats.get("icloud_pending_download", 0) + pending
@@ -1251,16 +1601,60 @@ class AudioCollector:
         stats["icloud_audio_pending"] = (
             stats.get("icloud_audio_pending", 0) + inventory["audio_pending_download"]
         )
+        stats["icloud_recent_pending"] = (
+            stats.get("icloud_recent_pending", 0) + inventory.get("recent_pending_download", 0)
+        )
+        stats["icloud_historical_pending"] = (
+            stats.get("icloud_historical_pending", 0)
+            + inventory.get("historical_pending_download", 0)
+        )
         report.skipped_errors += inventory.get("unreadable", 0)
         known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+
+        if inventory.get("recent_metadata_pending_download", 0) > 0:
+            recent_groups = pending_download_groups(recordings_dir, max_day_age_days=win_days)
+            uncp_recent_meta = 0
+            for canonical_meta, placeholders in recent_groups:
+                has_meta_stub = any(
+                    p.name.removesuffix(".icloud").lower().endswith(".json") for p in placeholders
+                )
+                if not has_meta_stub:
+                    continue
+                rel_meta = canonical_meta.relative_to(recordings_dir).as_posix()
+                source_key = f"icloud:{recordings_dir}/{rel_meta}"
+                cp_item = (
+                    known.get(source_key)
+                    if known is not None
+                    else checkpoints.get(self.name, source_key)
+                )
+                if not self._is_segment_terminal_checkpoint(cp_item):
+                    uncp_recent_meta += 1
+            if uncp_recent_meta > 0:
+                stats["icloud_recent_meta_waiting"] = (
+                    stats.get("icloud_recent_meta_waiting", 0) + uncp_recent_meta
+                )
+
         if (
-            self._should_auto_download_icloud(recordings_dir)
+            self._should_auto_download_icloud(recordings_dir, eff_policy)
             and (pending > 0 or inventory["audio_pending_download"] > 0)
         ):
-            self._request_pending_icloud_downloads(recordings_dir, known, checkpoints, stats)
+            self._request_pending_icloud_downloads(
+                recordings_dir,
+                known,
+                checkpoints,
+                stats,
+                max_day_age_days=eff_policy["recent_window_days"],
+                max_segments=eff_policy["max_downloads_per_sync"],
+                max_bytes=eff_policy["max_download_bytes_per_sync"],
+                use_configured_window=False,
+            )
         if not sidecars:
             return
         report.sources_scanned += len(sidecars)
+
+        auto_evict_enabled = self._should_evict_icloud_audio(recordings_dir, eff_policy)
+        keep_local_days = int(eff_policy.get("keep_local_days", self.DEFAULT_ICLOUD_KEEP_LOCAL_DAYS))
+        deferred_evict_items: list[tuple[str, Path, os.stat_result, dict[str, Any], Path]] = []
 
         dedup_cp_key = f"icloud-dedup:{recordings_dir}"
         dedup_cp = checkpoints.get(self.name, dedup_cp_key)
@@ -1327,6 +1721,20 @@ class AudioCollector:
                     except (ValueError, OSError, TypeError):
                         report.skipped_errors += 1
                     continue
+                if (
+                    auto_evict_enabled
+                    and cursor.get("has_transcript") is True
+                    and cursor.get("audio_verified") is True
+                    and not cursor.get("evicted_after_ingest")
+                    and self._is_day_eligible_for_evict(meta_path.parent.name, keep_local_days)
+                ):
+                    for ext in (".m4a", ".caf"):
+                        cand_audio = meta_path.with_suffix(ext)
+                        if not cand_audio.is_symlink() and local_file_stat(cand_audio) is not None:
+                            deferred_evict_items.append(
+                                (source_key, meta_path, st, dict(cursor), cand_audio)
+                            )
+                            break
                 report.sources_unchanged += 1
                 continue
 
@@ -1522,6 +1930,9 @@ class AudioCollector:
                         "event": ev,
                         "input": staged,
                         "source_key": source_key,
+                        "meta_path": meta_path,
+                        "audio_file": audio_file,
+                        "audio_verified": bool(check.verified),
                         "stat": st,
                         "assets": assets,
                         "engine": f"asr:{engine}" if ran_asr else engine,
@@ -1533,6 +1944,8 @@ class AudioCollector:
 
         candidates = [c for c in candidates if c.pop("input").ready(sink, report, stats)]
         if not candidates:
+            if auto_evict_enabled and deferred_evict_items:
+                self._evict_ingested_audio(recordings_dir, deferred_evict_items, checkpoints, stats)
             return
 
         winners, superseded, updated_windows = deduplicate_overlapping_device_segments(
@@ -1546,10 +1959,19 @@ class AudioCollector:
             for d in superseded
         ])
         winner_events = [w["event"] for w in winners]
+        l0_committed = False
         if winner_events:
             report.events_emitted += len(winner_events)
             res = sink.emit_batch(self.name, winner_events)
             report.add_receipt(res)
+            spooled = int(res.get("spooled", 0))
+            acked = (
+                int(res.get("created", 0))
+                + int(res.get("updated", 0))
+                + int(res.get("existing", 0))
+                + int(res.get("deleted_skipped", 0))
+            )
+            l0_committed = spooled == 0 and acked >= len(winner_events)
 
         # Record superseded overlap segments in checkpoints so they never re-trigger duplicates
         for dup in superseded:
@@ -1570,28 +1992,51 @@ class AudioCollector:
                 },
             )
 
+        winner_evict_items: list[tuple[str, Path, os.stat_result, dict[str, Any], Path]] = []
         for win in winners:
             st = win["stat"]
+            win_cursor = {
+                "assets": win["assets"],
+                "recording_id": win["recording_id"],
+                "source_device": win["source_device"],
+                "engine": win["engine"],
+                "has_transcript": True,
+                "audio_verified": bool(win.get("audio_verified")),
+            }
             checkpoints.put(
                 self.name,
                 win["source_key"],
                 inode=st.st_ino,
                 file_size=st.st_size,
                 mtime_ns=st.st_mtime_ns,
-                cursor={
-                    "assets": win["assets"],
-                    "recording_id": win["recording_id"],
-                    "source_device": win["source_device"],
-                    "engine": win["engine"],
-                    "has_transcript": True,
-                },
+                cursor=win_cursor,
             )
+            af = win.get("audio_file")
+            if (
+                auto_evict_enabled
+                and l0_committed
+                and win.get("audio_verified") is True
+                and isinstance(af, Path)
+                and af.suffix.lower() in {".m4a", ".caf"}
+                and self._is_day_eligible_for_evict(af.parent.name, keep_local_days)
+            ):
+                winner_evict_items.append((win["source_key"], win["meta_path"], st, win_cursor, af))
 
         checkpoints.put(
             self.name,
             dedup_cp_key,
             cursor={"recent_windows": updated_windows},
         )
+
+        # HARD RED LINE: Local space eviction runs ONLY after SHA-256/byteCount verification,
+        # durable L0 commit (zero spool), AND durable checkpoint persistence have all succeeded.
+        if auto_evict_enabled and (winner_evict_items or deferred_evict_items):
+            self._evict_ingested_audio(
+                recordings_dir,
+                [*winner_evict_items, *deferred_evict_items],
+                checkpoints,
+                stats,
+            )
 
     def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
         report = SyncReport(collector=self.name, source=self.source)
@@ -1617,11 +2062,18 @@ class AudioCollector:
                 self.paths.inbox_dir, sink, checkpoints, report, transcriber, stats
             )
 
+        icloud_policy = self._effective_icloud_policy(sink=sink, checkpoints=checkpoints)
         for icloud_dir in self.paths.icloud_recordings_dirs:
             if icloud_dir.is_dir() and not icloud_dir.is_symlink():
                 found_any = True
                 self._sync_icloud_recordings_dir(
-                    icloud_dir, sink, checkpoints, report, transcriber, stats
+                    icloud_dir,
+                    sink,
+                    checkpoints,
+                    report,
+                    transcriber,
+                    stats,
+                    policy=icloud_policy,
                 )
 
         if not found_any:
@@ -1645,6 +2097,7 @@ class AudioCollector:
                 "icloud_audio_pending",
                 "icloud_audio_waiting",
                 "icloud_downloads_requested",
+                "icloud_audio_evicted",
                 "icloud_unverified",
                 "audio_unverified",
             ):
@@ -1652,7 +2105,8 @@ class AudioCollector:
                     extras.append(f"{label}={stats[label]}")
             extra_str = (", " + ", ".join(extras)) if extras else ""
             waiting_meta = bool(
-                stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata")
+                (stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata"))
+                or (stats.get("icloud_recent_meta_waiting") and report.created == 0)
             )
             waiting_audio = bool(stats.get("icloud_audio_waiting") and report.created == 0)
             waiting = waiting_meta or waiting_audio
@@ -1668,7 +2122,17 @@ class AudioCollector:
                 f"{state} ({asr_label}): created={report.created}, "
                 f"existing={report.existing}, skipped_errors={report.skipped_errors}{extra_str}"
             )
-            if extras:
-                wm_parts = [p for p in (report.watermark, *extras) if p]
+            pure_icloud_wait = bool(waiting and report.skipped_errors == 0 and not report.errors)
+            wm_extras: list[str] = []
+            if pure_icloud_wait:
+                wait_state = (
+                    "syncing"
+                    if stats.get("icloud_downloads_requested", 0) > 0
+                    else "waiting_download"
+                )
+                wm_extras.append(f"icloud_wait_state={wait_state}")
+            wm_extras.extend(extras)
+            if wm_extras:
+                wm_parts = [p for p in (report.watermark, *wm_extras) if p]
                 report.watermark = " ".join(wm_parts)
         return report

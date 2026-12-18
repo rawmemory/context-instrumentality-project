@@ -211,13 +211,17 @@ function _channelReadinessInfo(ch) {
     const inbox = aDoc.inbox || {};
     const clouds = aDoc.icloud_recordings || [];
     const pendingMeta = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
+    const pendingAudio = clouds.reduce((n, c) => n + Number(c.audio_pending_download || 0), 0);
     const localMeta = clouds.reduce((n, c) => n + Number(c.metadata_local || 0), 0);
-    if (pendingMeta && !localMeta) {
+    if (pendingMeta > 0 || pendingAudio > 0) {
+      const hint = pendingMeta > 0
+        ? `iCloud 中有 ${fmtNum(pendingMeta)} 份录音清单待下载${pendingAudio > 0 ? `（${fmtNum(pendingAudio)} 段音频）` : ""}。近期录音将自动按需下载，也可在访达中对 Recordings 选择「保持下载」。`
+        : `iCloud 中有 ${fmtNum(pendingAudio)} 段录音音频待下载。近期录音将自动按需拉取，也可在访达中选择「保持下载」。`;
       return {
-        ready: false,
+        ready: Boolean(localMeta > 0),
         waiting: true,
-        statusLabel: "等待 iCloud 下载",
-        hint: `iCloud 中有 ${fmtNum(pendingMeta)} 份录音清单待下载。请在访达中下载需要的日期文件夹，完成后会自动重试。`,
+        statusLabel: "待下载",
+        hint,
       };
     }
     const asr = aDoc.asr || {};
@@ -5334,6 +5338,11 @@ function _whHumanizeAlert(sourceObj) {
   const raw = preferred || String(sourceObj.health_message || "").trim();
   const low = raw.toLowerCase();
 
+  const ic = (src === "voice" && sourceObj.voice_icloud && typeof sourceObj.voice_icloud === "object")
+    ? sourceObj.voice_icloud
+    : null;
+  const icPending = Number((ic && ic.pending_count) || 0);
+
   // Defense-in-depth client sanitization: never leak raw English collector/debug logs to the UI.
   if (
     low.includes("waiting for icloud")
@@ -5341,18 +5350,35 @@ function _whHumanizeAlert(sourceObj) {
     || low.includes("icloud_pending_download")
     || low.includes("icloud_audio_pending")
     || low.includes("icloud_audio_waiting")
+    || (src === "voice" && icPending > 0 && !preferred)
   ) {
     const mWait = raw.match(/\bicloud_audio_waiting\s*=\s*(\d+)/i);
     const mMeta = raw.match(/\bicloud_pending_download\s*=\s*(\d+)/i);
     const mAudio = raw.match(/\bicloud_audio_pending\s*=\s*(\d+)/i);
-    const cnt = Number((mWait && mWait[1]) || (mMeta && mMeta[1]) || (mAudio && mAudio[1]) || 0);
     const isAudioWait = low.includes("waiting for icloud audio") || Boolean(mWait);
     if (isAudioWait) {
+      const cnt = Number((mWait && mWait[1]) || icPending || (mMeta && mMeta[1]) || (mAudio && mAudio[1]) || 0);
       if (cnt > 0) {
         return `有 ${cnt.toLocaleString()} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步`;
       }
       return "有待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步";
     }
+    if (ic && icPending > 0 && !preferred) {
+      const recentCnt = Number(ic.recent_pending_download || 0);
+      const histCnt = Number(ic.historical_pending_download || 0);
+      const metaCnt = Number(ic.metadata_pending_download || 0);
+      if (recentCnt > 0 && histCnt > 0) {
+        return `有 ${icPending.toLocaleString()} 段待下载的 iCloud 录音（近期 ${recentCnt.toLocaleString()} 段自动同步中，另有 ${histCnt.toLocaleString()} 段历史云端录音），可在弹窗管理或在访达下载`;
+      }
+      if (histCnt > 0 && recentCnt === 0) {
+        return `另有 ${histCnt.toLocaleString()} 段历史 iCloud 录音仅保存在云端，可在弹窗分批回填或在访达下载`;
+      }
+      if (metaCnt > 0) {
+        return `有 ${icPending.toLocaleString()} 份待下载的 iCloud 录音清单，打开访达下载后自动同步`;
+      }
+      return `有 ${icPending.toLocaleString()} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步`;
+    }
+    const cnt = Number((mMeta && mMeta[1]) || (mAudio && mAudio[1]) || icPending || 0);
     if (cnt > 0) {
       return `有 ${cnt.toLocaleString()} 份待下载的 iCloud 录音清单，打开访达下载后自动同步`;
     }
@@ -5397,7 +5423,7 @@ function _whHumanizeAlert(sourceObj) {
   }
   const cjkCnt = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
   const asciiCnt = (raw.match(/[A-Za-z]/g) || []).length;
-  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|icloud_downloads_requested|icloud_unverified|audio_unverified)\s*=\s*\d+/i.test(raw)
+  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|icloud_downloads_requested|icloud_audio_evicted|icloud_wait_state|icloud_unverified|audio_unverified)\s*=\s*[A-Za-z0-9_]+/i.test(raw)
     || /\b(?:traceback|errno|error|failed)\b|exception:/i.test(raw);
   if (hasDebugNoise || (cjkCnt < 3 && asciiCnt >= 8)) {
     return "最近一次同步出现异常，点击查看配置与排查引导";
@@ -6216,6 +6242,21 @@ function _bindWarehouseConfigEvents() {
     } else if (act === "voice-import") {
       const inp = modal.querySelector("#whVoiceUploadInput");
       if (inp) inp.click();
+    } else if (act === "reveal-path") {
+      const target = btn.dataset.target || "audio_icloud";
+      if (typeof revealChannelPath === "function") await revealChannelPath(target);
+    } else if (act === "voice-toggle-auto-download") {
+      await _saveVoiceICloudPolicy({ auto_download_recent: btn.dataset.next === "1" });
+    } else if (act === "voice-toggle-auto-evict") {
+      await _saveVoiceICloudPolicy({ auto_evict_after_ingest: btn.dataset.next === "1" });
+    } else if (act === "voice-backfill-recent") {
+      await _controlVoiceICloudBackfill("start_recent");
+    } else if (act === "voice-backfill-historical") {
+      await _controlVoiceICloudBackfill("start_historical_batch");
+    } else if (act === "voice-backfill-pause") {
+      await _controlVoiceICloudBackfill("pause");
+    } else if (act === "voice-backfill-cancel") {
+      await _controlVoiceICloudBackfill("cancel");
     } else if (act === "open-perm") {
       const permKey = btn.dataset.perm || "calendar";
       closeWarehouseConfig();
@@ -6274,23 +6315,221 @@ function _bindWarehouseConfigEvents() {
   });
   modal.addEventListener("change", (ev) => {
     const t = ev.target;
-    if (t instanceof Element && t.id === "whVoiceUploadInput" && typeof uploadVoiceFile === "function") {
+    if (!(t instanceof Element)) return;
+    if (t.id === "whVoiceUploadInput" && typeof uploadVoiceFile === "function") {
       uploadVoiceFile(t).then(() => loadWarehouse(true));
+    } else if (t.dataset && t.dataset.whVoicePolicy === "recent_window_days") {
+      const days = Number(t.value);
+      if (Number.isFinite(days) && days >= 1 && days <= 30) {
+        _saveVoiceICloudPolicy({ recent_window_days: Math.round(days) });
+      }
+    } else if (t.dataset && t.dataset.whVoicePolicy === "keep_local_days") {
+      const days = Number(t.value);
+      if (Number.isFinite(days) && days >= 0 && days <= 365) {
+        _saveVoiceICloudPolicy({ keep_local_days: Math.round(days) });
+      }
     }
   });
 }
 
+let _whVoiceBackfillTimer = null;
+
+function _stopVoiceBackfillPoll() {
+  if (_whVoiceBackfillTimer) {
+    clearTimeout(_whVoiceBackfillTimer);
+    _whVoiceBackfillTimer = null;
+  }
+}
+
+function _scheduleVoiceBackfillPoll() {
+  _stopVoiceBackfillPoll();
+  if (STATE.warehouseConfigSource !== "voice") return;
+  const bf = STATE.voiceBackfill;
+  if (!bf || !bf.running) return;
+  _whVoiceBackfillTimer = setTimeout(async () => {
+    _whVoiceBackfillTimer = null;
+    if (STATE.warehouseConfigSource !== "voice") return;
+    try {
+      const r = await fetch("/api/channels/voice/icloud-backfill");
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data && typeof data === "object") {
+        STATE.voiceBackfill = data;
+        if (STATE.warehouseConfigSource === "voice") _renderWarehouseConfigModal();
+        if (data.running) {
+          _scheduleVoiceBackfillPoll();
+        } else {
+          await _refreshVoiceICloudModalData();
+          await loadWarehouse(true);
+        }
+      }
+    } catch (_err) {
+      // Ignore transient poll errors; next manual action or modal reopen will refresh.
+    }
+  }, 1800);
+}
+
+async function _refreshVoiceICloudModalData() {
+  try {
+    const r = await fetch("/api/channels/voice/icloud-policy");
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data || typeof data !== "object") return;
+    if (data.voice_icloud && typeof data.voice_icloud === "object") {
+      STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
+    } else if (data.policy && typeof data.policy === "object") {
+      STATE.voiceICloud = { ...(STATE.voiceICloud || {}), ...data.policy };
+    }
+    if (data.backfill && typeof data.backfill === "object") {
+      STATE.voiceBackfill = data.backfill;
+    }
+    if (STATE.warehouseConfigSource === "voice") {
+      _renderWarehouseConfigModal();
+      if (STATE.voiceBackfill && STATE.voiceBackfill.running) {
+        _scheduleVoiceBackfillPoll();
+      }
+    }
+  } catch (_err) {
+    // Fallback gracefully to embedded warehouse / doctor summary.
+  }
+}
+
+async function _saveVoiceICloudPolicy(patch) {
+  try {
+    const r = await fetch("/api/channels/voice/icloud-policy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(patch || {}),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showToast(`保存失败：${data.detail || `HTTP ${r.status}`}`);
+      return;
+    }
+    if (data.voice_icloud && typeof data.voice_icloud === "object") {
+      STATE.voiceICloud = { ...(data.policy || {}), ...data.voice_icloud };
+    } else if (data.policy && typeof data.policy === "object") {
+      STATE.voiceICloud = { ...(STATE.voiceICloud || {}), ...data.policy };
+    }
+    if (data.backfill && typeof data.backfill === "object") {
+      STATE.voiceBackfill = data.backfill;
+    }
+    showToast("已保存 iCloud 录音同步策略");
+    if (STATE.warehouseConfigSource === "voice") _renderWarehouseConfigModal();
+    await loadWarehouse(true);
+  } catch (err) {
+    showToast(`保存失败：${String((err && err.message) || err)}`);
+  }
+}
+
+async function _controlVoiceICloudBackfill(action, extra) {
+  try {
+    const r = await fetch("/api/channels/voice/icloud-backfill", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action, ...(extra || {}) }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showToast(`操作失败：${data.detail || `HTTP ${r.status}`}`);
+      return;
+    }
+    STATE.voiceBackfill = data;
+    if (action === "start_recent") {
+      const days = Number(((STATE.voiceICloud || {}).recent_window_days) || 7);
+      showToast(data.already_running ? "同步任务正在后台运行" : `已开始同步最近 ${days} 天录音`);
+    } else if (action === "start_historical_batch") {
+      showToast(data.already_running ? "回填任务正在后台运行" : "已启动历史录音分批回填");
+    } else if (action === "pause") {
+      _stopVoiceBackfillPoll();
+      showToast("已暂停历史录音回填");
+    } else if (action === "cancel") {
+      _stopVoiceBackfillPoll();
+      showToast("已取消回填任务");
+    }
+    if (STATE.warehouseConfigSource === "voice") _renderWarehouseConfigModal();
+    if (data.running) {
+      _scheduleVoiceBackfillPoll();
+    } else {
+      await loadWarehouse(true);
+    }
+  } catch (err) {
+    showToast(`操作失败：${String((err && err.message) || err)}`);
+  }
+}
+
+function _resolveVoiceICloudState(ws) {
+  const embedded = (ws && ws.voice_icloud)
+    || (STATE.warehouse && STATE.warehouse.voice_icloud)
+    || null;
+  const live = STATE.voiceICloud || null;
+  const docs = (STATE.channels && STATE.channels.doctors) || {};
+  const clouds = ((docs.audio && docs.audio.icloud_recordings) || []).filter(Boolean);
+  const docMetaLocal = clouds.reduce((n, c) => n + Number(c.metadata_local || 0), 0);
+  const docMetaPending = clouds.reduce((n, c) => n + Number(c.metadata_pending_download || 0), 0);
+  const docAudioLocal = clouds.reduce((n, c) => n + Number(c.audio_local || 0), 0);
+  const docAudioPending = clouds.reduce((n, c) => n + Number(c.audio_pending_download || 0), 0);
+  const docRecentPending = clouds.reduce((n, c) => n + Number(c.recent_pending_download || 0), 0);
+  const docHistPending = clouds.reduce((n, c) => n + Number(c.historical_pending_download || 0), 0);
+  const hasDocBreakdown = clouds.some(c => ("recent_pending_download" in c) || ("historical_pending_download" in c));
+
+  const base = live || embedded || {
+    has_icloud_dir: clouds.length > 0,
+    metadata_local: docMetaLocal,
+    metadata_pending_download: docMetaPending,
+    audio_local: docAudioLocal,
+    audio_pending_download: docAudioPending,
+    recent_pending_download: hasDocBreakdown ? docRecentPending : Math.max(docMetaPending, docAudioPending),
+    historical_pending_download: hasDocBreakdown ? docHistPending : 0,
+    pending_count: hasDocBreakdown
+      ? Math.max(docRecentPending + docHistPending, docMetaPending, docAudioPending)
+      : Math.max(docMetaPending, docAudioPending),
+    recent_window_days: 7,
+    auto_download_recent: true,
+    auto_evict_after_ingest: false,
+    keep_local_days: 3,
+  };
+  const backfill = STATE.voiceBackfill || (base && base.backfill) || {
+    running: false,
+    paused: false,
+    mode: "idle",
+    processed: 0,
+    requested: 0,
+    remaining_historical: Number(base.historical_pending_download || 0),
+    remaining_recent: Number(base.recent_pending_download || 0),
+    last_error: "",
+  };
+  return {
+    has_icloud_dir: Boolean(base.has_icloud_dir),
+    metadata_local: Number(base.metadata_local || 0),
+    metadata_pending_download: Number(base.metadata_pending_download || 0),
+    audio_local: Number(base.audio_local || 0),
+    audio_pending_download: Number(base.audio_pending_download || 0),
+    recent_pending_download: Number(base.recent_pending_download || 0),
+    historical_pending_download: Number(base.historical_pending_download || 0),
+    pending_count: Number(base.pending_count || Math.max(Number(base.metadata_pending_download || 0), Number(base.audio_pending_download || 0))),
+    recent_window_days: Math.max(1, Math.min(30, Number(base.recent_window_days || 7))),
+    auto_download_recent: base.auto_download_recent !== false,
+    auto_evict_after_ingest: Boolean(base.auto_evict_after_ingest),
+    keep_local_days: Math.max(0, Math.min(365, Number(base.keep_local_days ?? 3))),
+    backfill,
+  };
+}
+
 function openWarehouseConfig(source) {
   _bindWarehouseConfigEvents();
+  _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = source;
   STATE.warehouseImSearch = "";
   const modal = document.getElementById("whConfigModal");
   if (!modal) return;
   _renderWarehouseConfigModal();
   modal.classList.remove("hidden");
+  if (source === "voice") {
+    _refreshVoiceICloudModalData();
+  }
 }
 
 function closeWarehouseConfig() {
+  _stopVoiceBackfillPoll();
   STATE.warehouseConfigSource = null;
   const modal = document.getElementById("whConfigModal");
   if (modal) modal.classList.add("hidden");
@@ -6358,13 +6597,85 @@ function _renderWarehouseConfigModal() {
         </div>
       </div>`;
   } else if (src === "voice") {
+    const ic = _resolveVoiceICloudState(ws);
+    const bf = ic.backfill || {};
+    const winDays = ic.recent_window_days || 7;
+    const autoDlOn = Boolean(ic.auto_download_recent);
+    const autoEvictOn = Boolean(ic.auto_evict_after_ingest);
+    const keepDays = ic.keep_local_days;
+    const bfRunning = Boolean(bf.running);
+    const bfPaused = Boolean(bf.paused);
+    const showBfProgress = bfRunning || bfPaused || Number(bf.requested || 0) > 0 || Number(bf.processed || 0) > 0 || Boolean(bf.last_error);
+    const histPending = ic.historical_pending_download;
+    const recentPending = ic.recent_pending_download;
+    const winOptions = [3, 7, 14, 30].map(d => `<option value="${d}" ${winDays === d ? "selected" : ""}>最近 ${d} 天</option>`).join("");
+    const keepOptions = [
+      { v: 0, l: "转写后立即释放" },
+      { v: 3, l: "保留最近 3 天" },
+      { v: 7, l: "保留最近 7 天" },
+      { v: 14, l: "保留最近 14 天" },
+      { v: 30, l: "保留最近 30 天" },
+    ].map(o => `<option value="${o.v}" ${keepDays === o.v ? "selected" : ""}>${o.l}</option>`).join("");
+    const modeLabel = bf.mode === "historical_batch" ? "历史分批回填" : (bf.mode === "recent" ? `近期 ${winDays} 天同步` : "回填任务");
     bodySection = `
       <div class="wh-cfg-sec">
-        <div class="wh-cfg-sec-hd"><span>音频采集与离线转写</span></div>
+        <div class="wh-cfg-sec-hd">
+          <span>iCloud Drive 录音同步</span>
+          <span class="chip ${autoDlOn ? "ok" : ""}">${autoDlOn ? "近期录音自动同步中" : "近期自动同步已关闭"}</span>
+        </div>
         ${ws && (ws.health_display_message || ws.health_message) ? `<div class="wh-warn-bar"><span>${esc(_whHumanizeAlert(ws))}</span></div>` : ""}
+        <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+          <div>
+            <div class="settings-row-t">本机已落盘 ${fmtNum(ic.audio_local)} 段音频（${fmtNum(ic.metadata_local)} 份清单） · iCloud 待下载 ${fmtNum(ic.pending_count)} 段</div>
+            <div class="settings-row-s">
+              近期 ${winDays} 天待同步 ${fmtNum(recentPending)} 段${histPending > 0 ? ` · 另有 <strong>${fmtNum(histPending)}</strong> 段历史录音仅保存在 iCloud 云端（不会静默全量下载）` : " · 无历史云端积压"}
+            </div>
+          </div>
+          ${showBfProgress ? `
+            <div class="wh-warn-bar" role="status" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+              <span class="wh-warn-txt">
+                <strong>${esc(modeLabel)}${bfRunning ? "进行中" : (bfPaused ? "已暂停" : "已更新")}</strong>
+                · 已触发 ${fmtNum(bf.requested || 0)} 段 / 已入仓 ${fmtNum(bf.processed || 0)} 段 · 剩余历史 ${fmtNum(bf.remaining_historical ?? histPending)} 段
+                ${bf.last_error ? ` · ${esc(bf.last_error)}` : ""}
+              </span>
+            </div>` : ""}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="md-btn md-btn--tonal md-btn--compact" data-wh-cfg-action="voice-backfill-recent" ${bfRunning ? "disabled" : ""}>同步最近 ${winDays} 天</button>
+            ${bfRunning
+              ? `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="voice-backfill-pause">暂停</button>`
+              : `<button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="voice-backfill-historical">分批回填历史</button>`}
+            <button type="button" class="md-btn md-btn--outlined md-btn--compact" data-wh-cfg-action="reveal-path" data-target="audio_icloud">在访达中打开录音目录</button>
+          </div>
+          <div class="settings-row-s">
+            提示：如需让整库常驻本机，可在访达中右键 <code>Recordings</code> 文件夹选择<strong>「保持下载」</strong>（或对单个日期文件夹点「立即下载」），完成后将自动同步入仓。
+          </div>
+        </div>
         <div class="settings-row">
           <div>
-            <div class="settings-row-t">手动导入本地音频</div>
+            <div class="settings-row-t">自动按需同步近期 iCloud 录音</div>
+            <div class="settings-row-s">仅对滚动窗口内的新录音异步拉取并转写，绝不静默全量拉取历史积压</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <select data-wh-voice-policy="recent_window_days" aria-label="近期自动同步窗口">${winOptions}</select>
+            <button type="button" class="md-switch ${autoDlOn ? "on" : ""}" role="switch" aria-checked="${autoDlOn ? "true" : "false"}" data-wh-cfg-action="voice-toggle-auto-download" data-next="${autoDlOn ? "0" : "1"}" aria-label="切换近期 iCloud 录音自动同步"></button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-t">转写入仓后可选释放本机音频空间</div>
+            <div class="settings-row-s">仅在音频校验、L0 原始库提交且 checkpoint 落盘后释放本机副本，云端原件与本地转写完整保留</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            ${autoEvictOn ? `<select data-wh-voice-policy="keep_local_days" aria-label="本机音频保留天数">${keepOptions}</select>` : ""}
+            <button type="button" class="md-switch ${autoEvictOn ? "on" : ""}" role="switch" aria-checked="${autoEvictOn ? "true" : "false"}" data-wh-cfg-action="voice-toggle-auto-evict" data-next="${autoEvictOn ? "0" : "1"}" aria-label="切换转写后释放本机音频空间"></button>
+          </div>
+        </div>
+      </div>
+      <div class="wh-cfg-sec">
+        <div class="wh-cfg-sec-hd"><span>手动导入本地音频</span></div>
+        <div class="settings-row">
+          <div>
+            <div class="settings-row-t">导入本地音频或转写稿</div>
             <div class="settings-row-s">支持 m4a / mp3 / wav，导入后在本地离线转写并入仓</div>
           </div>
           <div>

@@ -24,18 +24,35 @@ keys derive from the raw conversation and extractor version. Only oracle modes m
 summaries and observations. Profile cards are reader context and do not count as retrieved turns.
 Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_leaderboard_optimizations.py`.
 
-### Recording identity and delivery (REC-61, REC-87, REC-219)
+### Recording identity and delivery (REC-61, REC-87, REC-219, REC-293, REC-294)
 
-`context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only.
-`raw-collectors doctor --collector audio` remains strictly read-only and distinguishes resident files from
-legacy stubs and macOS File Provider dataless entries. During `sync` on macOS native iCloud Drive roots
-(`Library/Mobile Documents`), `AudioCollector` asynchronously schedules bounded, newest-first `brctl download`
-requests for uncompleted recent segments (`CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS`, default 7 days;
-`CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOADS_PER_SYNC`, default 12 segment pairs per sync; set `0` or
-`CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD=0` to disable) while never bulk-downloading historical archives or
-re-downloading evicted audio for already-checkpointed segments. Older date folders can still be downloaded
-manually in Finder or via `CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS=all`.
-`CONTEXT_AUDIO_ICLOUD_DIR` optionally selects the Recordings root(s), separated by the OS path separator.
+`context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only,
+splitting pending placeholders into recent-window (`recent_pending_download`) vs historical backlog
+(`historical_pending_download`). `raw-collectors doctor --collector audio` and `recording_inventory()` remain
+strictly read-only and distinguish resident files from legacy stubs and macOS File Provider dataless entries.
+User policy persists atomically (`0o600`, fail-closed `.corrupt-*` backup on malformed JSON) in
+`<data_dir>/audio_icloud_config.json` (`auto_download_recent`, `recent_window_days`,
+`max_downloads_per_sync`, `max_download_bytes_per_sync`, opt-in `auto_evict_after_ingest=false`,
+`keep_local_days=3`), overridable via CLI/constructor args and env vars
+(`CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD`, `CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS`,
+`CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOADS_PER_SYNC`, `CONTEXT_AUDIO_ICLOUD_AUTO_EVICT`,
+`CONTEXT_AUDIO_ICLOUD_KEEP_LOCAL_DAYS`).
+
+- During `sync` on macOS native iCloud Drive roots (`Library/Mobile Documents`), `AudioCollector`
+  asynchronously schedules bounded, newest-first `brctl download` requests (metadata `.json` first, skipping
+  already-checkpointed, existing-transcript, and pure-silence `speechRatio < 0.05` segments) strictly inside
+  the configured recent window while NEVER silently bulk-downloading historical archives or re-downloading
+  evicted audio for already-checkpointed segments.
+- Optional post-ingest local space eviction (`evict_ingested_icloud_audio` via timeout-bounded `brctl evict`)
+  enforces `safe_directory` + non-symlink + `Recordings/YYYY-MM-DD/*.{m4a,caf}` + macOS iCloud root checks
+  (never calling `unlink()` or deleting non-ubiquitous files), respects `keep_local_days`, and strictly runs
+  ONLY AFTER SHA-256 / `byteCount` verification, durable L0 `raw_events` commit (zero offline spool), and
+  durable checkpoint persistence have all succeeded.
+- Explicit historical backfill is strictly user-controlled via local-only Workbench endpoints
+  (`GET/POST /api/channels/voice/icloud-policy`, `GET/POST /api/channels/voice/icloud-backfill`) with bounded
+  batches, metadata-first downloads, timeout guards, and live pause/cancel. Older date folders can also be
+  pinned or downloaded manually in Finder (`POST /api/channels/reveal-path` `target="audio_icloud"`).
+- `CONTEXT_AUDIO_ICLOUD_DIR` optionally selects the Recordings root(s), separated by the OS path separator.
 
 - A valid transcript can precede audio. Silence, an absent transcription engine, a pending download,
   a failed digest and a failed delivery have distinct retry semantics. A change to the sibling audio
@@ -116,13 +133,16 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
   blocks delivery. A remaining backlog reports degraded health.
 - External SQLite readers acquire their read-only snapshot before yielding. A busy
   database can retry at open. Errors after the first read propagate to the collector.
-- If all configured recording metadata is waiting for download — or resident sidecars without
-  transcripts are blocked waiting on `dataless` sibling audio — `audio/collector.py` and
-  `workbench_assets/channels.js` report `degraded` wait status even when older recordings appear in
-  the UI. Collection resumes automatically as files finish downloading. `doctor()` and `recording_inventory()`
-  never initiate downloads.
+- If configured recording metadata is waiting for download (all metadata pending, or uncheckpointed recent
+  metadata pending with `created=0`) — or resident sidecars without transcripts are blocked waiting on
+  `dataless` sibling audio — `audio/collector.py` records a structured `icloud_wait_state=waiting_download|syncing`
+  marker in `watermark` alongside `degraded` wait status (zero real errors), and `/api/channels/warehouse-summary`
+  exposes structured `voice_icloud` counts (for both `metadata_local == 0` and `metadata_local > 0` pending cases)
+  with `health_kind="icloud_waiting"` so Workbench surfaces Chinese「待下载 / 同步中」guidance instead of
+  false-alarm「部分异常」. Collection resumes automatically as files finish downloading. `doctor()` and
+  `recording_inventory()` never initiate downloads or evictions.
 
-Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_m3_atlas_channels_agents_ui.py`.
+Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_rec293_294_voice_icloud.py tests/test_m3_atlas_channels_agents_ui.py`.
 
 ### Daily synthesis while collection continues
 

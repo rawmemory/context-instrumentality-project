@@ -33,6 +33,12 @@ from pydantic import BaseModel, Field
 
 from context_collectors.ai_chat.collector import AIChatCollector
 from context_collectors.audio.collector import AudioCollector, AudioPaths, discover_audio_paths
+from context_collectors.audio.icloud import (
+    default_audio_icloud_config_path,
+    load_audio_icloud_config,
+    recording_inventory,
+    save_audio_icloud_config,
+)
 from context_collectors.browser import (
     BrowserHistoryCollector,
     default_browser_config_path,
@@ -290,6 +296,20 @@ class VoiceUploadIn(BaseModel):
 class VoiceVerifyIn(BaseModel):
     verified: bool = True
     verified_text: str | None = Field(default=None, max_length=200_000)
+
+
+class VoiceICloudPolicyIn(BaseModel):
+    auto_download_recent: bool | None = None
+    recent_window_days: int | None = Field(default=None, ge=1, le=30)
+    max_downloads_per_sync: int | None = Field(default=None, ge=0, le=100)
+    max_download_bytes_per_sync: int | None = Field(default=None, ge=0, le=2 * 1024 * 1024 * 1024)
+    auto_evict_after_ingest: bool | None = None
+    keep_local_days: int | None = Field(default=None, ge=0, le=365)
+
+
+class VoiceICloudBackfillIn(BaseModel):
+    action: Literal["start_recent", "start_historical_batch", "pause", "cancel"]
+    batch_size: int | None = Field(default=None, ge=1, le=50)
 
 
 class AgentClientActionIn(BaseModel):
@@ -865,7 +885,8 @@ _WH_ASCII_WORD_RE = re.compile(r"[A-Za-z]")
 _WH_DEBUG_KV_RE = re.compile(
     r"\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|"
     r"silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|"
-    r"icloud_downloads_requested|icloud_unverified|audio_unverified)\s*=\s*\d+",
+    r"icloud_downloads_requested|icloud_audio_evicted|icloud_wait_state|icloud_unverified|"
+    r"audio_unverified)\s*=\s*[A-Za-z0-9_]+",
     re.IGNORECASE,
 )
 _WH_ICLOUD_KEY_PATTERNS = (
@@ -873,6 +894,89 @@ _WH_ICLOUD_KEY_PATTERNS = (
     re.compile(r"\bicloud_pending_download\s*=\s*(\d+)", re.IGNORECASE),
     re.compile(r"\bicloud_audio_pending\s*=\s*(\d+)", re.IGNORECASE),
 )
+_WH_NONZERO_SKIPPED_ERR_RE = re.compile(r"\bskipped_errors\s*=\s*[1-9]\d*", re.IGNORECASE)
+
+
+def _summarize_voice_icloud(
+    audio_doc: Any,
+    *,
+    policy: dict[str, Any] | None = None,
+    backfill: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate structured iCloud recording availability from `audio_doc.get('icloud_recordings')`."""
+    doc = audio_doc if isinstance(audio_doc, dict) else {}
+    ic_rows = [r for r in (doc.get("icloud_recordings") or []) if isinstance(r, dict)]
+    pol = (
+        policy
+        if isinstance(policy, dict)
+        else (doc.get("icloud_policy") if isinstance(doc.get("icloud_policy"), dict) else {})
+    )
+    has_icloud_dir = any(bool(r.get("available", True)) for r in ic_rows)
+    day_folders = sum(int(r.get("day_folders") or 0) for r in ic_rows)
+    metadata_local = sum(int(r.get("metadata_local") or 0) for r in ic_rows)
+    metadata_pending = sum(int(r.get("metadata_pending_download") or 0) for r in ic_rows)
+    audio_local = sum(int(r.get("audio_local") or 0) for r in ic_rows)
+    audio_pending = sum(int(r.get("audio_pending_download") or 0) for r in ic_rows)
+
+    has_window_breakdown = any(
+        "recent_pending_download" in r or "historical_pending_download" in r for r in ic_rows
+    )
+    if has_window_breakdown:
+        recent_pending = sum(int(r.get("recent_pending_download") or 0) for r in ic_rows)
+        historical_pending = sum(int(r.get("historical_pending_download") or 0) for r in ic_rows)
+        pending_count = max(
+            recent_pending + historical_pending,
+            metadata_pending,
+            audio_pending,
+        )
+    else:
+        pending_count = max(metadata_pending, audio_pending)
+        recent_pending = pending_count
+        historical_pending = 0
+
+    return {
+        "has_icloud_dir": has_icloud_dir,
+        "day_folders": day_folders,
+        "metadata_local": metadata_local,
+        "metadata_pending_download": metadata_pending,
+        "audio_local": audio_local,
+        "audio_pending_download": audio_pending,
+        "recent_pending_download": recent_pending,
+        "historical_pending_download": historical_pending,
+        "pending_count": pending_count,
+        "recent_window_days": int(pol.get("recent_window_days") or 7),
+        "auto_download_recent": bool(pol.get("auto_download_recent", True)),
+        "max_downloads_per_sync": int(pol.get("max_downloads_per_sync", 12)),
+        "auto_evict_after_ingest": bool(pol.get("auto_evict_after_ingest", False)),
+        "keep_local_days": int(pol.get("keep_local_days", 3)),
+        "backfill": dict(backfill) if isinstance(backfill, dict) else None,
+    }
+
+
+def _is_pure_icloud_wait_status(status: str, watermark: str, message: str) -> bool:
+    """Return True when collector status reflects pure iCloud waiting with zero real errors."""
+    low_status = (status or "").strip().lower()
+    if low_status in {"waiting_download", "icloud_waiting", "syncing"}:
+        return True
+    low_wm = (watermark or "").lower()
+    if "icloud_wait_state=" in low_wm:
+        return True
+    low_msg = (message or "").lower()
+    is_wait_msg = (
+        "waiting for icloud" in low_msg
+        or "icloud_pending_download=" in low_msg
+        or "icloud_audio_waiting=" in low_msg
+    )
+    if not is_wait_msg:
+        return False
+    if _WH_NONZERO_SKIPPED_ERR_RE.search(low_msg):
+        return False
+    if any(
+        k in low_msg
+        for k in ("icloud_unverified", "audio_unverified", "traceback", "exception:", "failed")
+    ):
+        return False
+    return low_status == "degraded"
 
 
 _WH_PERM_WORD_RE = re.compile(r"\b(?:tcc|eperm|eacces)\b", re.IGNORECASE)
@@ -891,11 +995,16 @@ def _humanize_warehouse_alert(
     raw_message: str,
     *,
     voice_icloud_pending: int = 0,
+    voice_icloud: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Translate raw English collector/debug logs into concise, natural Chinese guidance (100% platform-neutral)."""
     msg = (raw_message or "").strip()
     low = msg.lower()
     lbl = (raw_label or "").strip() or "同步异常"
+
+    ic = voice_icloud if isinstance(voice_icloud, dict) else {}
+    structured_pending = int(ic.get("pending_count") or 0)
+    eff_pending = max(int(voice_icloud_pending or 0), structured_pending)
 
     # 1. iCloud audio recordings waiting for local download
     if (
@@ -904,9 +1013,48 @@ def _humanize_warehouse_alert(
         or "icloud_pending_download" in low
         or "icloud_audio_pending" in low
         or "icloud_audio_waiting" in low
-        or (source == "voice" and voice_icloud_pending > 0 and ("icloud" in low or not msg))
+        or (source == "voice" and eff_pending > 0 and ("icloud" in low or not msg))
     ):
-        cnt = int(voice_icloud_pending or 0)
+        is_audio_wait = "waiting for icloud audio" in low or "icloud_audio_waiting" in low
+        if is_audio_wait:
+            cnt = eff_pending
+            for pat in _WH_ICLOUD_KEY_PATTERNS:
+                m_cnt = pat.search(msg)
+                if m_cnt:
+                    with contextlib.suppress(ValueError):
+                        parsed_cnt = int(m_cnt.group(1))
+                        if parsed_cnt > 0:
+                            cnt = parsed_cnt
+                            break
+            if cnt > 0:
+                return "待下载", f"有 {cnt:,} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
+            return "待下载", "有待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
+
+        if source == "voice" and structured_pending > 0:
+            recent_cnt = int(ic.get("recent_pending_download") or 0)
+            hist_cnt = int(ic.get("historical_pending_download") or 0)
+            meta_cnt = int(ic.get("metadata_pending_download") or 0)
+            if recent_cnt > 0 and hist_cnt > 0:
+                return (
+                    "待下载",
+                    f"有 {structured_pending:,} 段待下载的 iCloud 录音（近期 {recent_cnt:,} 段自动同步中，另有 {hist_cnt:,} 段历史云端录音），可在弹窗管理或在访达下载",
+                )
+            if hist_cnt > 0 and recent_cnt == 0:
+                return (
+                    "待下载",
+                    f"另有 {hist_cnt:,} 段历史 iCloud 录音仅保存在云端，可在弹窗分批回填或在访达下载",
+                )
+            if meta_cnt > 0:
+                return (
+                    "待下载",
+                    f"有 {structured_pending:,} 份待下载的 iCloud 录音清单，打开访达下载后自动同步",
+                )
+            return (
+                "待下载",
+                f"有 {structured_pending:,} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步",
+            )
+
+        cnt = eff_pending
         for pat in _WH_ICLOUD_KEY_PATTERNS:
             m_cnt = pat.search(msg)
             if m_cnt:
@@ -915,11 +1063,6 @@ def _humanize_warehouse_alert(
                     if parsed_cnt > 0:
                         cnt = parsed_cnt
                         break
-        is_audio_wait = "waiting for icloud audio" in low or "icloud_audio_waiting" in low
-        if is_audio_wait:
-            if cnt > 0:
-                return "待下载", f"有 {cnt:,} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
-            return "待下载", "有待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
         if cnt > 0:
             return "待下载", f"有 {cnt:,} 份待下载的 iCloud 录音清单，打开访达下载后自动同步"
         return "待下载", "有待下载的 iCloud 录音清单，打开访达下载后自动同步"
@@ -1212,11 +1355,12 @@ def _warehouse_metrics_snapshot(
         # 4. Collector status table (health messages / errors — latest row wins per source & collector)
         with contextlib.suppress(sqlite3.Error):
             for cr in active_conn.execute(
-                "SELECT source, collector, status, message, updated_at FROM collector_status ORDER BY updated_at ASC"
+                "SELECT source, collector, status, watermark, message, updated_at FROM collector_status ORDER BY updated_at ASC"
             ).fetchall():
                 c_entry = {
                     "collector": str(cr["collector"] or ""),
                     "status": str(cr["status"] or ""),
+                    "watermark": str(cr["watermark"] or ""),
                     "message": str(cr["message"] or ""),
                     "updated_at": int(cr["updated_at"] or 0),
                 }
@@ -2622,6 +2766,25 @@ def build_channels_and_vault_router(
         "fresh_ttl_s": 60.0,
         "bg_cooldown_s": 1.5,
     }
+    voice_backfill_state: dict[str, Any] = {
+        "lock": threading.Lock(),
+        "stop_event": threading.Event(),
+        "pause_event": threading.Event(),
+        "cancel_event": threading.Event(),
+        "run_id": 0,
+        "thread": None,
+        "running": False,
+        "paused": False,
+        "mode": "idle",
+        "processed": 0,
+        "requested": 0,
+        "remaining_historical": 0,
+        "remaining_recent": 0,
+        "batch_size": 12,
+        "last_error": "",
+        "started_at_ms": 0,
+        "updated_at_ms": 0,
+    }
     health_ro_db: dict[str, Any] = {
         "lock": threading.Lock(),
         "conn": None,
@@ -2755,6 +2918,165 @@ def build_channels_and_vault_router(
             _invalidate_ai_chat_cache(root / "hub.sqlite3")
         _invalidate_context_health_cache()
         _invalidate_warehouse_cache(hard=True)
+
+    def _scan_voice_icloud_pending_counts() -> tuple[int, int]:
+        """Read-only scan returning `(remaining_recent, remaining_historical)` across iCloud Recordings."""
+        policy = load_audio_icloud_config(data_dir=root)
+        win_days = max(1, int(policy.get("recent_window_days") or 7))
+        recent_rem = 0
+        hist_rem = 0
+        for ic_dir in discover_audio_paths().icloud_recordings_dirs:
+            if ic_dir.is_dir() and not ic_dir.is_symlink():
+                _, inv = recording_inventory(ic_dir, recent_window_days=win_days)
+                recent_rem += int(inv.get("recent_pending_download") or 0)
+                hist_rem += int(inv.get("historical_pending_download") or 0)
+        return recent_rem, hist_rem
+
+    def _voice_backfill_snapshot_locked() -> dict[str, Any]:
+        return {
+            "running": bool(voice_backfill_state["running"]),
+            "paused": bool(voice_backfill_state["paused"]),
+            "mode": str(voice_backfill_state["mode"] or "idle"),
+            "processed": int(voice_backfill_state["processed"]),
+            "requested": int(voice_backfill_state["requested"]),
+            "remaining_historical": int(voice_backfill_state["remaining_historical"]),
+            "remaining_recent": int(voice_backfill_state["remaining_recent"]),
+            "batch_size": int(voice_backfill_state["batch_size"]),
+            "last_error": str(voice_backfill_state["last_error"] or ""),
+            "started_at_ms": int(voice_backfill_state["started_at_ms"]),
+            "updated_at_ms": int(voice_backfill_state["updated_at_ms"]),
+        }
+
+    def _voice_backfill_snapshot(*, refresh_counts: bool = False) -> dict[str, Any]:
+        with voice_backfill_state["lock"]:
+            is_running = bool(voice_backfill_state["running"])
+        if refresh_counts and not is_running:
+            with contextlib.suppress(Exception):
+                rec_rem, hist_rem = _scan_voice_icloud_pending_counts()
+                with voice_backfill_state["lock"]:
+                    if not voice_backfill_state["running"]:
+                        voice_backfill_state["remaining_recent"] = rec_rem
+                        voice_backfill_state["remaining_historical"] = hist_rem
+        with voice_backfill_state["lock"]:
+            return _voice_backfill_snapshot_locked()
+
+    def _start_voice_backfill(
+        mode: Literal["recent", "historical_batch"],
+        *,
+        batch_size: int | None = None,
+    ) -> dict[str, Any]:
+        policy = load_audio_icloud_config(data_dir=root)
+        default_batch = max(1, min(50, int(policy.get("max_downloads_per_sync") or 12)))
+        eff_batch = max(1, min(50, int(batch_size))) if batch_size is not None else default_batch
+        with voice_backfill_state["lock"]:
+            if voice_backfill_state["running"]:
+                return {**_voice_backfill_snapshot_locked(), "already_running": True}
+            prev_thread = voice_backfill_state.get("thread")
+            # Allocate fresh per-run pause/cancel events so any still-winding-down prior worker
+            # keeps observing its own signaled events and never races with the new run.
+            run_pause_ev = threading.Event()
+            run_cancel_ev = threading.Event()
+            my_run_id = int(voice_backfill_state["run_id"]) + 1
+            voice_backfill_state["run_id"] = my_run_id
+            voice_backfill_state["pause_event"] = run_pause_ev
+            voice_backfill_state["cancel_event"] = run_cancel_ev
+            voice_backfill_state["running"] = True
+            voice_backfill_state["paused"] = False
+            voice_backfill_state["mode"] = mode
+            voice_backfill_state["processed"] = 0
+            voice_backfill_state["requested"] = 0
+            voice_backfill_state["batch_size"] = eff_batch
+            voice_backfill_state["last_error"] = ""
+            ts_now = now_ms()
+            voice_backfill_state["started_at_ms"] = ts_now
+            voice_backfill_state["updated_at_ms"] = ts_now
+
+        if isinstance(prev_thread, threading.Thread) and prev_thread.is_alive():
+            prev_thread.join(timeout=0.5)
+
+        def _should_stop(deadline_mono: float) -> bool:
+            return (
+                voice_backfill_state["stop_event"].is_set()
+                or run_pause_ev.is_set()
+                or run_cancel_ev.is_set()
+                or time.monotonic() >= deadline_mono
+            )
+
+        def _worker() -> None:
+            deadline_mono = time.monotonic() + 45.0
+            try:
+                pol = load_audio_icloud_config(data_dir=root)
+                win_days = max(1, int(pol.get("recent_window_days") or 7))
+                if not _should_stop(deadline_mono):
+                    col = AudioCollector(
+                        data_dir=root,
+                        auto_download_icloud=False,
+                        max_segments_per_sync=eff_batch,
+                    )
+                    cps = HubCheckpointStore(store)
+                    req_mode = "recent" if mode == "recent" else "historical"
+                    req_res = col.request_icloud_download_batch(
+                        cps,
+                        mode=req_mode,
+                        batch_size=eff_batch,
+                        recent_window_days=win_days,
+                        metadata_first=(mode == "historical_batch"),
+                        stop_check=lambda: _should_stop(deadline_mono),
+                    )
+                    with voice_backfill_state["lock"]:
+                        if int(voice_backfill_state["run_id"]) == my_run_id:
+                            voice_backfill_state["requested"] += int(
+                                req_res.get("segments_requested") or 0
+                            )
+                            voice_backfill_state["updated_at_ms"] = now_ms()
+                if not _should_stop(deadline_mono):
+                    col_sync = AudioCollector(
+                        data_dir=root,
+                        auto_download_icloud=False,
+                        max_segments_per_sync=eff_batch,
+                    )
+                    rep = run_collector(
+                        col_sync,
+                        DirectHubSink(store),
+                        HubCheckpointStore(store),
+                        data_dir=root,
+                    )
+                    with voice_backfill_state["lock"]:
+                        if int(voice_backfill_state["run_id"]) == my_run_id:
+                            voice_backfill_state["processed"] += int(rep.created) + int(rep.updated)
+                            voice_backfill_state["updated_at_ms"] = now_ms()
+                with contextlib.suppress(Exception):
+                    rec_rem, hist_rem = _scan_voice_icloud_pending_counts()
+                    with voice_backfill_state["lock"]:
+                        if int(voice_backfill_state["run_id"]) == my_run_id:
+                            voice_backfill_state["remaining_recent"] = rec_rem
+                            voice_backfill_state["remaining_historical"] = hist_rem
+            except Exception as exc:  # noqa: BLE001
+                with voice_backfill_state["lock"]:
+                    if int(voice_backfill_state["run_id"]) == my_run_id:
+                        voice_backfill_state["last_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+                        voice_backfill_state["updated_at_ms"] = now_ms()
+            finally:
+                with voice_backfill_state["lock"]:
+                    if int(voice_backfill_state["run_id"]) == my_run_id:
+                        voice_backfill_state["running"] = False
+                        if run_cancel_ev.is_set():
+                            voice_backfill_state["paused"] = False
+                            voice_backfill_state["mode"] = "idle"
+                        elif run_pause_ev.is_set():
+                            voice_backfill_state["paused"] = True
+                        voice_backfill_state["updated_at_ms"] = now_ms()
+                    if voice_backfill_state["thread"] is threading.current_thread():
+                        voice_backfill_state["thread"] = None
+                _invalidate_doctors("audio")
+                _invalidate_warehouse_cache(hard=True)
+
+        t = threading.Thread(target=_worker, name="voice-icloud-backfill", daemon=True)
+        with voice_backfill_state["lock"]:
+            if int(voice_backfill_state["run_id"]) == my_run_id:
+                voice_backfill_state["thread"] = t
+        t.start()
+        return {**_voice_backfill_snapshot(refresh_counts=False), "already_running": False}
 
     def _get_ro_conn_locked(
         ro_slot: dict[str, Any],
@@ -3159,7 +3481,7 @@ def build_channels_and_vault_router(
             "window": lambda: WindowFocusCollector().doctor(),
             "chat": lambda: ChatInboxCollector(data_dir=root).doctor(),
             "clipcontext": lambda: ClipContextCollector().doctor(),
-            "audio": lambda: AudioCollector().doctor(),
+            "audio": lambda: AudioCollector(data_dir=root).doctor(),
             "ai_chat": lambda: AIChatCollector().doctor(),
         }
 
@@ -4978,14 +5300,21 @@ def build_channels_and_vault_router(
         im_sessions_all = status_payload.get("im_sessions") or []
         doctors = status_payload.get("doctors") or {}
         audio_doc = doctors.get("audio") if isinstance(doctors, dict) else {}
-        voice_icloud_pending = int((audio_doc or {}).get("icloud_stub_count") or 0)
-        if voice_icloud_pending <= 0 and isinstance(audio_doc, dict):
-            ic_rows = audio_doc.get("icloud_recordings") or []
-            if isinstance(ic_rows, list):
-                pending_meta = sum(int(r.get("metadata_pending_download") or 0) for r in ic_rows if isinstance(r, dict))
-                local_meta = sum(int(r.get("metadata_local") or 0) for r in ic_rows if isinstance(r, dict))
-                if pending_meta > 0 and local_meta == 0:
-                    voice_icloud_pending = pending_meta
+        voice_policy = load_audio_icloud_config(data_dir=root)
+        backfill_snap = _voice_backfill_snapshot(refresh_counts=False)
+        voice_icloud = _summarize_voice_icloud(
+            audio_doc,
+            policy=voice_policy,
+            backfill=backfill_snap,
+        )
+        voice_icloud_pending = (
+            int(voice_icloud["pending_count"])
+            if (
+                int(voice_icloud["metadata_pending_download"]) > 0
+                or int(voice_icloud["audio_pending_download"]) > 0
+            )
+            else 0
+        )
 
         # Include active channels plus disabled built-in modules and disabled community plugins
         # so paused connectors stay visible in Context Warehouse and can be re-enabled in place.
@@ -5031,6 +5360,10 @@ def build_channels_and_vault_router(
             "cli_missing": "缺少本地工具",
             "permission_denied": "缺少系统权限",
             "timeout": "同步超时",
+            "waiting_download": "待下载",
+            "icloud_waiting": "待下载",
+            "syncing": "同步中",
+            "downloading": "下载中",
             "degraded": "部分异常",
         }
 
@@ -5086,6 +5419,7 @@ def build_channels_and_vault_router(
             day_counts = daily_by_src.get(src) or {}
             c_health = collector_health.get(src) or collector_health.get(str(ch.get("collector_name") or "")) or {}
             c_status = str(c_health.get("status") or "").lower()
+            c_watermark = str(c_health.get("watermark") or "").strip()
             c_msg = str(c_health.get("message") or "").strip()
             c_updated = int(c_health.get("updated_at") or 0)
             last_run = ch.get("last_run") if isinstance(ch.get("last_run"), dict) else None
@@ -5093,25 +5427,43 @@ def build_channels_and_vault_router(
             last_run_at = int((last_run or {}).get("at_ms") or 0)
 
             health_state = "ok"
+            health_kind = "ok"
             health_label = "已就绪"
             health_message = ""
             health_display_message = ""
             if not enabled:
                 health_state = "paused"
+                health_kind = "paused"
                 health_label = "已暂停"
+            elif src == "voice" and _is_pure_icloud_wait_status(c_status, c_watermark, c_msg):
+                health_state = "warn"
+                health_kind = "icloud_waiting"
+                health_message = c_msg
+                health_label, health_display_message = _humanize_warehouse_alert(
+                    src,
+                    "待下载",
+                    health_message,
+                    voice_icloud_pending=voice_icloud_pending,
+                    voice_icloud=voice_icloud,
+                )
+                if backfill_snap.get("running"):
+                    health_label = "同步中"
             elif c_status in ("error", "failed", "degraded"):
                 health_state = "warn"
+                health_kind = "error"
                 health_message = c_msg or "最近一次同步出现异常，可前往配置排查"
                 health_label, health_display_message = _humanize_warehouse_alert(
                     src,
                     "同步异常",
                     health_message,
                     voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
+                    voice_icloud=voice_icloud if src == "voice" else None,
                 )
             elif last_run_failed and last_run is not None:
                 lr_status = str(last_run.get("status") or "").strip().lower()
                 lr_notes = [str(x).strip() for x in (last_run.get("notes") or []) if str(x).strip()]
                 health_state = "warn"
+                health_kind = "error"
                 raw_lbl = plugin_run_status_labels.get(lr_status, "同步异常")
                 health_message = lr_notes[0] if lr_notes else "最近一次连接器同步未完成，点击配置排查"
                 health_label, health_display_message = _humanize_warehouse_alert(
@@ -5119,16 +5471,21 @@ def build_channels_and_vault_router(
                     raw_lbl,
                     health_message,
                     voice_icloud_pending=voice_icloud_pending if src == "voice" else 0,
+                    voice_icloud=voice_icloud if src == "voice" else None,
                 )
             elif src == "voice" and voice_icloud_pending > 0:
                 health_state = "warn"
+                health_kind = "icloud_waiting"
                 health_label, health_display_message = _humanize_warehouse_alert(
                     src,
                     "待下载",
                     "",
                     voice_icloud_pending=voice_icloud_pending,
+                    voice_icloud=voice_icloud,
                 )
                 health_message = health_display_message
+                if backfill_snap.get("running"):
+                    health_label = "同步中"
             else:
                 # Use collector/plugin updated_at when event timestamps are future-dated (e.g. calendar events)
                 fallback_ts = max(c_updated, last_run_at)
@@ -5209,6 +5566,7 @@ def build_channels_and_vault_router(
                     "effective_chars": ch_eff_chars,
                     "last_t_start": last_t,
                     "health_state": health_state,
+                    "health_kind": health_kind,
                     "health_label": health_label,
                     "health_message": health_message,
                     "health_display_message": health_display_message,
@@ -5220,6 +5578,7 @@ def build_channels_and_vault_router(
                         "30d": hb_30d,
                     },
                     "im_summary": im_summary,
+                    "voice_icloud": voice_icloud if src == "voice" else None,
                 }
             )
 
@@ -5263,6 +5622,7 @@ def build_channels_and_vault_router(
             "distilled_memories": int(snap.get("distilled_memories") or 0),
             "effective_rule": "shareable_and_substantive_ge_15_chars",
             "recommended_window": recommended_window,
+            "voice_icloud": voice_icloud,
             "sources": sources_out,
         }
         return summary, status_payload, snap_sig, today_str
@@ -5350,14 +5710,20 @@ def build_channels_and_vault_router(
             wt.start()
 
     def _shutdown_background_tasks(*, timeout: float = 2.0) -> None:
-        """Cleanly cancel warmup/SWR workers and release persistent read-only SQLite handles."""
+        """Cleanly cancel warmup/SWR/backfill workers and release persistent read-only SQLite handles."""
         warehouse_cache["stop_event"].set()
+        voice_backfill_state["stop_event"].set()
+        voice_backfill_state["cancel_event"].set()
         with warehouse_cache["lock"]:
             threads = [
                 t
                 for t in (warehouse_cache["bg_thread"], warehouse_cache["warmup_thread"])
                 if isinstance(t, threading.Thread) and t.is_alive()
             ]
+        with voice_backfill_state["lock"]:
+            bf_t = voice_backfill_state.get("thread")
+            if isinstance(bf_t, threading.Thread) and bf_t.is_alive():
+                threads.append(bf_t)
         deadline = time.monotonic() + max(0.1, float(timeout))
         for t in threads:
             rem = deadline - time.monotonic()
@@ -5489,7 +5855,7 @@ def build_channels_and_vault_router(
                 is_blind_copy_fn=vault.is_recent_blind_copy,
             ),
             "window": WindowFocusCollector(),
-            "audio": AudioCollector(),
+            "audio": AudioCollector(data_dir=root),
             "ai_chat": AIChatCollector(since_days=body.since_days),
             "chat": ChatInboxCollector(data_dir=root),
         }
@@ -5497,6 +5863,9 @@ def build_channels_and_vault_router(
         if col is None:
             raise HTTPException(status_code=400, detail=f"Unsupported collector: {body.collector}")
         rep = run_collector(col, sink, cps)
+        if body.collector == "audio":
+            _invalidate_doctors("audio")
+            _invalidate_warehouse_cache(hard=True)
         return {"report": rep.to_dict()}
 
     @router.post("/api/channels/reveal-path")
@@ -5631,6 +6000,71 @@ def build_channels_and_vault_router(
             "saved_path": str(dest),
             "report": rep.to_dict(),
         }
+
+    @router.get("/api/channels/voice/icloud-policy")
+    def voice_get_icloud_policy() -> dict[str, Any]:
+        """Return persisted iCloud audio sync/evict policy and strictly read-only recording inventory."""
+        policy = load_audio_icloud_config(data_dir=root)
+        audio_doc = AudioCollector(data_dir=root).doctor()
+        bf_snap = _voice_backfill_snapshot(refresh_counts=True)
+        voice_icloud = _summarize_voice_icloud(audio_doc, policy=policy, backfill=bf_snap)
+        return {
+            "ok": True,
+            "policy": policy,
+            "voice_icloud": voice_icloud,
+            "backfill": bf_snap,
+        }
+
+    @router.post("/api/channels/voice/icloud-policy")
+    def voice_update_icloud_policy(body: VoiceICloudPolicyIn) -> dict[str, Any]:
+        """Atomically persist user iCloud audio download & post-ingest eviction policy (`0o600`)."""
+        cfg_path = default_audio_icloud_config_path(root)
+        current = load_audio_icloud_config(cfg_path)
+        updates = body.model_dump(exclude_none=True)
+        merged = {**current, **updates}
+        saved = save_audio_icloud_config(cfg_path, merged)
+        _invalidate_doctors("audio")
+        _invalidate_warehouse_cache(hard=True)
+        audio_doc = AudioCollector(data_dir=root).doctor()
+        bf_snap = _voice_backfill_snapshot(refresh_counts=True)
+        voice_icloud = _summarize_voice_icloud(audio_doc, policy=saved, backfill=bf_snap)
+        return {
+            "ok": True,
+            "policy": saved,
+            "voice_icloud": voice_icloud,
+            "backfill": bf_snap,
+        }
+
+    @router.get("/api/channels/voice/icloud-backfill")
+    def voice_get_icloud_backfill() -> dict[str, Any]:
+        """Return controlled recent/historical iCloud backfill worker status & remaining counts."""
+        return {"ok": True, **_voice_backfill_snapshot(refresh_counts=True)}
+
+    @router.post("/api/channels/voice/icloud-backfill")
+    def voice_control_icloud_backfill(body: VoiceICloudBackfillIn) -> dict[str, Any]:
+        """Start, pause, or cancel bounded non-blocking iCloud audio download & backfill batches."""
+        if body.action == "pause":
+            with voice_backfill_state["lock"]:
+                voice_backfill_state["pause_event"].set()
+                voice_backfill_state["paused"] = True
+                voice_backfill_state["running"] = False
+                voice_backfill_state["updated_at_ms"] = now_ms()
+            _invalidate_warehouse_cache(hard=True)
+            return {"ok": True, **_voice_backfill_snapshot(refresh_counts=False)}
+        if body.action == "cancel":
+            with voice_backfill_state["lock"]:
+                voice_backfill_state["cancel_event"].set()
+                voice_backfill_state["running"] = False
+                voice_backfill_state["paused"] = False
+                voice_backfill_state["mode"] = "idle"
+                voice_backfill_state["updated_at_ms"] = now_ms()
+            _invalidate_warehouse_cache(hard=True)
+            return {"ok": True, **_voice_backfill_snapshot(refresh_counts=False)}
+        if body.action == "start_recent":
+            snap = _start_voice_backfill("recent", batch_size=body.batch_size)
+            return {"ok": True, **snap}
+        snap = _start_voice_backfill("historical_batch", batch_size=body.batch_size)
+        return {"ok": True, **snap}
 
     @router.post("/api/channels/voice/{event_id}/verify")
     def voice_verify_transcript(event_id: str, body: VoiceVerifyIn) -> dict[str, Any]:
