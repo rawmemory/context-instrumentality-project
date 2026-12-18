@@ -47,6 +47,7 @@ from .frozen_bench import (
 from .plugin_manager import PluginManager
 from .security import LocalhostSecurityMiddleware
 from .telemetry import build_telemetry_router
+from .ui_nudges import build_ui_nudges_router
 from .workbench_channels_vault import build_channels_and_vault_router
 from .workbench_daily_review import build_daily_review_router
 from .workbench_diagnostics import WorkbenchDiagnosticsMiddleware, build_diagnostics_router
@@ -238,6 +239,8 @@ def create_workbench_app(
     vault_allow_private_network_for_test: bool = False,
     enable_plugin_scheduler: bool | None = None,
     plugin_scheduler_workbench_url: str | None = None,
+    allow_ui_nudges_in_test: bool = False,
+    ui_nudges_home_dir: Path | None = None,
 ) -> FastAPI:
     """Create the localhost-only Raw Memory Human-in-the-Loop Debug Workbench FastAPI app."""
     root = Path(data_dir).expanduser()
@@ -333,6 +336,14 @@ def create_workbench_app(
         )
     )
     app.include_router(build_telemetry_router(root=root, store=store))
+    app.include_router(
+        build_ui_nudges_router(
+            root=root,
+            store=store,
+            allow_in_pytest=allow_ui_nudges_in_test,
+            home_dir=ui_nudges_home_dir,
+        )
+    )
     if build_connect_router is not None:
         app.include_router(build_connect_router(root))
     register_memory_atlas_routes(app, store=store, root=root)
@@ -521,6 +532,7 @@ _WORKBENCH_JS_MODULES: tuple[str, ...] = (
     "channels.js",
     "vault.js",
     "debug.js",
+    "star_nudge.js",
 )
 
 
