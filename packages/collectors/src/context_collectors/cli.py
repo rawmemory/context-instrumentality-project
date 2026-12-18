@@ -105,7 +105,7 @@ def _build_collectors(
             since_days=since_days,
         ),
         "clipcontext": ClipContextCollector(workbench_url=workbench_url),
-        "audio": AudioCollector(asr_mode=asr_mode),
+        "audio": AudioCollector(asr_mode=asr_mode, data_dir=data_dir),
         "browser": BrowserHistoryCollector(
             since_days=since_days if since_days is not None else 14.0,
             data_dir=data_dir,

@@ -917,6 +917,7 @@ def _summarize_voice_icloud(
     metadata_pending = sum(int(r.get("metadata_pending_download") or 0) for r in ic_rows)
     audio_local = sum(int(r.get("audio_local") or 0) for r in ic_rows)
     audio_pending = sum(int(r.get("audio_pending_download") or 0) for r in ic_rows)
+    audio_evicted_ingested = sum(int(r.get("audio_evicted_ingested") or 0) for r in ic_rows)
 
     has_window_breakdown = any(
         "recent_pending_download" in r or "historical_pending_download" in r for r in ic_rows
@@ -941,6 +942,7 @@ def _summarize_voice_icloud(
         "metadata_pending_download": metadata_pending,
         "audio_local": audio_local,
         "audio_pending_download": audio_pending,
+        "audio_evicted_ingested": audio_evicted_ingested,
         "recent_pending_download": recent_pending,
         "historical_pending_download": historical_pending,
         "pending_count": pending_count,
@@ -2919,15 +2921,38 @@ def build_channels_and_vault_router(
         _invalidate_context_health_cache()
         _invalidate_warehouse_cache(hard=True)
 
+    def _audio_terminal_source_keys() -> set[str]:
+        """Return read-only set of terminal audio checkpoint keys (already ingested/silent/deduped)."""
+        terminal: set[str] = set()
+        with contextlib.suppress(Exception):
+            for cp in store.list_collector_checkpoints("audio"):
+                cursor = cp.get("cursor") if isinstance(cp, dict) else None
+                if not isinstance(cursor, dict):
+                    continue
+                if (
+                    cursor.get("has_transcript") in (True, False)
+                    or cursor.get("skipped") == "silence_vad"
+                    or cursor.get("dedup_superseded_by")
+                ):
+                    sk = str(cp.get("source_key") or "").strip()
+                    if sk:
+                        terminal.add(sk)
+        return terminal
+
     def _scan_voice_icloud_pending_counts() -> tuple[int, int]:
         """Read-only scan returning `(remaining_recent, remaining_historical)` across iCloud Recordings."""
         policy = load_audio_icloud_config(data_dir=root)
         win_days = max(1, int(policy.get("recent_window_days") or 7))
+        terminal_keys = _audio_terminal_source_keys()
         recent_rem = 0
         hist_rem = 0
         for ic_dir in discover_audio_paths().icloud_recordings_dirs:
             if ic_dir.is_dir() and not ic_dir.is_symlink():
-                _, inv = recording_inventory(ic_dir, recent_window_days=win_days)
+                _, inv = recording_inventory(
+                    ic_dir,
+                    recent_window_days=win_days,
+                    terminal_source_keys=terminal_keys,
+                )
                 recent_rem += int(inv.get("recent_pending_download") or 0)
                 hist_rem += int(inv.get("historical_pending_download") or 0)
         return recent_rem, hist_rem
@@ -2972,6 +2997,14 @@ def build_channels_and_vault_router(
             if voice_backfill_state["running"]:
                 return {**_voice_backfill_snapshot_locked(), "already_running": True}
             prev_thread = voice_backfill_state.get("thread")
+        if isinstance(prev_thread, threading.Thread) and prev_thread.is_alive():
+            prev_thread.join(timeout=0.5)
+        with voice_backfill_state["lock"]:
+            cur_thread = voice_backfill_state.get("thread")
+            if voice_backfill_state["running"] or (
+                isinstance(cur_thread, threading.Thread) and cur_thread.is_alive()
+            ):
+                return {**_voice_backfill_snapshot_locked(), "already_running": True, "busy": True}
             # Allocate fresh per-run pause/cancel events so any still-winding-down prior worker
             # keeps observing its own signaled events and never races with the new run.
             run_pause_ev = threading.Event()
@@ -2990,9 +3023,6 @@ def build_channels_and_vault_router(
             ts_now = now_ms()
             voice_backfill_state["started_at_ms"] = ts_now
             voice_backfill_state["updated_at_ms"] = ts_now
-
-        if isinstance(prev_thread, threading.Thread) and prev_thread.is_alive():
-            prev_thread.join(timeout=0.5)
 
         def _should_stop(deadline_mono: float) -> bool:
             return (
@@ -3481,7 +3511,9 @@ def build_channels_and_vault_router(
             "window": lambda: WindowFocusCollector().doctor(),
             "chat": lambda: ChatInboxCollector(data_dir=root).doctor(),
             "clipcontext": lambda: ClipContextCollector().doctor(),
-            "audio": lambda: AudioCollector(data_dir=root).doctor(),
+            "audio": lambda: AudioCollector(data_dir=root).doctor(
+                terminal_source_keys=_audio_terminal_source_keys()
+            ),
             "ai_chat": lambda: AIChatCollector().doctor(),
         }
 
@@ -6005,7 +6037,9 @@ def build_channels_and_vault_router(
     def voice_get_icloud_policy() -> dict[str, Any]:
         """Return persisted iCloud audio sync/evict policy and strictly read-only recording inventory."""
         policy = load_audio_icloud_config(data_dir=root)
-        audio_doc = AudioCollector(data_dir=root).doctor()
+        audio_doc = AudioCollector(data_dir=root).doctor(
+            terminal_source_keys=_audio_terminal_source_keys()
+        )
         bf_snap = _voice_backfill_snapshot(refresh_counts=True)
         voice_icloud = _summarize_voice_icloud(audio_doc, policy=policy, backfill=bf_snap)
         return {
@@ -6025,7 +6059,9 @@ def build_channels_and_vault_router(
         saved = save_audio_icloud_config(cfg_path, merged)
         _invalidate_doctors("audio")
         _invalidate_warehouse_cache(hard=True)
-        audio_doc = AudioCollector(data_dir=root).doctor()
+        audio_doc = AudioCollector(data_dir=root).doctor(
+            terminal_source_keys=_audio_terminal_source_keys()
+        )
         bf_snap = _voice_backfill_snapshot(refresh_counts=True)
         voice_icloud = _summarize_voice_icloud(audio_doc, policy=saved, backfill=bf_snap)
         return {

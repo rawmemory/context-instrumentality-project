@@ -691,6 +691,11 @@ class AudioCollector:
                 if cand.is_file():
                     return cand
         if checkpoints is not None:
+            cp_store_dir = getattr(getattr(checkpoints, "store", None), "data_dir", None)
+            if cp_store_dir is not None:
+                cand = default_audio_icloud_config_path(Path(cp_store_dir))
+                if cand.is_file():
+                    return cand
             db_p = getattr(checkpoints, "db_path", None)
             if db_p is not None:
                 cand = default_audio_icloud_config_path(Path(db_p).parent)
@@ -1055,7 +1060,7 @@ class AudioCollector:
             )
         return None
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor(self, *, terminal_source_keys: set[str] | None = None) -> dict[str, Any]:
         lib_db = self.paths.library_dir / "library.sqlite3" if self.paths.library_dir else None
         lib_info: dict[str, Any] = {
             "path": str(lib_db) if lib_db else None,
@@ -1084,7 +1089,11 @@ class AudioCollector:
         )
         for ic_dir in self.paths.icloud_recordings_dirs:
             if ic_dir.is_dir():
-                _, inventory = recording_inventory(ic_dir, recent_window_days=win_days)
+                _, inventory = recording_inventory(
+                    ic_dir,
+                    recent_window_days=win_days,
+                    terminal_source_keys=terminal_source_keys,
+                )
                 icloud_info.append({"path": str(ic_dir), "available": True, **inventory})
         return {
             "collector": self.name,
@@ -1725,6 +1734,7 @@ class AudioCollector:
                     auto_evict_enabled
                     and cursor.get("has_transcript") is True
                     and cursor.get("audio_verified") is True
+                    and cursor.get("l0_committed") is True
                     and not cursor.get("evicted_after_ingest")
                     and self._is_day_eligible_for_evict(meta_path.parent.name, keep_local_days)
                 ):
@@ -2002,6 +2012,7 @@ class AudioCollector:
                 "engine": win["engine"],
                 "has_transcript": True,
                 "audio_verified": bool(win.get("audio_verified")),
+                "l0_committed": bool(l0_committed),
             }
             checkpoints.put(
                 self.name,

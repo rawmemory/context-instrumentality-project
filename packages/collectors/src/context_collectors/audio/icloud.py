@@ -412,14 +412,22 @@ def recording_inventory(
     *,
     recent_window_days: int = 7,
     today: datetime.date | None = None,
+    terminal_source_keys: set[str] | None = None,
 ) -> tuple[list[Path], dict[str, int]]:
-    """Return resident sidecars (newest day first) and aggregate availability, without file reads."""
+    """Return resident sidecars (newest day first) and aggregate availability, without file reads.
+
+    When `terminal_source_keys` is supplied (read-only checkpoint keys for already-ingested,
+    silence-skipped, or dedup-superseded segments), evicted placeholders belonging to those
+    completed segments are counted under `audio_evicted_ingested` instead of actionable
+    pending downloads so post-ingest eviction never leaves permanent false-yellow backlog.
+    """
     counts: Counter[str] = Counter(
         day_folders=0,
         metadata_pending_download=0,
         audio_pending_download=0,
         metadata_local=0,
         audio_local=0,
+        audio_evicted_ingested=0,
         recent_metadata_pending_download=0,
         recent_audio_pending_download=0,
         recent_pending_download=0,
@@ -470,13 +478,21 @@ def recording_inventory(
                 continue
             group = "metadata" if ext == ".json" else "audio"
             pending = is_placeholder(p, info)
-            counts[group + ("_pending_download" if pending else "_local")] += 1
             if pending:
-                pending_stems.add(Path(canon).stem)
+                stem = Path(canon).stem
+                source_key = f"icloud:{root}/{day.name}/{stem}.json"
+                if terminal_source_keys and source_key in terminal_source_keys:
+                    if group == "audio":
+                        counts["audio_evicted_ingested"] += 1
+                    continue
+                counts[f"{group}_pending_download"] += 1
+                pending_stems.add(stem)
                 prefix = "recent_" if is_recent else "historical_"
                 counts[f"{prefix}{group}_pending_download"] += 1
-            elif group == "metadata":
-                sidecars.append(p)
+            else:
+                counts[f"{group}_local"] += 1
+                if group == "metadata":
+                    sidecars.append(p)
         if pending_stems:
             counts["recent_pending_download" if is_recent else "historical_pending_download"] += len(
                 pending_stems

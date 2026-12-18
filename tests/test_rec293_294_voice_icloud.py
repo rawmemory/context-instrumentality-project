@@ -529,6 +529,11 @@ def test_rec294_eviction_hard_red_line_ordering_and_keep_local_days(
     )
     col_evict.sync(sink2, cp2)
     assert evicted_calls == []
+    spooled_cp = cp2.get("audio", f"icloud:{rec_root}/{day_old.name}/{m_old.name}")
+    assert spooled_cp is not None and spooled_cp["cursor"].get("l0_committed") is False
+    # 2nd sync pass while still spooled MUST NOT bypass L0 red line via deferred_evict_items!
+    col_evict.sync(sink2, cp2)
+    assert evicted_calls == []
 
     # Guard C: Checkpoint persistence failure MUST prevent eviction
     store3 = HubStore(tmp_path / "hub3")
@@ -728,6 +733,165 @@ def test_rec294_workbench_policy_and_controlled_historical_backfill_api(
         assert r_pause.status_code == 200 and r_pause.json()["paused"] is True
         r_cancel = client.post("/api/channels/voice/icloud-backfill", json={"action": "cancel"})
         assert r_cancel.status_code == 200 and r_cancel.json()["mode"] == "idle" and r_cancel.json()["paused"] is False
+
+
+def test_rec294_evicted_ingested_segments_not_false_pending_or_stuck_backfill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Evicted terminal-checkpointed audio must NOT trigger permanent false-yellow 待下载 or stuck remaining_historical."""
+    today = datetime.date.today()
+    rec_root = tmp_path / "Recordings"
+    day_hist = rec_root / (today - datetime.timedelta(days=20)).isoformat()
+
+    m_done, a_done = _write_sidecar(
+        day_hist, "09-00-00_done", rec_id="hist-done-1", audio_bytes=b"ingested-and-evicted"
+    )
+    assert a_done is not None
+
+    store = HubStore(tmp_path)
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    col = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[rec_root]),
+        asr_mode="existing_only",
+        auto_download_icloud=False,
+        auto_evict_after_ingest=True,
+        keep_local_days=3,
+        evict_requester=lambda paths, _: len(paths),
+    )
+    rep = col.sync(sink, cp)
+    assert rep.created == 1 and "icloud_audio_evicted=1" in rep.message
+
+    # Simulate a_done now being dataless on disk after brctl evict (m_done stays local)
+    monkeypatch.setenv("CONTEXT_AUDIO_ICLOUD_DIR", str(rec_root))
+    dataless: set[Path] = {a_done}
+    orig_stat = Path.stat
+
+    def _fake_stat(path: Path, **kwargs: Any) -> Any:
+        val = orig_stat(path, **kwargs)
+        return _DatalessStat(val) if path in dataless else val
+
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+    with TestClient(app) as client:
+        wh = client.get("/api/channels/warehouse-summary?refresh=true").json()
+        voice_row = next(s for s in wh["sources"] if s["source"] == "voice")
+        ic = voice_row["voice_icloud"]
+        assert ic["audio_evicted_ingested"] == 1
+        assert ic["audio_pending_download"] == 0
+        assert ic["historical_pending_download"] == 0
+        assert ic["pending_count"] == 0
+        assert voice_row["health_state"] != "warn"
+        assert voice_row["health_label"] != "待下载"
+
+        bf = client.get("/api/channels/voice/icloud-backfill").json()
+        assert bf["remaining_historical"] == 0
+        assert bf["remaining_recent"] == 0
+
+        # Now add a genuinely un-checkpointed segment (local .json + dataless .m4a) -> MUST surface 待下载=1
+        _m_new, a_new = _write_sidecar(
+            day_hist, "10-00-00_pending", rec_id="hist-pending-2", transcript="", audio_bytes=b"waiting-bytes"
+        )
+        assert a_new is not None
+        dataless.add(a_new)
+
+        wh2 = client.get("/api/channels/warehouse-summary?refresh=true").json()
+        v2 = next(s for s in wh2["sources"] if s["source"] == "voice")
+        assert v2["voice_icloud"]["audio_evicted_ingested"] == 1
+        assert v2["voice_icloud"]["audio_pending_download"] == 1
+        assert v2["voice_icloud"]["historical_pending_download"] == 1
+        assert v2["voice_icloud"]["pending_count"] == 1
+        assert v2["health_state"] == "warn"
+        assert v2["health_label"] == "待下载"
+        bf2 = client.get("/api/channels/voice/icloud-backfill").json()
+        assert bf2["remaining_historical"] == 1
+
+
+def test_rec294_cli_and_hub_checkpoint_store_resolve_saved_policy(tmp_path: Path) -> None:
+    """CLI _build_collectors('audio', data_dir=...) and HubCheckpointStore checkpoints both honor audio_icloud_config.json."""
+    from context_collectors.cli import _build_collectors
+
+    cfg_path = default_audio_icloud_config_path(tmp_path)
+    save_audio_icloud_config(
+        cfg_path,
+        {
+            "auto_download_recent": True,
+            "recent_window_days": 14,
+            "max_downloads_per_sync": 4,
+            "auto_evict_after_ingest": True,
+            "keep_local_days": 9,
+        },
+    )
+
+    cols = _build_collectors("audio", data_dir=tmp_path)
+    assert len(cols) == 1
+    cli_audio = cols[0]
+    assert isinstance(cli_audio, AudioCollector)
+    assert cli_audio.icloud_auto_download_days == 14
+    assert cli_audio.max_icloud_downloads_per_sync == 4
+    assert cli_audio.auto_evict_after_ingest is True
+    assert cli_audio.keep_local_days == 9
+    doc = cli_audio.doctor()
+    assert doc["icloud_policy"]["recent_window_days"] == 14
+    assert doc["icloud_policy"]["auto_evict_after_ingest"] is True
+
+    # Also verify AudioCollector constructed without data_dir resolves config from HubCheckpointStore
+    store = HubStore(tmp_path)
+    cp = HubCheckpointStore(store)
+    bare_audio = AudioCollector()
+    pol = bare_audio._effective_icloud_policy(checkpoints=cp)
+    assert pol["recent_window_days"] == 14
+    assert pol["max_downloads_per_sync"] == 4
+    assert pol["auto_evict_after_ingest"] is True
+    assert pol["keep_local_days"] == 9
+
+
+def test_rec294_rapid_pause_restart_prevents_overlapping_backfill_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rapid pause -> start while previous worker is still busy must never spawn overlapping AudioCollector runs."""
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    active_workers = 0
+    max_concurrent = 0
+    lock = threading.Lock()
+
+    def _slow_batch(self: AudioCollector, checkpoints: Any, **_kwargs: Any) -> dict[str, int]:
+        nonlocal active_workers, max_concurrent
+        with lock:
+            active_workers += 1
+            max_concurrent = max(max_concurrent, active_workers)
+        entered.set()
+        release.wait(timeout=3.0)
+        with lock:
+            active_workers -= 1
+        return {"files_requested": 0, "segments_requested": 0}
+
+    monkeypatch.setattr(AudioCollector, "request_icloud_download_batch", _slow_batch)
+    monkeypatch.setenv("CONTEXT_AUDIO_ICLOUD_DIR", str(tmp_path / "empty_ic"))
+    HubStore(tmp_path)
+    app = create_workbench_app(tmp_path, enable_plugin_scheduler=False)
+
+    try:
+        with TestClient(app) as client:
+            r1 = client.post("/api/channels/voice/icloud-backfill", json={"action": "start_historical_batch"})
+            assert r1.status_code == 200 and r1.json()["already_running"] is False
+            assert entered.wait(timeout=2.0)
+
+            # Pause while worker 1 is still inside _slow_batch, then immediately try to restart
+            rp = client.post("/api/channels/voice/icloud-backfill", json={"action": "pause"})
+            assert rp.status_code == 200 and rp.json()["paused"] is True
+
+            r2 = client.post("/api/channels/voice/icloud-backfill", json={"action": "start_historical_batch"})
+            assert r2.status_code == 200
+            assert r2.json()["already_running"] is True
+            assert r2.json().get("busy") is True
+            assert max_concurrent == 1
+    finally:
+        release.set()
 
 
 # ---------------------------------------------------------------------------
