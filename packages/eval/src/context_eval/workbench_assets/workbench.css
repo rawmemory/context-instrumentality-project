@@ -14654,7 +14654,8 @@
     .wh-petal,
     .wh-row,
     .wh-row-chev,
-    .wh-bar-pill {
+    .wh-bar-pill,
+    .star-nudge {
       transition: none;
     }
   }
@@ -14999,10 +15000,5 @@
       background: color-mix(in srgb, var(--md-sys-color-warn) 28%, var(--md-sys-color-surface-card));
       border-color: color-mix(in srgb, var(--md-sys-color-warn) 52%, transparent);
       color: var(--md-sys-color-on-surface);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .star-nudge {
-      transition: none;
     }
   }
