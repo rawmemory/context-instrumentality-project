@@ -27,7 +27,7 @@ import tempfile
 import time
 from contextlib import suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -115,7 +115,32 @@ _DEFAULT_BROWSER_CONFIG: dict[str, Any] = {
     "min_dwell_ms": 5_000,
     "enrich_public_bodies": False,
     "max_enrich_per_sync": 15,
+    "enrich_timeout_s": 6.0,
+    "enrich_batch_timeout_s": 25.0,
 }
+
+_MARKDOWN_EXTRACTORS = frozenset(
+    {
+        "native_markdown",
+        "defuddle",
+        "readability",
+        "spa_container",
+        "dom_markdown",
+        "html_primary",
+        "html_body",
+        "json_ld",
+    }
+)
+
+
+def _clamp_float(val: Any, *, default: float, low: float, high: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if num != num:  # NaN guard
+        return default
+    return max(low, min(high, num))
 
 
 def default_browser_config_path(data_dir: Path | None = None) -> Path:
@@ -133,6 +158,8 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
         "min_dwell_ms": 5_000,
         "enrich_public_bodies": False,
         "max_enrich_per_sync": 15,
+        "enrich_timeout_s": 6.0,
+        "enrich_batch_timeout_s": 25.0,
     }
     if not path or not path.is_file():
         return cfg
@@ -157,6 +184,12 @@ def load_browser_config(path: Path | None) -> dict[str, Any]:
             cfg["enrich_public_bodies"] = bool(raw["enrich_public_bodies"])
         if "max_enrich_per_sync" in raw:
             cfg["max_enrich_per_sync"] = max(1, min(50, int(raw["max_enrich_per_sync"])))
+        if "enrich_timeout_s" in raw:
+            cfg["enrich_timeout_s"] = _clamp_float(raw["enrich_timeout_s"], default=6.0, low=1.0, high=15.0)
+        if "enrich_batch_timeout_s" in raw:
+            cfg["enrich_batch_timeout_s"] = _clamp_float(
+                raw["enrich_batch_timeout_s"], default=25.0, low=3.0, high=60.0
+            )
     return cfg
 
 
@@ -178,6 +211,10 @@ def save_browser_config(path: Path, config: dict[str, Any]) -> dict[str, Any]:
         "min_dwell_ms": max(0, int(config.get("min_dwell_ms", 5_000))),
         "enrich_public_bodies": bool(config.get("enrich_public_bodies", False)),
         "max_enrich_per_sync": max(1, min(50, int(config.get("max_enrich_per_sync", 15)))),
+        "enrich_timeout_s": _clamp_float(config.get("enrich_timeout_s"), default=6.0, low=1.0, high=15.0),
+        "enrich_batch_timeout_s": _clamp_float(
+            config.get("enrich_batch_timeout_s"), default=25.0, low=3.0, high=60.0
+        ),
     }
     atomic_write_json(target, normalized, mode=0o600)
     return normalized
@@ -594,14 +631,115 @@ def _is_permission_error(exc: BaseException) -> bool:
     return isinstance(exc, PermissionError) or getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES)
 
 
+@dataclass
+class BrowserSyncReport(SyncReport):
+    """SyncReport extended with browser Markdown extraction coverage metrics."""
+
+    markdown_events: int = 0
+    total_events: int = 0
+    extractor_counts: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = super().to_dict()
+        ratio = round(self.markdown_events / self.total_events, 4) if self.total_events > 0 else 0.0
+        counts = dict(sorted(self.extractor_counts.items()))
+        data["markdown_events"] = self.markdown_events
+        data["total_events"] = self.total_events
+        data["extractor_counts"] = counts
+        data["markdown_coverage"] = {
+            "markdown_events": self.markdown_events,
+            "total_events": self.total_events,
+            "coverage_ratio": ratio,
+            "extractor_counts": counts,
+        }
+        return data
+
+
+def summarize_browser_markdown_coverage(hub_db_path: Path | None) -> dict[str, Any]:
+    """Read-only summary of stored browser Markdown coverage and extractor counts from `hub.sqlite3`."""
+    empty: dict[str, Any] = {
+        "markdown_events": 0,
+        "total_events": 0,
+        "coverage_ratio": 0.0,
+        "extractor_counts": {},
+    }
+    if hub_db_path is None or not hub_db_path.is_file():
+        return empty
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{hub_db_path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 2000")
+        rows = conn.execute(
+            """
+            SELECT kind,
+                   COALESCE(body_char_len, 0) AS body_len,
+                   json_extract(event_json, '$.content.format') AS content_format,
+                   json_extract(event_json, '$.context.format') AS context_format,
+                   json_extract(event_json, '$.context.extractor') AS extractor,
+                   json_extract(event_json, '$.context.body_enriched') AS body_enriched
+            FROM raw_events
+            WHERE deleted = 0
+              AND source = 'browser'
+              AND kind IN ('page_visit', 'page_read', 'page_pin')
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return empty
+    finally:
+        if conn is not None:
+            with suppress(sqlite3.Error):
+                conn.close()
+
+    total_events = 0
+    markdown_events = 0
+    extractor_counts: dict[str, int] = {}
+    for r in rows:
+        total_events += 1
+        kind = str(r["kind"] or "")
+        body_len = int(r["body_len"] or 0)
+        c_fmt = str(r["content_format"] or "").strip().lower()
+        x_fmt = str(r["context_format"] or "").strip().lower()
+        ext = str(r["extractor"] or "").strip()
+        enriched = bool(r["body_enriched"])
+        explicit_fmt = c_fmt or x_fmt
+        if explicit_fmt:
+            is_md = explicit_fmt == "markdown"
+        else:
+            is_md = (
+                enriched
+                or ext in _MARKDOWN_EXTRACTORS
+                or (kind in {"page_read", "page_pin"} and body_len >= 40)
+            )
+        if is_md:
+            markdown_events += 1
+            if ext:
+                extractor_counts[ext] = extractor_counts.get(ext, 0) + 1
+    ratio = round(markdown_events / total_events, 4) if total_events > 0 else 0.0
+    return {
+        "markdown_events": markdown_events,
+        "total_events": total_events,
+        "coverage_ratio": ratio,
+        "extractor_counts": dict(sorted(extractor_counts.items())),
+    }
+
+
 def enrich_public_page_visit(
     url: str,
     *,
     policy: dict[str, Any],
+    timeout_s: float | None = None,
     opener: Any | None = None,
     dns_resolver: Any | None = None,
 ) -> dict[str, Any] | None:
-    """Safely fetch and extract article body for a public HTTPS browser visit."""
+    """Safely fetch and extract Markdown article body for a public HTTPS browser visit."""
+    eff_timeout = _clamp_float(
+        timeout_s if timeout_s is not None else policy.get("enrich_timeout_s"),
+        default=6.0,
+        low=1.0,
+        high=15.0,
+    )
     return fetch_public_article(
         url,
         blocked_domains=policy.get("blocked_domains") or [],
@@ -610,6 +748,7 @@ def enrich_public_page_visit(
         noise_hosts=_NOISE_HOSTS,
         noise_host_prefixes=_NOISE_HOST_PREFIXES,
         noise_path_markers=_NOISE_PATH_MARKERS,
+        timeout_s=eff_timeout,
         opener=opener,
         dns_resolver=dns_resolver,
     )
@@ -662,6 +801,7 @@ class BrowserHistoryCollector:
         policy: dict[str, Any],
         remaining_budget: int,
         seen_urls: set[str],
+        batch_deadline: float | None = None,
     ) -> int:
         if remaining_budget <= 0 or not policy.get("enrich_public_bodies"):
             return 0
@@ -670,7 +810,11 @@ class BrowserHistoryCollector:
         for ev in reversed(events):
             if used >= remaining_budget:
                 break
+            if batch_deadline is not None and time.monotonic() > batch_deadline:
+                break
             if ev.kind != "page_visit":
+                continue
+            if ev.context.get("incognito") is True:
                 continue
             tier = (ev.privacy or {}).get("tier") if isinstance(ev.privacy, dict) else getattr(ev.privacy, "tier", None)
             if tier != "shareable":
@@ -684,6 +828,8 @@ class BrowserHistoryCollector:
             dedup_key = url_norm or raw_url
             if not fetch_url or dedup_key in seen_urls:
                 continue
+            if not fetch_url.lower().startswith("https://"):
+                continue
             seen_urls.add(dedup_key)
             used += 1
             try:
@@ -692,7 +838,10 @@ class BrowserHistoryCollector:
                 continue
             if not article or not article.get("markdown"):
                 continue
+            fmt = str(article.get("format") or "markdown")
+            extractor = str(article.get("extractor") or "html_body")
             ev.content["text"] = article["markdown"]
+            ev.content["format"] = fmt
             if article.get("summary"):
                 ev.content["summary"] = article["summary"]
             if article.get("title") and len(str(article["title"])) >= 4:
@@ -702,8 +851,11 @@ class BrowserHistoryCollector:
             if article.get("site"):
                 ev.content["site"] = article["site"]
             ev.context["body_enriched"] = True
-            ev.context["extractor"] = article.get("extractor") or "html_body"
+            ev.context["format"] = fmt
+            ev.context["extractor"] = extractor
             ev.context["word_count"] = int(article.get("word_count") or 0)
+            if article.get("markdown_source_url"):
+                ev.context["markdown_source_url"] = article["markdown_source_url"]
         return used
 
     def _load_policy(self) -> dict[str, Any]:
@@ -756,6 +908,8 @@ class BrowserHistoryCollector:
             )
         details.sort(key=lambda d: (not d["readable"], -d["last_modified_ms"]))
         cfg = self._load_policy()
+        hub_db = self._config_path.parent / "hub.sqlite3"
+        coverage = summarize_browser_markdown_coverage(hub_db)
         return {
             "collector": self.name,
             "source": self.source,
@@ -763,6 +917,10 @@ class BrowserHistoryCollector:
             "readable_profiles": readable,
             "profiles": details,
             "config": cfg,
+            "markdown_coverage": coverage,
+            "markdown_events": coverage["markdown_events"],
+            "total_events": coverage["total_events"],
+            "extractor_counts": coverage["extractor_counts"],
         }
 
     def _read_chromium(
@@ -1265,8 +1423,8 @@ class BrowserHistoryCollector:
             cursor={"bookmarks": len(bm_events)},
         )
 
-    def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> SyncReport:
-        report = SyncReport(collector=self.name, source=self.source)
+    def sync(self, sink: HubSink, checkpoints: CheckpointBackend) -> BrowserSyncReport:
+        report = BrowserSyncReport(collector=self.name, source=self.source)
         default_since_ms = int((time.time() - self.since_days * 86_400.0) * 1000)
         latest_watermark_ms = 0
         policy = self._load_policy()
@@ -1277,6 +1435,8 @@ class BrowserHistoryCollector:
         permission_skipped: list[str] = []
         readable_sources = 0
         enrich_budget = int(policy.get("max_enrich_per_sync", 15)) if policy.get("enrich_public_bodies") else 0
+        batch_timeout_s = _clamp_float(policy.get("enrich_batch_timeout_s"), default=25.0, low=3.0, high=60.0)
+        enrich_deadline = time.monotonic() + batch_timeout_s
         enriched_urls: set[str] = set()
 
         for src in self._sources():
@@ -1365,8 +1525,25 @@ class BrowserHistoryCollector:
                             policy=policy,
                             remaining_budget=enrich_budget,
                             seen_urls=enriched_urls,
+                            batch_deadline=enrich_deadline,
                         )
                         enrich_budget = max(0, enrich_budget - spent)
+                    for ev in events:
+                        if ev.kind in {"page_visit", "page_read", "page_pin"}:
+                            report.total_events += 1
+                            explicit_fmt = str(
+                                ev.content.get("format") or ev.context.get("format") or ""
+                            ).strip().lower()
+                            is_md = (
+                                explicit_fmt == "markdown"
+                                if explicit_fmt
+                                else bool(ev.context.get("body_enriched"))
+                            )
+                            if is_md:
+                                report.markdown_events += 1
+                                ext = str(ev.context.get("extractor") or "").strip()
+                                if ext:
+                                    report.extractor_counts[ext] = report.extractor_counts.get(ext, 0) + 1
                     res = sink.emit_batch(self.name, events)
                     report.events_emitted += len(events)
                     report.add_receipt(res)

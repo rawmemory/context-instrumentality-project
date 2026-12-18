@@ -1,3 +1,14 @@
+export type ExtractorKind =
+  | 'native_markdown'
+  | 'defuddle'
+  | 'readability'
+  | 'spa_container'
+  | 'json_ld'
+  | 'dom_markdown'
+  | 'dom_fallback';
+
+export type ContentFormat = 'markdown' | 'plain_text';
+
 export interface Excerpt {
   text: string;
   kind: 'selection' | 'copy' | 'note';
@@ -18,6 +29,7 @@ export interface BrowserRawEvent {
     url: string;
     url_norm: string;
     text: string;
+    format?: ContentFormat;
     summary?: string;
     author?: string;
     site?: string;
@@ -28,8 +40,10 @@ export interface BrowserRawEvent {
     dwell_ms: number;
     scroll_depth: number;
     curation_tier: 'raw' | 'auto_curated' | 'pinned';
-    extractor: 'defuddle' | 'readability' | 'spa_container' | 'json_ld' | 'dom_fallback';
+    format?: ContentFormat;
+    extractor: ExtractorKind;
     word_count: number;
+    markdown_source_url?: string;
     capture_trigger?: 'implicit_dwell' | 'implicit_selection' | 'implicit_copy' | 'manual_pin' | 'active_selection';
     parent_source_id?: string;
     interactions?: {
@@ -128,6 +142,7 @@ export interface PageLiveStatus {
   hasSelection?: boolean;
   selectionPreview?: string;
   lastExtractor?: string;
+  lastFormat?: ContentFormat;
   lastWordCount?: number;
   lastSkipReason?: string;
 }

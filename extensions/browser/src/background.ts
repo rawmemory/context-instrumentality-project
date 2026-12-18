@@ -707,6 +707,19 @@ if (typeof chrome !== 'undefined' && chrome.tabs?.onActivated) {
   });
 }
 
+if (typeof chrome !== 'undefined' && chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (!changeInfo.url || tab.incognito) return;
+    if (!/^https?:\/\//i.test(changeInfo.url)) return;
+    chrome.tabs
+      .sendMessage(tabId, {
+        type: 'SPA_URL_CHANGED',
+        url: changeInfo.url,
+      })
+      .catch(() => {});
+  });
+}
+
 if (typeof chrome !== 'undefined' && chrome.idle?.onStateChanged) {
   chrome.idle.onStateChanged.addListener((state) => {
     userActive = state === 'active';
