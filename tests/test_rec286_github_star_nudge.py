@@ -221,6 +221,16 @@ def test_corrupt_json_fails_closed_with_backup_without_overwriting_on_get(tmp_pa
     assert res2["reason"] == "corrupt_state"
     assert list(hub_dir2.glob("ui_nudges.json.corrupt-*"))
 
+    # Non-numeric top-level version fails closed with backup rather than raising ValueError.
+    hub_dir3 = tmp_path / "version_corrupt_hub"
+    store3 = HubStore(hub_dir3)
+    path3 = ui_nudges_path(hub_dir3)
+    path3.write_text(json.dumps({"version": "bad", "github_star": {"status": "eligible"}}), encoding="utf-8")
+    res3 = evaluate_github_star_nudge(hub_dir3, store3, allow_in_pytest=True, home_dir=fake_home)
+    assert res3["show"] is False
+    assert res3["reason"] == "corrupt_state"
+    assert list(hub_dir3.glob("ui_nudges.json.corrupt-*"))
+
     # Explicit POST action recovers atomically after backup.
     post_res = apply_github_star_action(hub_dir, "dismiss")
     assert post_res["ok"] is True
@@ -742,6 +752,14 @@ async function bootWorkbench(nudgePayload, opts = {}) {
   const hiddenOnCmdk = card2.classList.contains("hidden");
   cmdk.classList.add("hidden");
 
+  // Native <dialog open> -> card MUST hide
+  const nativeDlg = doc2.createElement("dialog");
+  nativeDlg.setAttribute("open", "");
+  doc2.body.appendChild(nativeDlg);
+  s2.win.__rmStarNudge.syncVisibility();
+  const hiddenOnNativeDialog = card2.classList.contains("hidden");
+  nativeDlg.remove();
+
   // Blocking silent error prompt -> card MUST hide
   const errEl = doc2.createElement("div");
   errEl.id = "rmSilentErrorPrompt";
@@ -821,6 +839,7 @@ async function bootWorkbench(nudgePayload, opts = {}) {
     hiddenOnFeedbackModal,
     hiddenOnOnboarding,
     hiddenOnCmdk,
+    hiddenOnNativeDialog,
     hiddenOnError,
     restoredAfterClear,
     starAction: starPost ? starPost.body.action : null,
@@ -847,6 +866,7 @@ async function bootWorkbench(nudgePayload, opts = {}) {
     assert res["hiddenOnFeedbackModal"] is True
     assert res["hiddenOnOnboarding"] is True
     assert res["hiddenOnCmdk"] is True
+    assert res["hiddenOnNativeDialog"] is True
     assert res["hiddenOnError"] is True
     assert res["restoredAfterClear"] is True
     assert res["starAction"] == "star"

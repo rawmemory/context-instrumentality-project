@@ -16,6 +16,7 @@
     ".modal",
     ".chub-preview-backdrop",
     "[role='dialog']",
+    "dialog[open]",
     "#rmSilentErrorPrompt",
     ".rm-bug-prompt",
     ".toast.show.is-error",
@@ -30,6 +31,7 @@
     ".cmdk-bg",
     ".modal",
     ".chub-preview-backdrop",
+    "dialog",
     "#toast",
   ].join(", ");
 
@@ -156,7 +158,7 @@
     for (let i = 0; i < overlays.length; i += 1) {
       observer.observe(overlays[i], {
         attributes: true,
-        attributeFilter: ["class", "style", "hidden", "aria-hidden"],
+        attributeFilter: ["class", "style", "hidden", "aria-hidden", "open"],
       });
     }
   }

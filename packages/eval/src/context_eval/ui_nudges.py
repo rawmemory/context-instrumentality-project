@@ -201,16 +201,23 @@ def _load_nudges_doc_locked(path: Path) -> tuple[dict[str, Any] | None, dict[str
         default_gs = _default_github_star_state()
         return {"version": 1, "github_star": default_gs}, default_gs, False, False
 
+    raw_version = raw.get("version")
+    parsed_version = _safe_nonneg_int(raw_version) if raw_version is not None else 1
+    if parsed_version is None:
+        backup_corrupt_file(path)
+        return None, None, True, True
+    version = parsed_version or 1
+
     if "github_star" not in raw:
         default_gs = _default_github_star_state()
-        doc = {**raw, "version": int(raw.get("version") or 1), "github_star": default_gs}
+        doc = {**raw, "version": version, "github_star": default_gs}
         return doc, default_gs, True, False
 
     gs, entry_corrupt = _normalize_github_star_entry(raw.get("github_star"))
     if entry_corrupt or gs is None:
         backup_corrupt_file(path)
         return None, None, True, True
-    doc = {**raw, "version": int(raw.get("version") or 1), "github_star": gs}
+    doc = {**raw, "version": version, "github_star": gs}
     return doc, gs, True, False
 
 
