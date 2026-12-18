@@ -903,3 +903,200 @@ def test_mobile_sync_retries_transient_409_and_honors_privacy_pause_and_non_409(
     finally:
         store.close()
 
+
+def test_mobile_publish_handles_icloud_dataless_owned_files_safely(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import os
+    import stat
+    import subprocess
+    import time
+
+    import pytest
+
+    from context_hub import cloud_files, mobile_publish
+    from context_hub.store import HubStoreError
+
+    store = HubStore(tmp_path / "hub")
+    # Anchor output under fake ~/Library/Mobile Documents so strict iCloud path guard is exercised
+    fake_icloud_root = tmp_path / "Library" / "Mobile Documents"
+    out = fake_icloud_root / "iCloud~test~app" / "Documents" / "RawMemory"
+    out.mkdir(parents=True)
+    monkeypatch.setattr(mobile_publish, "_icloud_drive_root", lambda: fake_icloud_root.resolve())
+    try:
+        ids = _seed_store(store)
+        first = export_mobile_snapshot(store, out)
+        assert first["ok"] is True
+
+        manifest_path = out / "snapshot_manifest.json"
+        memory_md_path = out / "MEMORY.md"
+        person_path = out / "people" / "alex-lin.md"
+        assert manifest_path.is_file() and memory_md_path.is_file() and person_path.is_file()
+
+        dataless_paths: set[Path] = {manifest_path, memory_md_path}
+        hardlink_paths: set[Path] = set()
+        real_stat = Path.stat
+        sf_dataless = getattr(stat, "SF_DATALESS", 0x40000000)
+
+        class _FakeStat:
+            def __init__(self, inner: os.stat_result, *, dataless: bool, nlink: int | None = None) -> None:
+                self._inner = inner
+                self.st_flags = (getattr(inner, "st_flags", 0) | sf_dataless) if dataless else getattr(inner, "st_flags", 0)
+                self.st_nlink = nlink if nlink is not None else inner.st_nlink
+
+            def __getattr__(self, item: str):
+                return getattr(self._inner, item)
+
+        def _fake_stat(self: Path, *, follow_symlinks: bool = True):
+            st = real_stat(self, follow_symlinks=follow_symlinks)
+            if self in dataless_paths or self in hardlink_paths:
+                return _FakeStat(
+                    st,
+                    dataless=(self in dataless_paths),
+                    nlink=2 if self in hardlink_paths else None,
+                )
+            return st
+
+        monkeypatch.setattr(Path, "stat", _fake_stat)
+
+        # 1. Re-export with unchanged MEMORY.md (dataless, matching byte size) and changed
+        # snapshot_manifest.json (dataless, exported_at_ms changes): MEMORY.md stays dataless,
+        # while snapshot_manifest.json is hydrated via prewarm before the SQLite write lock.
+        real_materialize = mobile_publish._materialize_owned_cloud_file
+        hydrated: list[str] = []
+
+        def _fake_materialize(path: Path, *, timeout_seconds: float = 5.0, deadline: float | None = None):
+            del timeout_seconds, deadline
+            hydrated.append(path.name)
+            dataless_paths.discard(path)
+            return cloud_files.local_file_stat(path)
+
+        monkeypatch.setattr(mobile_publish, "_materialize_owned_cloud_file", _fake_materialize)
+        second = export_mobile_snapshot(store, out)
+        assert second["ok"] is True
+        assert hydrated == ["snapshot_manifest.json"]
+        assert memory_md_path in dataless_paths
+
+        # 2. Externally edited dataless file (size changed) must NOT take unchanged skip -> fails 409!
+        dataless_paths.discard(memory_md_path)
+        orig_mem = memory_md_path.read_text(encoding="utf-8")
+        memory_md_path.write_text(orig_mem + "\nexternal edit", encoding="utf-8")
+        dataless_paths.add(memory_md_path)
+        hydrated.clear()
+        with pytest.raises(HubStoreError, match="edited outside Raw Memory"):
+            export_mobile_snapshot(store, out)
+        assert "MEMORY.md" in hydrated
+        assert "external edit" in memory_md_path.read_text(encoding="utf-8")
+        # Restore original MEMORY.md
+        memory_md_path.write_text(orig_mem, encoding="utf-8")
+
+        # 3. Interrupted journal (len(prior[name]) == 2) on dataless file bypasses unchanged skip
+        receipt_key = hashlib.sha256(str(out.resolve()).encode()).hexdigest()
+        receipt_path = store.data_dir / "mobile_exports" / f"{receipt_key}.json"
+        rec_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+        rec_doc["MEMORY.md"] = [rec_doc["MEMORY.md"][0], "0" * 64]
+        receipt_path.write_text(json.dumps(rec_doc), encoding="utf-8")
+        dataless_paths.add(memory_md_path)
+        hydrated.clear()
+        assert export_mobile_snapshot(store, out)["ok"] is True
+        assert "MEMORY.md" in hydrated
+
+        # 4. Privacy revocation making a dataless owned file stale hydrates, verifies SHA, then prunes!
+        dataless_paths.add(person_path)
+        store.update_raw_privacy(ids["ev_pub"], "local_only")
+        hydrated.clear()
+        revoked = export_mobile_snapshot(store, out)
+        assert revoked["ok"] is True
+        assert "alex-lin.md" in hydrated
+        assert not person_path.exists()
+
+        # 5. Hardlink (st_nlink > 1) on dataless file fails 409 without hydrating
+        dataless_paths.add(manifest_path)
+        hardlink_paths.add(manifest_path)
+        hydrated.clear()
+        with pytest.raises(HubStoreError, match="Unmanaged or unavailable"):
+            export_mobile_snapshot(store, out)
+        assert hydrated == []
+        hardlink_paths.discard(manifest_path)
+
+        # 6. Offline / failed materialization on changed owned file fails closed with 409
+        dataless_paths.add(manifest_path)
+        monkeypatch.setattr(
+            mobile_publish,
+            "_materialize_owned_cloud_file",
+            lambda _p, timeout_seconds=5.0, deadline=None: None,
+        )
+        with pytest.raises(HubStoreError, match="Unmanaged or unavailable"):
+            export_mobile_snapshot(store, out)
+
+        # 7. Unmanaged dataless file (not in local receipt) fails closed with 409 without hydrating
+        out2 = fake_icloud_root / "iCloud~test~app" / "Documents" / "Unmanaged"
+        out2.mkdir(parents=True)
+        unmanaged_mem = out2 / "MEMORY.md"
+        unmanaged_mem.write_text("user notes", encoding="utf-8")
+        dataless_paths.add(unmanaged_mem)
+        called_unmanaged: list[str] = []
+        monkeypatch.setattr(
+            mobile_publish,
+            "_materialize_owned_cloud_file",
+            lambda p, timeout_seconds=5.0, deadline=None: called_unmanaged.append(p.name) or None,
+        )
+        with pytest.raises(HubStoreError, match="Unmanaged or unavailable"):
+            export_mobile_snapshot(store, out2)
+        assert called_unmanaged == []
+    finally:
+        store.close()
+
+    # 8. Direct tests for real `_materialize_owned_cloud_file` guards & brctl invocation
+    dataless_paths.clear()
+    monkeypatch.setattr(mobile_publish, "_materialize_owned_cloud_file", real_materialize)
+    outside = tmp_path / "Mobile Documents" / "not_real_icloud.json"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("{}", encoding="utf-8")
+    assert mobile_publish._materialize_owned_cloud_file(outside) is None
+
+    target = fake_icloud_root / "iCloud~test~app" / "Documents" / "RawMemory" / "snapshot_manifest.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(mobile_publish, "_resolve_brctl", lambda: "/usr/bin/brctl")
+
+    # 8a. Non-zero brctl exit returns immediately without sleeping 3s
+    seen_argv: list[list[str]] = []
+
+    def _fail_brctl(argv, **_kwargs):
+        seen_argv.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "offline")
+
+    monkeypatch.setattr(mobile_publish.subprocess, "run", _fail_brctl)
+    dataless_only = {target}
+    real_lfs = mobile_publish.local_file_stat
+    monkeypatch.setattr(
+        mobile_publish,
+        "local_file_stat",
+        lambda p: None if p in dataless_only else real_lfs(p),
+    )
+    t0 = time.monotonic()
+    assert mobile_publish._materialize_owned_cloud_file(target, timeout_seconds=4.0) is None
+    assert (time.monotonic() - t0) < 1.0
+    assert seen_argv == [["/usr/bin/brctl", "download", "--", str(target.resolve())]]
+
+    # 8b. Successful brctl hydration materializes target and returns stat
+    def _ok_brctl(argv, **_kwargs):
+        dataless_only.discard(target)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mobile_publish.subprocess, "run", _ok_brctl)
+    assert mobile_publish._materialize_owned_cloud_file(target, timeout_seconds=4.0) is not None
+
+    # 8c. Parent directory replaced with symlink during hydration raises 400
+    sym_dir = fake_icloud_root / "iCloud~test~app" / "Documents" / "SymDir"
+    sym_target = tmp_path / "escape_dir"
+    sym_target.mkdir()
+    sym_dir.symlink_to(sym_target)
+    sym_file = sym_dir / "snapshot_manifest.json"
+    with pytest.raises(HubStoreError, match="symlink"):
+        mobile_publish._materialize_owned_cloud_file(sym_file, timeout_seconds=1.0)
+
+
+

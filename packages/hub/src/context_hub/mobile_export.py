@@ -44,7 +44,7 @@ from .markdown_sync import cap_markdown_index
 from .mobile_feedback import process_mobile_feedback_queues as process_mobile_feedback_queues
 from .mobile_grounding import commitment_versions, snapshot_index
 from .mobile_publish import assert_no_symlink as _assert_not_symlink
-from .mobile_publish import publish_snapshot
+from .mobile_publish import prewarm_owned_cloud_files, publish_snapshot
 from .models import now_ms
 from .privacy import redact_sensitive_text
 from .store import HubStore, HubStoreError
@@ -381,12 +381,13 @@ def export_mobile_snapshot(
         version = watcher.execute("PRAGMA data_version").fetchone()[0] if watcher else None
         stage = Path(tmp).resolve()
         result = _render_snapshot(store, stage, max_days=max_days)
+        prewarm_owned_cloud_files(store.data_dir, stage, resolved_out)
         with store._tx(not store.read_only):
             if watcher and version != watcher.execute("PRAGMA data_version").fetchone()[0]:
                 raise HubStoreError(
                     "Raw Memory changed while preparing mobile snapshot. Retry sync.", 409
                 )
-            result.update(publish_snapshot(store.data_dir, stage, resolved_out))
+            result.update(publish_snapshot(store.data_dir, stage, resolved_out, allow_hydrate=False))
         return result
 
 

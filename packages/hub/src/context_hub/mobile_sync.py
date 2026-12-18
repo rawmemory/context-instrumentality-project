@@ -145,7 +145,8 @@ def export_mobile_snapshot_with_retry(
         try:
             return export_mobile_snapshot(store, out, max_days=max_days)
         except HubStoreError as exc:
-            if exc.status != 409 or attempt + 1 >= attempts:
+            is_transient = exc.status == 409 and "changed while preparing" in str(exc).lower()
+            if not is_transient or attempt + 1 >= attempts:
                 raise
             if retry_delay_s > 0:
                 time.sleep(retry_delay_s)
