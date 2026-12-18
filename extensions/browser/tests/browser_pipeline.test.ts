@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildFallbackActiveClipEvent,
   handleReportActiveTabMessage,
@@ -8,9 +8,21 @@ import {
   revokeEventFromHub,
 } from '../src/background';
 import { fillFieldsInDocument } from '../src/blind_fill';
-import { buildActiveClipEvent, buildExcerptEvent, clipActiveSelection } from '../src/content';
+import {
+  buildActiveClipEvent,
+  buildExcerptEvent,
+  clipActiveSelection,
+  isSameDocumentAnchorOnlyChange,
+  shouldEmitMarkdownUpgrade,
+  SpaSettlementWatcher,
+} from '../src/content';
 import { EffectiveDwellTracker } from '../src/dwell';
-import { extractPageArticle } from '../src/extractor';
+import {
+  extractCleanMarkdownFromRoot,
+  extractPageArticle,
+  extractPageArticleAsync,
+  findSameOriginMarkdownAlternates,
+} from '../src/extractor';
 import {
   canonicalizeUrl,
   containsInlineSecret,
@@ -1037,5 +1049,373 @@ describe('REC-262 Active Tab correlation telemetry sanitization & reporting', ()
     expect(rDup.reason).toBe('dedup_throttled');
     expect(posted).toHaveLength(1);
     resetActiveTabStateForTest();
+  });
+});
+
+describe('REC-287 Native Markdown First, Full-Fidelity HTML->MD & SPA Settlement', () => {
+  afterEach(() => {
+    document.head.innerHTML = '';
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+  });
+
+  it('preserves full-fidelity GFM Markdown: H1-H6, inline styles, tables, nested/task lists, code langs, blockquotes, links & images', () => {
+    document.title = 'Full-Fidelity Spec';
+    document.body.innerHTML = `
+      <nav><a href="/">Navbar Home</a></nav>
+      <style>.hidden-css { color: red; }</style>
+      <script id="__NEXT_DATA__" type="application/json">{"props":{"secret":"never_leak"}}</script>
+      <main>
+        <article>
+          <h1>Architecture Specification</h1>
+          <h2>Core Pipeline</h2>
+          <h3>Stage Three</h3>
+          <h4>Stage Four</h4>
+          <h5>Stage Five</h5>
+          <h6>Stage Six</h6>
+          <p>
+            Use <strong>bold emphasis</strong>, <em>italic text</em>, <del>deprecated flow</del>,
+            inline <code>recall_memory</code>, and backtick code <code>a \`b\` c</code>.
+            Read the <a href="/docs/guide">Relative Guide</a>, avoid
+            <a href="javascript:alert(1)">Unsafe JS</a> and
+            <a href="data:text/html,evil">Unsafe Data</a>, and redact
+            sk-proj-abcdefghijklmnopqrstuvwxyz123456 cleanly.
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th align="left">Component</th>
+                <th style="text-align: center">Mode</th>
+                <th align="right">Latency</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>WebReader</strong></td>
+                <td><code>a | b</code></td>
+                <td>12ms</td>
+              </tr>
+              <tr>
+                <td>MV3 Extension</td>
+                <td>Live DOM</td>
+                <td>4ms</td>
+              </tr>
+            </tbody>
+          </table>
+          <ol start="2">
+            <li>
+              Second step
+              <ul>
+                <li>Nested unordered A</li>
+                <li>
+                  Nested unordered B
+                  <ol>
+                    <li>Deep ordered step</li>
+                  </ol>
+                </li>
+              </ul>
+            </li>
+            <li>Third step</li>
+          </ol>
+          <ul>
+            <li><input type="checkbox" checked /> Shipped native Markdown negotiation</li>
+            <li><p><input type="checkbox" /> Verify SPA delayed renders</p></li>
+          </ul>
+          <pre><button>Copy</button><code class="language-typescript">function greet(name: string): string {\n  return \`hello \${name}\`;\n}</code></pre>
+          <div class="highlight highlight-source-python"><pre><code>def triple_ticks():\n    return "\`\`\`md\`\`\`"</code></pre></div>
+          <blockquote>
+            <p>First blockquote paragraph explaining immutable L0 raw logs.</p>
+            <p>Second blockquote paragraph separated cleanly across paragraphs.</p>
+          </blockquote>
+          <figure>
+            <img src="/assets/architecture.png" alt="Raw Memory Pipeline Diagram" width="800" height="420" />
+            <figcaption>Figure 1: End-to-end local-first pipeline.</figcaption>
+          </figure>
+          <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/lazy-chart.png" alt="Lazy Loaded Chart" width="640" height="320" />
+          <img src="https://tracker.example.com/pixel.gif" alt="Tracker" width="1" height="1" />
+          <img src="https://cdn.example.com/tiny.png" alt="Styled Pixel" style="width: 1px; height: 1px" />
+          <img src="data:image/png;base64,iVBORw0KGgo=" alt="Base64 Blob" />
+          <img src="/icons/star.svg" alt="" width="16" height="16" />
+          <img src="/icons/arrow.svg" alt="icon" width="16" height="16" />
+        </article>
+      </main>
+      <footer>Footer Copyright</footer>
+    `;
+
+    const extracted = extractPageArticle(document, 'https://docs.example.org/specs/v2/intro');
+    expect(extracted.format).toBe('markdown');
+    const md = extracted.markdown;
+
+    // Headings H1-H6
+    expect(md).toContain('# Architecture Specification');
+    expect(md).toContain('## Core Pipeline');
+    expect(md).toContain('### Stage Three');
+    expect(md).toContain('#### Stage Four');
+    expect(md).toContain('##### Stage Five');
+    expect(md).toContain('###### Stage Six');
+
+    // Inline formatting
+    expect(md).toContain('**bold emphasis**');
+    expect(md).toContain('*italic text*');
+    expect(md).toContain('~~deprecated flow~~');
+    expect(md).toContain('`recall_memory`');
+    expect(md).toContain('``a `b` c``');
+
+    // Links: relative resolved to absolute https://; unsafe schemes stripped
+    expect(md).toContain('[Relative Guide](https://docs.example.org/docs/guide)');
+    expect(md).not.toContain('javascript:');
+    expect(md).not.toContain('data:text/html');
+    expect(md).toContain('Unsafe JS');
+
+    // Valid GFM table with pipe edges, alignment separator row, and escaped pipe
+    expect(md).toContain('| Component | Mode | Latency |');
+    expect(md).toContain('| :--- | :---: | ---: |');
+    expect(md).toContain('| **WebReader** | `a \\| b` | 12ms |');
+    expect(md).toContain('| MV3 Extension | Live DOM | 4ms |');
+
+    // Multi-level nested ordered/unordered lists + task checkboxes
+    expect(md).toContain('2. Second step');
+    expect(md).toContain('   - Nested unordered A');
+    expect(md).toContain('     1. Deep ordered step');
+    expect(md).toContain('3. Third step');
+    expect(md).toContain('- [x] Shipped native Markdown negotiation');
+    expect(md).toContain('- [ ] Verify SPA delayed renders');
+
+    // Fenced code blocks preserving language, indentation, dynamic 4-tick fence, no Copy button leak
+    expect(md).toContain('```typescript\nfunction greet(name: string): string {\n  return `hello ${name}`;\n}\n```');
+    expect(md).toContain('````python\ndef triple_ticks():\n    return "```md```"\n````');
+    expect(md).not.toContain('\nCopy\n');
+
+    // Multi-paragraph blockquote
+    expect(md).toContain(
+      '> First blockquote paragraph explaining immutable L0 raw logs.\n>\n> Second blockquote paragraph separated cleanly across paragraphs.',
+    );
+
+    // Meaningful images preserved (relative + lazy data-src), trackers/empty-alt/data URIs filtered
+    expect(md).toContain('![Raw Memory Pipeline Diagram](https://docs.example.org/assets/architecture.png)');
+    expect(md).toContain('![Lazy Loaded Chart](https://docs.example.org/assets/lazy-chart.png)');
+    expect(md).not.toContain('pixel.gif');
+    expect(md).not.toContain('tiny.png');
+    expect(md).not.toContain('data:image/png');
+    expect(md).not.toContain('star.svg');
+    expect(md).not.toContain('arrow.svg');
+
+    // Zero script/style/boilerplate/secret leaks
+    expect(md).not.toContain('__NEXT_DATA__');
+    expect(md).not.toContain('never_leak');
+    expect(md).not.toContain('Navbar Home');
+    expect(md).not.toContain('Footer Copyright');
+    expect(md).not.toContain('sk-proj-abcdefghijklmnopqrstuvwxyz');
+    expect(md).toContain('[REDACTED_SECRET]');
+  });
+
+  it('prefers same-origin <link rel="alternate" type="text/markdown"> with zero-cookie fetch and rejects unsafe alternates', async () => {
+    document.title = 'Docs HTML Shell';
+    document.head.innerHTML = `
+      <base href="https://evil.example.net/" />
+      <link rel="alternate" type="text/markdown" href="https://evil.example.net/steal.md" />
+      <link rel="alternate" type="text/markdown" href="http://docs.example.org/downgrade.md" />
+      <link rel="alternate" type="text/markdown" href="https://docs.example.org:8443/port.md" />
+      <link rel="alternate" type="text/markdown" href="/guides/memory.md?token=secret123" />
+      <link rel="alternate" type="text/markdown" href="/guides/memory.md" />
+    `;
+    document.body.innerHTML = `<article><h1>Fallback HTML</h1><p>Fallback HTML content with enough words to render if needed cleanly.</p></article>`;
+
+    const alts = findSameOriginMarkdownAlternates(document, 'https://docs.example.org/guides/memory');
+    expect(alts).toEqual(['https://docs.example.org/guides/memory.md']);
+
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      fetchCalls.push({ url: String(input), init });
+      return new Response(
+        [
+          '---',
+          'title: Native Markdown Guide',
+          'author: Docs Team',
+          'description: Authoritative Markdown source served cleanly.',
+          '---',
+          '',
+          '# Native Markdown Guide',
+          '',
+          'This document is served directly as **text/markdown** with secret sk-proj-abcdefghijklmnopqrstuvwxyz123456 redacted.',
+        ].join('\n'),
+        { status: 200, headers: { 'Content-Type': 'text/markdown; charset=utf-8' } },
+      );
+    };
+
+    const res = await extractPageArticleAsync(document, 'https://docs.example.org/guides/memory', {
+      fetchFn: mockFetch,
+    });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].url).toBe('https://docs.example.org/guides/memory.md');
+    expect(fetchCalls[0].init?.credentials).toBe('omit');
+    expect(fetchCalls[0].init?.mode).toBe('same-origin');
+    expect(fetchCalls[0].init?.redirect).toBe('error');
+    expect(res.format).toBe('markdown');
+    expect(res.extractor).toBe('native_markdown');
+    expect(res.markdownSourceUrl).toBe('https://docs.example.org/guides/memory.md');
+    expect(res.title).toBe('Native Markdown Guide');
+    expect(res.author).toBe('Docs Team');
+    expect(res.markdown).toContain('**text/markdown**');
+    expect(res.markdown).toContain('[REDACTED_SECRET]');
+    expect(res.markdown).not.toContain('sk-proj-abcdefghijklmnopqrstuvwxyz');
+
+    // Non-markdown alternate response (e.g. text/html error page) cleanly falls back to HTML->MD
+    const htmlFallbackFetch: typeof fetch = async () =>
+      new Response('<html><body>Not Markdown</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    const fallback = await extractPageArticleAsync(document, 'https://docs.example.org/guides/memory', {
+      fetchFn: htmlFallbackFetch,
+    });
+    expect(fallback.format).toBe('markdown');
+    expect(fallback.extractor).not.toBe('native_markdown');
+    expect(fallback.markdown).toContain('Fallback HTML content');
+  });
+
+  it('extracts native Markdown from raw .md views and dom_markdown from rendered .markdown-body views', () => {
+    // 1. Raw `.md` code-hosting view (<textarea id="read-only-cursor-text-area">)
+    document.title = 'README.md';
+    document.body.innerHTML = `
+      <textarea id="read-only-cursor-text-area"># Raw Memory\n\nLocal-first personal memory engine with **zero** cloud lock-in and evidence provenance.</textarea>
+    `;
+    const rawMd = extractPageArticle(document, 'https://github.com/rawmemory/repo/blob/main/README.md');
+    expect(rawMd.format).toBe('markdown');
+    expect(rawMd.extractor).toBe('native_markdown');
+    expect(rawMd.markdown).toContain('# Raw Memory');
+    expect(rawMd.markdown).toContain('**zero** cloud lock-in');
+
+    // 2. Rendered `.markdown-body` document view
+    document.body.innerHTML = `
+      <div id="readme">
+        <article class="markdown-body">
+          <h1>Connector SDK</h1>
+          <p>Build platform-neutral connectors using <code>POST /api/v2/events/batch</code>.</p>
+          <table>
+            <thead><tr><th>Field</th><th>Required</th></tr></thead>
+            <tbody><tr><td>source</td><td>Yes</td></tr></tbody>
+          </table>
+        </article>
+      </div>
+    `;
+    const rendered = extractPageArticle(document, 'https://github.com/rawmemory/repo');
+    expect(rendered.format).toBe('markdown');
+    expect(rendered.extractor).toBe('dom_markdown');
+    expect(rendered.markdown).toContain('# Connector SDK');
+    expect(rendered.markdown).toContain('| Field | Required |\n| --- | --- |\n| source | Yes |');
+  });
+
+  it('handles SPA route changes, ToC anchor jumps, bounded async settlement, and anti-starvation without duplicates', async () => {
+    // 1. Same-document ToC anchor vs real SPA route / hash-router route
+    expect(
+      isSameDocumentAnchorOnlyChange(
+        'https://docs.example.org/guide#intro',
+        'https://docs.example.org/guide#install',
+      ),
+    ).toBe(true);
+    expect(
+      isSameDocumentAnchorOnlyChange(
+        'https://docs.example.org/guide',
+        'https://docs.example.org/api',
+      ),
+    ).toBe(false);
+    expect(
+      isSameDocumentAnchorOnlyChange(
+        'https://app.example.org/#/docs/a',
+        'https://app.example.org/#/docs/b',
+      ),
+    ).toBe(false);
+
+    // 2. Upgrade & duplicate suppression guard
+    expect(
+      shouldEmitMarkdownUpgrade({
+        captured: true,
+        capturedCharCount: 200,
+        capturedHash: 'same',
+        capturedExtractor: 'dom_markdown',
+        nextMarkdown: 'short',
+        nextExtractor: 'dom_markdown',
+      }),
+    ).toBe(false);
+    const shortMd = 'Short shell paragraph waiting for async hydration to finish.';
+    const richMd = `${shortMd}\n\n${'Hydrated detailed architecture section with full Markdown tables and examples. '.repeat(8)}`;
+    expect(
+      shouldEmitMarkdownUpgrade({
+        captured: true,
+        capturedCharCount: shortMd.length,
+        capturedHash: stableShortHash(shortMd),
+        capturedExtractor: 'dom_markdown',
+        nextMarkdown: shortMd,
+        nextExtractor: 'dom_markdown',
+      }),
+    ).toBe(false);
+    expect(
+      shouldEmitMarkdownUpgrade({
+        captured: true,
+        capturedCharCount: shortMd.length,
+        capturedHash: stableShortHash(shortMd),
+        capturedExtractor: 'dom_markdown',
+        nextMarkdown: richMd,
+        nextExtractor: 'spa_container',
+      }),
+    ).toBe(true);
+
+    // 3. SpaSettlementWatcher: debounces bursts, honors maxWait anti-starvation, ignores own extension nodes, detects URL switch
+    vi.useFakeTimers();
+    document.body.innerHTML = `<div id="app"></div><div id="context-hub-contextual-sidebar-host"></div>`;
+    let liveUrl = 'https://spa.example.org/docs/page-1';
+    let settledCount = 0;
+    const urlChanges: string[] = [];
+
+    const watcher = new SpaSettlementWatcher({
+      debounceMs: 400,
+      maxWaitMs: 1200,
+      getUrl: () => liveUrl,
+      shouldSchedule: () => true,
+      isComplete: () => false,
+      onUrlChanged: (next) => urlChanges.push(next),
+      onSettle: () => {
+        settledCount += 1;
+      },
+    });
+    watcher.observe(document.body);
+
+    // Extension overlay mutation MUST NOT trigger settlement
+    document.getElementById('context-hub-contextual-sidebar-host')!.appendChild(document.createElement('span'));
+    await Promise.resolve();
+    vi.advanceTimersByTime(1500);
+    expect(settledCount).toBe(0);
+
+    // Continuous mutations every 250ms (faster than 400ms debounce) MUST still settle at maxWait=1200ms
+    const appEl = document.getElementById('app')!;
+    for (let i = 0; i < 6; i++) {
+      const p = document.createElement('p');
+      p.textContent = `Tick ${i}`;
+      appEl.appendChild(p);
+      await Promise.resolve();
+      vi.advanceTimersByTime(250);
+    }
+    expect(settledCount).toBeGreaterThanOrEqual(1);
+
+    // Main-world SPA URL switch during DOM mutation fires onUrlChanged and cancels stale pending settlement
+    const beforeSwitch = settledCount;
+    liveUrl = 'https://spa.example.org/docs/page-2';
+    const nextNode = document.createElement('article');
+    nextNode.textContent = 'Page 2 content';
+    appEl.appendChild(nextNode);
+    await Promise.resolve();
+    expect(urlChanges).toEqual(['https://spa.example.org/docs/page-2']);
+    vi.advanceTimersByTime(1500);
+    expect(settledCount).toBe(beforeSwitch);
+
+    watcher.disconnect();
+
+    // Direct extractCleanMarkdownFromRoot baseUrl check
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<p>See <a href="./sibling">Sibling</a></p>`;
+    expect(extractCleanMarkdownFromRoot(wrap, { baseUrl: 'https://docs.example.org/a/b' })).toBe(
+      'See [Sibling](https://docs.example.org/a/sibling)',
+    );
   });
 });

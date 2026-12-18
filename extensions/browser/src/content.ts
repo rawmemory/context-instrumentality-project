@@ -13,7 +13,7 @@
 
 import { fillFieldsInDocument } from './blind_fill';
 import { EffectiveDwellTracker } from './dwell';
-import { extractPageArticle } from './extractor';
+import { extractPageArticle, extractPageArticleAsync } from './extractor';
 import {
   canonicalizeUrl,
   containsInlineSecret,
@@ -26,16 +26,23 @@ import type {
   BrowserRawEvent,
   ClipPrivacySetting,
   ClipSelectionResult,
+  ContentFormat,
   Excerpt,
   ExtensionSettings,
+  ExtractorKind,
   PageLiveStatus,
   RelatedItem,
 } from './types';
 
 const SIDEBAR_HOST_ID = 'context-hub-contextual-sidebar-host';
 const CLIP_TOAST_HOST_ID = 'context-hub-clip-toast-host';
+const OWN_EXTENSION_HOST_IDS = new Set([SIDEBAR_HOST_ID, CLIP_TOAST_HOST_ID]);
 const CLIP_TOAST_DURATION_MS = 8_000;
 const MAX_ACTIVE_CLIP_CHARS = 12_000;
+const SPA_DEBOUNCE_MS = 800;
+const SPA_MAX_WAIT_MS = 4_000;
+const SPA_SETTLEMENT_CHAR_TARGET = 600;
+const MAX_UPGRADE_ATTEMPTS = 3;
 
 let settings: ExtensionSettings | null = null;
 let incognito = false;
@@ -46,13 +53,15 @@ let sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(
 let currentUrl = window.location.href;
 let captured = false;
 let capturedCharCount = 0;
+let capturedHash = '';
+let capturedExtractor: ExtractorKind | undefined;
 let upgradeAttempts = 0;
-let emitInFlight = false;
+let inFlightSession: string | null = null;
 let lastExtractor: string | undefined;
+let lastFormat: ContentFormat | undefined;
 let lastWordCount: number | undefined;
 let lastSkipReason: string | undefined;
-let hydrationTimer: number | null = null;
-let domObserver: MutationObserver | null = null;
+let settlementWatcher: SpaSettlementWatcher | null = null;
 let excerpts: Excerpt[] = [];
 let selectionCount = 0;
 let copyCount = 0;
@@ -61,6 +70,166 @@ let lastSelectionText = '';
 let relatedItems: RelatedItem[] = [];
 let clipToastTimer: number | null = null;
 const revokedClipEpochs = new Map<string, number>();
+
+/**
+ * Returns true when two URLs differ ONLY by an in-page document anchor (`#section`),
+ * NOT by path/query or a hash-router SPA route (`#/path` or `#!/path`).
+ */
+export function isSameDocumentAnchorOnlyChange(prevUrl: string, nextUrl: string): boolean {
+  if (prevUrl === nextUrl) return true;
+  try {
+    const a = new URL(prevUrl);
+    const b = new URL(nextUrl);
+    if (a.origin !== b.origin || a.pathname !== b.pathname || a.search !== b.search) {
+      return false;
+    }
+    const isHashRoute = (hash: string): boolean => hash.startsWith('#/') || hash.startsWith('#!/');
+    return !isHashRoute(a.hash) && !isHashRoute(b.hash);
+  } catch {
+    return false;
+  }
+}
+
+export function shouldEmitMarkdownUpgrade(params: {
+  captured: boolean;
+  capturedCharCount: number;
+  capturedHash: string;
+  capturedExtractor?: ExtractorKind;
+  nextMarkdown: string;
+  nextExtractor: ExtractorKind;
+}): boolean {
+  if (!params.captured) return true;
+  const nextHash = stableShortHash(params.nextMarkdown);
+  if (nextHash === params.capturedHash) return false;
+  const nextLen = params.nextMarkdown.length;
+  const upgradedToNative =
+    params.nextExtractor === 'native_markdown' &&
+    params.capturedExtractor !== 'native_markdown' &&
+    nextLen >= Math.max(40, Math.round(params.capturedCharCount * 0.8));
+  if (upgradedToNative) return true;
+  return (
+    params.capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET &&
+    nextLen >= Math.max(400, params.capturedCharCount * 2)
+  );
+}
+
+function isMutationInsideOwnExtension(record: MutationRecord): boolean {
+  let cur: Node | null = record.target;
+  while (cur) {
+    if (cur.nodeType === Node.ELEMENT_NODE && OWN_EXTENSION_HOST_IDS.has((cur as Element).id)) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+export interface SpaSettlementOptions {
+  debounceMs?: number;
+  maxWaitMs?: number;
+  shouldSchedule: () => boolean;
+  isComplete: () => boolean;
+  onUrlChanged?: (nextUrl: string) => void;
+  onSettle: () => void;
+  getUrl?: () => string;
+}
+
+/**
+ * Bounded MutationObserver for SPA async main-content settlement:
+ * - Debounces rapid DOM bursts by `debounceMs` (default 800ms)
+ * - Caps total wait with `maxWaitMs` (default 4000ms) so live timers/spinners never starve capture
+ * - Ignores mutations inside the extension's own Shadow-DOM hosts
+ * - Detects main-world URL changes immediately upon DOM updates
+ */
+export class SpaSettlementWatcher {
+  private observer: MutationObserver | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastKnownUrl: string;
+  private readonly debounceMs: number;
+  private readonly maxWaitMs: number;
+  private readonly opts: SpaSettlementOptions;
+
+  constructor(opts: SpaSettlementOptions) {
+    this.opts = opts;
+    this.debounceMs = Math.max(50, opts.debounceMs ?? SPA_DEBOUNCE_MS);
+    this.maxWaitMs = Math.max(this.debounceMs, opts.maxWaitMs ?? SPA_MAX_WAIT_MS);
+    this.lastKnownUrl = opts.getUrl ? opts.getUrl() : window.location.href;
+  }
+
+  observe(root: Node | null | undefined): void {
+    this.disconnect();
+    if (typeof MutationObserver === 'undefined' || !root) return;
+    this.lastKnownUrl = this.opts.getUrl ? this.opts.getUrl() : window.location.href;
+    this.observer = new MutationObserver((records) => {
+      const liveUrl = this.opts.getUrl ? this.opts.getUrl() : window.location.href;
+      if (liveUrl && liveUrl !== this.lastKnownUrl) {
+        const prev = this.lastKnownUrl;
+        this.lastKnownUrl = liveUrl;
+        if (!isSameDocumentAnchorOnlyChange(prev, liveUrl)) {
+          this.clearTimers();
+          this.opts.onUrlChanged?.(liveUrl);
+          return;
+        }
+      }
+      if (records.length > 0 && records.every(isMutationInsideOwnExtension)) {
+        return;
+      }
+      if (this.opts.isComplete()) {
+        this.disconnect();
+        return;
+      }
+      if (!this.opts.shouldSchedule()) {
+        return;
+      }
+      this.schedule();
+    });
+    this.observer.observe(root, { childList: true, subtree: true });
+  }
+
+  private schedule(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+    }
+    this.debounceTimer = setTimeout(() => {
+      this.flush();
+    }, this.debounceMs);
+
+    if (this.maxWaitTimer === null) {
+      this.maxWaitTimer = setTimeout(() => {
+        this.flush();
+      }, this.maxWaitMs);
+    }
+  }
+
+  private flush(): void {
+    this.clearTimers();
+    if (this.opts.isComplete()) {
+      this.disconnect();
+      return;
+    }
+    this.opts.onSettle();
+  }
+
+  clearTimers(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.maxWaitTimer !== null) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+  }
+
+  disconnect(): void {
+    this.clearTimers();
+    if (this.observer) {
+      this.observer.disconnect();
+      this.observer = null;
+    }
+  }
+}
 
 function updateScrollDepth(): void {
   const docEl = document.documentElement;
@@ -470,24 +639,30 @@ async function emitPageEvent(opts: {
   pinned?: boolean;
   note?: string;
   allowUpgrade?: boolean;
+  syncOnly?: boolean;
 } = {}): Promise<{
   ok: boolean;
   spooled?: boolean;
   wordCount?: number;
   extractor?: string;
+  format?: ContentFormat;
   reason?: string;
 }> {
-  const { force = false, pinned = false, note, allowUpgrade = false } = opts;
+  const { force = false, pinned = false, note, allowUpgrade = false, syncOnly = false } = opts;
   if (incognito || !settings || !settings.enabled) {
     lastSkipReason = incognito ? 'incognito' : 'disabled';
     return { ok: false, reason: lastSkipReason };
   }
   // Never extract current document under a stale URL after an already-completed SPA navigation
-  if (window.location.href && window.location.href !== currentUrl) {
+  if (
+    window.location.href &&
+    window.location.href !== currentUrl &&
+    !isSameDocumentAnchorOnlyChange(currentUrl, window.location.href)
+  ) {
     lastSkipReason = 'url_mismatch';
     return { ok: false, reason: lastSkipReason };
   }
-  if (emitInFlight && !pinned) {
+  if (inFlightSession === sessionKey && !pinned) {
     return { ok: false, reason: 'in_flight' };
   }
   if (isDomainBlocked(currentUrl, settings.blockedDomains)) {
@@ -502,8 +677,8 @@ async function emitPageEvent(opts: {
   }
 
   if (captured && !pinned && allowUpgrade) {
-    if (capturedCharCount >= 350 || upgradeAttempts >= 3) {
-      if (domObserver) domObserver.disconnect();
+    if (capturedCharCount >= SPA_SETTLEMENT_CHAR_TARGET || upgradeAttempts >= MAX_UPGRADE_ATTEMPTS) {
+      settlementWatcher?.disconnect();
       return { ok: false, reason: 'already_captured' };
     }
     upgradeAttempts += 1;
@@ -511,83 +686,120 @@ async function emitPageEvent(opts: {
     return { ok: false, reason: 'already_captured' };
   }
 
-  const article = extractPageArticle(document, currentUrl);
-  lastExtractor = article.extractor;
-  lastWordCount = article.wordCount;
-  if (article.markdown.length < 40 && excerpts.length === 0 && !note) {
-    lastSkipReason = 'content_too_short';
-    return { ok: false, reason: lastSkipReason, wordCount: article.wordCount, extractor: article.extractor };
-  }
-
-  if (captured && !pinned && allowUpgrade) {
-    const isMeaningfulGrowth =
-      capturedCharCount < 350 &&
-      article.markdown.length >= Math.max(400, capturedCharCount * 3);
-    if (!isMeaningfulGrowth) {
-      if (upgradeAttempts >= 3 && domObserver) domObserver.disconnect();
-      return { ok: false, reason: 'already_captured' };
-    }
-  }
-
-  const normUrl = canonicalizeUrl(currentUrl);
-  const bounds = tracker.getBounds();
-  const hasExcerpts = excerpts.length > 0;
-  const cleanNote = note ? redactInlineSecrets(note.trim()).slice(0, 1000) : undefined;
-  const sourceId = pinned && captured
-    ? `${normUrl}#${sessionKey}#pin-${Date.now().toString(36)}`
-    : `${normUrl}#${sessionKey}`;
-
-  const bodyMarkdown = cleanNote
-    ? `[用户批注] ${cleanNote}\n\n${article.markdown}`
-    : article.markdown;
-
-  const event: BrowserRawEvent = {
-    source: 'browser',
-    kind: pinned ? 'page_pin' : 'page_read',
-    t_start: bounds.tStart,
-    t_end: bounds.tEnd,
-    actor: 'self',
-    attention: pinned ? 1.0 : tracker.computeAttention(Date.now(), hasExcerpts),
-    content: {
-      title: article.title,
-      url: normUrl,
-      url_norm: normUrl,
-      text: bodyMarkdown,
-      summary: cleanNote || article.summary,
-      author: article.author,
-      site: article.site,
-      note: cleanNote,
-      excerpts: hasExcerpts ? [...excerpts] : undefined,
-    },
-    context: {
-      dwell_ms: Math.round(dwellMs),
-      scroll_depth: tracker.getScrollDepth(),
-      curation_tier: pinned ? 'pinned' : hasExcerpts ? 'auto_curated' : 'raw',
-      extractor: article.extractor,
-      word_count: article.wordCount,
-      interactions: {
-        selection_count: selectionCount,
-        copy_count: copyCount,
-        highlight_count: excerpts.length,
-      },
-    },
-    provenance: {
-      connector: 'browser-mv3',
-      source_id: sourceId,
-      locator: normUrl,
-    },
-  };
-
-  emitInFlight = true;
+  const captureUrl = currentUrl;
+  const captureSession = sessionKey;
+  inFlightSession = captureSession;
   try {
+    const article = syncOnly
+      ? extractPageArticle(document, captureUrl)
+      : await extractPageArticleAsync(document, captureUrl, {
+          blockedDomains: settings.blockedDomains,
+        });
+
+    // Guard against route change occurring while async extraction (e.g. native Markdown fetch) was in flight
+    if (
+      !syncOnly &&
+      (captureSession !== sessionKey ||
+        captureUrl !== currentUrl ||
+        (window.location.href &&
+          window.location.href !== captureUrl &&
+          !isSameDocumentAnchorOnlyChange(captureUrl, window.location.href)))
+    ) {
+      lastSkipReason = 'url_mismatch';
+      return { ok: false, reason: lastSkipReason };
+    }
+
+    lastExtractor = article.extractor;
+    lastFormat = article.format;
+    lastWordCount = article.wordCount;
+    if (article.markdown.length < 40 && excerpts.length === 0 && !note) {
+      lastSkipReason = 'content_too_short';
+      return {
+        ok: false,
+        reason: lastSkipReason,
+        wordCount: article.wordCount,
+        extractor: article.extractor,
+        format: article.format,
+      };
+    }
+
+    if (captured && !pinned && allowUpgrade) {
+      const shouldUpgrade = shouldEmitMarkdownUpgrade({
+        captured,
+        capturedCharCount,
+        capturedHash,
+        capturedExtractor,
+        nextMarkdown: article.markdown,
+        nextExtractor: article.extractor,
+      });
+      if (!shouldUpgrade) {
+        if (upgradeAttempts >= MAX_UPGRADE_ATTEMPTS) settlementWatcher?.disconnect();
+        return { ok: false, reason: 'already_captured' };
+      }
+    }
+
+    const normUrl = canonicalizeUrl(captureUrl);
+    const bounds = tracker.getBounds();
+    const hasExcerpts = excerpts.length > 0;
+    const cleanNote = note ? redactInlineSecrets(note.trim()).slice(0, 1000) : undefined;
+    const sourceId = pinned && captured
+      ? `${normUrl}#${captureSession}#pin-${Date.now().toString(36)}`
+      : `${normUrl}#${captureSession}`;
+
+    const bodyMarkdown = cleanNote
+      ? `[用户批注] ${cleanNote}\n\n${article.markdown}`
+      : article.markdown;
+
+    const event: BrowserRawEvent = {
+      source: 'browser',
+      kind: pinned ? 'page_pin' : 'page_read',
+      t_start: bounds.tStart,
+      t_end: bounds.tEnd,
+      actor: 'self',
+      attention: pinned ? 1.0 : tracker.computeAttention(Date.now(), hasExcerpts),
+      content: {
+        title: article.title,
+        url: normUrl,
+        url_norm: normUrl,
+        text: bodyMarkdown,
+        format: article.format,
+        summary: cleanNote || article.summary,
+        author: article.author,
+        site: article.site,
+        note: cleanNote,
+        excerpts: hasExcerpts ? [...excerpts] : undefined,
+      },
+      context: {
+        dwell_ms: Math.round(dwellMs),
+        scroll_depth: tracker.getScrollDepth(),
+        curation_tier: pinned ? 'pinned' : hasExcerpts ? 'auto_curated' : 'raw',
+        format: article.format,
+        extractor: article.extractor,
+        word_count: article.wordCount,
+        ...(article.markdownSourceUrl ? { markdown_source_url: article.markdownSourceUrl } : {}),
+        interactions: {
+          selection_count: selectionCount,
+          copy_count: copyCount,
+          highlight_count: excerpts.length,
+        },
+      },
+      provenance: {
+        connector: 'browser-mv3',
+        source_id: sourceId,
+        locator: normUrl,
+      },
+    };
+
     const resp = await chrome.runtime.sendMessage({ type: 'INGEST_EVENT', event });
     const ok = Boolean(resp?.ok || resp?.spooled);
-    if (ok) {
+    if (ok && captureSession === sessionKey) {
       captured = true;
       capturedCharCount = Math.max(capturedCharCount, article.markdown.length);
+      capturedHash = stableShortHash(article.markdown);
+      capturedExtractor = article.extractor;
       lastSkipReason = undefined;
-      if (capturedCharCount >= 350 && domObserver) {
-        domObserver.disconnect();
+      if (capturedCharCount >= SPA_SETTLEMENT_CHAR_TARGET) {
+        settlementWatcher?.disconnect();
       }
     }
     return {
@@ -595,11 +807,14 @@ async function emitPageEvent(opts: {
       spooled: Boolean(resp?.spooled),
       wordCount: article.wordCount,
       extractor: article.extractor,
+      format: article.format,
     };
   } catch {
     return { ok: false, reason: 'runtime_send_failed' };
   } finally {
-    emitInFlight = false;
+    if (inFlightSession === captureSession) {
+      inFlightSession = null;
+    }
   }
 }
 
@@ -788,24 +1003,28 @@ function reportActiveTabPresence(opts?: { isUserCopy?: boolean }): void {
 }
 
 function handleRouteChange(nextUrl: string, flushCurrent = true): void {
-  if (nextUrl === currentUrl) return;
-  if (hydrationTimer !== null) {
-    window.clearTimeout(hydrationTimer);
-    hydrationTimer = null;
-  }
+  if (!nextUrl || isSameDocumentAnchorOnlyChange(currentUrl, nextUrl)) return;
+  settlementWatcher?.clearTimers();
   if (selectionTimer !== null) {
     window.clearTimeout(selectionTimer);
     selectionTimer = null;
   }
-  if (flushCurrent && window.location.href === currentUrl && (!captured || capturedCharCount < 350)) {
-    void emitPageEvent({ force: false, allowUpgrade: captured });
+  if (
+    flushCurrent &&
+    window.location.href === currentUrl &&
+    (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET)
+  ) {
+    void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
   }
   currentUrl = nextUrl;
   sessionKey = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   captured = false;
   capturedCharCount = 0;
+  capturedHash = '';
+  capturedExtractor = undefined;
   upgradeAttempts = 0;
   lastExtractor = undefined;
+  lastFormat = undefined;
   lastWordCount = undefined;
   lastSkipReason = undefined;
   excerpts = [];
@@ -840,46 +1059,60 @@ function installSpaHooks(): void {
   history.pushState = (...args: Parameters<History['pushState']>) => {
     const nextHref = resolveNextHistoryUrl(args[2]);
     // Capture outgoing SPA page BEFORE mutating URL / DOM state
-    if (nextHref !== currentUrl && (!captured || capturedCharCount < 350)) {
-      void emitPageEvent({ force: false, allowUpgrade: captured });
+    if (
+      !isSameDocumentAnchorOnlyChange(currentUrl, nextHref) &&
+      (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET)
+    ) {
+      void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
     }
     origPush(...args);
     handleRouteChange(window.location.href, false);
   };
   history.replaceState = (...args: Parameters<History['replaceState']>) => {
     const nextHref = resolveNextHistoryUrl(args[2]);
-    if (nextHref !== currentUrl && (!captured || capturedCharCount < 350)) {
-      void emitPageEvent({ force: false, allowUpgrade: captured });
+    if (
+      !isSameDocumentAnchorOnlyChange(currentUrl, nextHref) &&
+      (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET)
+    ) {
+      void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
     }
     origReplace(...args);
     handleRouteChange(window.location.href, false);
   };
-  // On popstate/hashchange, window.location & DOM have already transitioned to the new route
+  // On popstate/hashchange/Navigation API, window.location & DOM have already transitioned to the new route
   window.addEventListener('popstate', () => handleRouteChange(window.location.href, false));
   window.addEventListener('hashchange', () => handleRouteChange(window.location.href, false));
+  const navApi = (window as unknown as {
+    navigation?: { addEventListener?: (type: string, listener: () => void) => void };
+  }).navigation;
+  if (navApi && typeof navApi.addEventListener === 'function') {
+    navApi.addEventListener('currententrychange', () => handleRouteChange(window.location.href, false));
+  }
 }
 
 function installHydrationObserver(): void {
   if (typeof MutationObserver === 'undefined' || !document.body) return;
-  if (domObserver) domObserver.disconnect();
-  domObserver = new MutationObserver(() => {
-    if (!settings || !settings.enabled || incognito) return;
-    if ((captured && capturedCharCount >= 350) || upgradeAttempts >= 3) {
-      domObserver?.disconnect();
-      return;
-    }
-    if (tracker.getDwellMs() < settings.minDwellMs) return;
-    if (hydrationTimer !== null) window.clearTimeout(hydrationTimer);
-    hydrationTimer = window.setTimeout(() => {
-      hydrationTimer = null;
+  settlementWatcher?.disconnect();
+  settlementWatcher = new SpaSettlementWatcher({
+    debounceMs: SPA_DEBOUNCE_MS,
+    maxWaitMs: SPA_MAX_WAIT_MS,
+    shouldSchedule: () =>
+      Boolean(settings && settings.enabled && !incognito && tracker.getDwellMs() >= settings.minDwellMs),
+    isComplete: () =>
+      Boolean(
+        (captured && capturedCharCount >= SPA_SETTLEMENT_CHAR_TARGET) ||
+        upgradeAttempts >= MAX_UPGRADE_ATTEMPTS,
+      ),
+    onUrlChanged: (nextUrl) => handleRouteChange(nextUrl, false),
+    onSettle: () => {
       if (!captured) {
         void emitPageEvent({ force: false });
-      } else if (capturedCharCount < 350 && upgradeAttempts < 3) {
+      } else if (capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
         void emitPageEvent({ force: false, allowUpgrade: true });
       }
-    }, 1500);
+    },
   });
-  domObserver.observe(document.body, { childList: true, subtree: true });
+  settlementWatcher.observe(document.body);
 }
 
 async function fetchConfigWithRetry(): Promise<{
@@ -925,7 +1158,7 @@ async function init(): Promise<void> {
     tracker.update({ pageVisible: document.visibilityState === 'visible' });
     if (document.visibilityState === 'visible') {
       reportActiveTabPresence();
-    } else if (!captured || capturedCharCount < 350) {
+    } else if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
       void emitPageEvent({ force: false, allowUpgrade: captured });
     }
   });
@@ -955,14 +1188,17 @@ async function init(): Promise<void> {
   });
 
   window.addEventListener('pagehide', () => {
-    if (!captured || capturedCharCount < 350) {
-      void emitPageEvent({ force: false, allowUpgrade: captured });
+    if (!captured || capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET) {
+      void emitPageEvent({ force: false, allowUpgrade: captured, syncOnly: true });
     }
   });
 
-  // Periodic dwell threshold + bounded SPA hydration upgrade check (every 5s)
+  // Periodic dwell threshold + bounded SPA hydration upgrade check (every 3s)
   window.setInterval(() => {
-    if (window.location.href !== currentUrl) {
+    if (
+      window.location.href !== currentUrl &&
+      !isSameDocumentAnchorOnlyChange(currentUrl, window.location.href)
+    ) {
       // Main-world SPA already switched URL/DOM; never attribute new DOM to old URL
       handleRouteChange(window.location.href, false);
       return;
@@ -970,11 +1206,11 @@ async function init(): Promise<void> {
     if (settings && tracker.getDwellMs() >= settings.minDwellMs) {
       if (!captured) {
         void emitPageEvent({ force: false });
-      } else if (capturedCharCount < 350 && upgradeAttempts < 3) {
+      } else if (capturedCharCount < SPA_SETTLEMENT_CHAR_TARGET && upgradeAttempts < MAX_UPGRADE_ATTEMPTS) {
         void emitPageEvent({ force: false, allowUpgrade: true });
       }
     }
-  }, 5000);
+  }, 3000);
 
   void refreshSidebarForCurrentUrl();
   if (document.visibilityState === 'visible') {
@@ -994,6 +1230,11 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
       sendResponse({ dwellMs: tracker.getDwellMs() });
       return true;
     }
+    if (msg?.type === 'SPA_URL_CHANGED' && typeof msg.url === 'string') {
+      handleRouteChange(msg.url, false);
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg?.type === 'GET_PAGE_STATUS') {
       const selPreview = (window.getSelection()?.toString() || '').replace(/\s+/g, ' ').trim();
       const status: PageLiveStatus = {
@@ -1008,6 +1249,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
         hasSelection: selPreview.length > 0,
         selectionPreview: selPreview.slice(0, 120),
         lastExtractor,
+        lastFormat,
         lastWordCount,
         lastSkipReason,
       };
