@@ -864,11 +864,15 @@ _WH_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _WH_ASCII_WORD_RE = re.compile(r"[A-Za-z]")
 _WH_DEBUG_KV_RE = re.compile(
     r"\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|"
-    r"silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_unverified|"
-    r"audio_unverified)\s*=\s*\d+",
+    r"silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|"
+    r"icloud_downloads_requested|icloud_unverified|audio_unverified)\s*=\s*\d+",
     re.IGNORECASE,
 )
-_WH_ICLOUD_PENDING_CNT_RE = re.compile(r"icloud_(?:pending_download|audio_pending)\s*=\s*(\d+)", re.IGNORECASE)
+_WH_ICLOUD_KEY_PATTERNS = (
+    re.compile(r"\bicloud_audio_waiting\s*=\s*(\d+)", re.IGNORECASE),
+    re.compile(r"\bicloud_pending_download\s*=\s*(\d+)", re.IGNORECASE),
+    re.compile(r"\bicloud_audio_pending\s*=\s*(\d+)", re.IGNORECASE),
+)
 
 
 _WH_PERM_WORD_RE = re.compile(r"\b(?:tcc|eperm|eacces)\b", re.IGNORECASE)
@@ -899,13 +903,23 @@ def _humanize_warehouse_alert(
         or "icloud metadata" in low
         or "icloud_pending_download" in low
         or "icloud_audio_pending" in low
+        or "icloud_audio_waiting" in low
         or (source == "voice" and voice_icloud_pending > 0 and ("icloud" in low or not msg))
     ):
         cnt = int(voice_icloud_pending or 0)
-        m_cnt = _WH_ICLOUD_PENDING_CNT_RE.search(msg)
-        if m_cnt:
-            with contextlib.suppress(ValueError):
-                cnt = max(cnt, int(m_cnt.group(1)))
+        for pat in _WH_ICLOUD_KEY_PATTERNS:
+            m_cnt = pat.search(msg)
+            if m_cnt:
+                with contextlib.suppress(ValueError):
+                    parsed_cnt = int(m_cnt.group(1))
+                    if parsed_cnt > 0:
+                        cnt = parsed_cnt
+                        break
+        is_audio_wait = "waiting for icloud audio" in low or "icloud_audio_waiting" in low
+        if is_audio_wait:
+            if cnt > 0:
+                return "待下载", f"有 {cnt:,} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
+            return "待下载", "有待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步"
         if cnt > 0:
             return "待下载", f"有 {cnt:,} 份待下载的 iCloud 录音清单，打开访达下载后自动同步"
         return "待下载", "有待下载的 iCloud 录音清单，打开访达下载后自动同步"
@@ -4965,6 +4979,13 @@ def build_channels_and_vault_router(
         doctors = status_payload.get("doctors") or {}
         audio_doc = doctors.get("audio") if isinstance(doctors, dict) else {}
         voice_icloud_pending = int((audio_doc or {}).get("icloud_stub_count") or 0)
+        if voice_icloud_pending <= 0 and isinstance(audio_doc, dict):
+            ic_rows = audio_doc.get("icloud_recordings") or []
+            if isinstance(ic_rows, list):
+                pending_meta = sum(int(r.get("metadata_pending_download") or 0) for r in ic_rows if isinstance(r, dict))
+                local_meta = sum(int(r.get("metadata_local") or 0) for r in ic_rows if isinstance(r, dict))
+                if pending_meta > 0 and local_meta == 0:
+                    voice_icloud_pending = pending_meta
 
         # Include active channels plus disabled built-in modules and disabled community plugins
         # so paused connectors stay visible in Context Warehouse and can be re-enabled in place.

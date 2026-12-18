@@ -18,6 +18,7 @@ import json
 import os
 import stat
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -53,8 +54,12 @@ from .icloud import (
     INBOX_AUDIO_SUFFIXES,
     AudioCheck,
     check_audio_file,
+    has_pending_sibling_audio,
+    is_macos_icloud_path,
+    pending_download_groups,
     receipt_fields,
     recording_inventory,
+    request_icloud_downloads,
     same_revision,
     sibling_assets,
 )
@@ -516,6 +521,8 @@ class AudioCollector:
     name = "audio"
     source = "voice"
     DEFAULT_MAX_TRANSCRIBE_PER_SYNC = 10
+    DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS = 7
+    DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC = 12
 
     def __init__(
         self,
@@ -526,6 +533,10 @@ class AudioCollector:
         upgrade_apple_transcripts: bool = False,
         max_segments_per_sync: int = 100,
         max_transcribe_per_sync: int | None = None,
+        auto_download_icloud: bool | None = None,
+        icloud_auto_download_days: int | None = None,
+        max_icloud_downloads_per_sync: int | None = None,
+        download_requester: Callable[[list[Path], Path], int] | None = None,
     ):
         self.paths = paths or discover_audio_paths()
         self._transcriber = transcriber
@@ -533,6 +544,150 @@ class AudioCollector:
         self.upgrade_apple_transcripts = upgrade_apple_transcripts
         self.max_segments_per_sync = max(1, max_segments_per_sync)
         self.max_transcribe_per_sync = self._resolve_max_transcribe(max_transcribe_per_sync)
+        self.auto_download_icloud = self._resolve_auto_download_icloud(auto_download_icloud)
+        self.icloud_auto_download_days = self._resolve_icloud_auto_download_days(
+            icloud_auto_download_days
+        )
+        self.max_icloud_downloads_per_sync = self._resolve_max_icloud_downloads(
+            max_icloud_downloads_per_sync
+        )
+        self._download_requester = download_requester
+
+    @classmethod
+    def _resolve_auto_download_icloud(cls, explicit: bool | None) -> bool | None:
+        if explicit is not None:
+            return bool(explicit)
+        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD")
+        if raw is not None and raw.strip():
+            low = raw.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+        return None
+
+    @classmethod
+    def _resolve_icloud_auto_download_days(cls, explicit: int | None) -> int | None:
+        if explicit is not None:
+            return None if explicit < 0 else int(explicit)
+        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS")
+        if raw is not None and raw.strip():
+            low = raw.strip().lower()
+            if low == "all":
+                return None
+            try:
+                val = int(low)
+                return None if val < 0 else val
+            except ValueError:
+                pass
+        return cls.DEFAULT_ICLOUD_AUTO_DOWNLOAD_DAYS
+
+    @classmethod
+    def _resolve_max_icloud_downloads(cls, explicit: int | None) -> int:
+        if explicit is not None:
+            return max(0, int(explicit))
+        raw = os.environ.get("CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOADS_PER_SYNC")
+        if raw is not None and raw.strip():
+            try:
+                return max(0, int(raw.strip()))
+            except ValueError:
+                pass
+        return cls.DEFAULT_MAX_ICLOUD_DOWNLOADS_PER_SYNC
+
+    def _should_auto_download_icloud(self, recordings_dir: Path) -> bool:
+        if self.max_icloud_downloads_per_sync <= 0 or self.icloud_auto_download_days == 0:
+            return False
+        if self.auto_download_icloud is not None:
+            return self.auto_download_icloud
+        return is_macos_icloud_path(recordings_dir)
+
+    def _request_pending_icloud_downloads(
+        self,
+        recordings_dir: Path,
+        known: dict[str, dict[str, Any]] | None,
+        checkpoints: CheckpointBackend,
+        stats: dict[str, int],
+    ) -> None:
+        """Schedule bounded newest-first async iCloud downloads for uncompleted recent segments."""
+        groups = pending_download_groups(
+            recordings_dir,
+            max_day_age_days=self.icloud_auto_download_days,
+        )
+        if not groups:
+            return
+        batch: list[Path] = []
+        segments_queued = 0
+        for canonical_meta, placeholders in groups:
+            if segments_queued >= self.max_icloud_downloads_per_sync:
+                break
+            rel_meta = canonical_meta.relative_to(recordings_dir).as_posix()
+            source_key = f"icloud:{recordings_dir}/{rel_meta}"
+            cp = (
+                known.get(source_key)
+                if known is not None
+                else checkpoints.get(self.name, source_key)
+            )
+            cursor = (cp or {}).get("cursor") or {}
+            if (
+                cursor.get("has_transcript") in (True, False)
+                or cursor.get("skipped") == "silence_vad"
+                or cursor.get("dedup_superseded_by")
+            ):
+                continue
+
+            # If sidecar is already local, skip fetching sibling audio for pure-silence or
+            # already-transcribed segments when ASR upgrade is disabled.
+            if local_file_stat(canonical_meta) is not None:
+                txt_path = canonical_meta.with_suffix(".txt")
+                txt_st = local_file_stat(txt_path)
+                if not self.upgrade_apple_transcripts and txt_st is not None and txt_st.st_size > 0:
+                    try:
+                        if txt_path.read_text(encoding="utf-8").strip():
+                            continue
+                    except (OSError, UnicodeError):
+                        pass
+                try:
+                    doc = json.loads(canonical_meta.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    doc = None
+                if isinstance(doc, dict):
+                    has_inline_text = bool(str(doc.get("transcript") or "").strip())
+                    if has_inline_text and not self.upgrade_apple_transcripts:
+                        continue
+                    try:
+                        t_start = _parse_iso_or_ms(doc.get("startedAt"))
+                        t_end = _parse_iso_or_ms(doc.get("endedAt")) or t_start
+                    except (ValueError, TypeError, OverflowError):
+                        t_start = t_end = 0
+                    has_markers = bool(
+                        highlight_offsets(
+                            {
+                                "markers": doc.get("markers"),
+                                "duration_seconds": max(0.0, (t_end - t_start) / 1000.0),
+                            }
+                        )
+                    )
+                    raw_ratio = doc.get("speechRatio", doc.get("speech_ratio"))
+                    if (
+                        isinstance(raw_ratio, (int, float))
+                        and not isinstance(raw_ratio, bool)
+                        and float(raw_ratio) < 0.05
+                        and not has_markers
+                        and not has_inline_text
+                    ):
+                        continue
+
+            batch.extend(placeholders)
+            segments_queued += 1
+
+        if not batch:
+            return
+        requester = self._download_requester or request_icloud_downloads
+        requested = requester(batch, recordings_dir)
+        if requested > 0:
+            stats["icloud_downloads_requested"] = (
+                stats.get("icloud_downloads_requested", 0) + requested
+            )
 
     @classmethod
     def _resolve_max_transcribe(cls, explicit: int | None) -> int | None:
@@ -1097,6 +1252,12 @@ class AudioCollector:
             stats.get("icloud_audio_pending", 0) + inventory["audio_pending_download"]
         )
         report.skipped_errors += inventory.get("unreadable", 0)
+        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
+        if (
+            self._should_auto_download_icloud(recordings_dir)
+            and (pending > 0 or inventory["audio_pending_download"] > 0)
+        ):
+            self._request_pending_icloud_downloads(recordings_dir, known, checkpoints, stats)
         if not sidecars:
             return
         report.sources_scanned += len(sidecars)
@@ -1111,7 +1272,6 @@ class AudioCollector:
 
         candidates: list[dict[str, Any]] = []
         handled = 0
-        known = checkpoints.get_all(self.name) if hasattr(checkpoints, "get_all") else None
 
         for meta_path in sidecars:
             if handled >= self.max_segments_per_sync:
@@ -1287,6 +1447,22 @@ class AudioCollector:
 
                 staged = _StagedInput(meta_path, st, check, assets, manifest, rid, "icloud-drive")
                 if not text.strip() and not ran_asr:
+                    prior_cursor = (cp or {}).get("cursor") or {}
+                    already_done = bool(
+                        cp
+                        and int(cp.get("inode") or 0) == st.st_ino
+                        and int(cp.get("file_size") or 0) == st.st_size
+                        and int(cp.get("mtime_ns") or 0) == st.st_mtime_ns
+                        and (
+                            prior_cursor.get("has_transcript") in (True, False)
+                            or prior_cursor.get("skipped") == "silence_vad"
+                            or prior_cursor.get("dedup_superseded_by")
+                        )
+                    )
+                    if already_done:
+                        report.sources_unchanged += 1
+                    elif audio_file is None and has_pending_sibling_audio(meta_path):
+                        stats["icloud_audio_waiting"] = stats.get("icloud_audio_waiting", 0) + 1
                     continue
 
                 handled += 1
@@ -1464,14 +1640,30 @@ class AudioCollector:
                 extras.append(f"dedup_skipped={stats['dedup_skipped']}")
             if stats["silence_skipped"] > 0:
                 extras.append(f"silence_skipped={stats['silence_skipped']}")
-            for label in ("icloud_pending_download", "icloud_audio_pending", "icloud_unverified", "audio_unverified"):
+            for label in (
+                "icloud_pending_download",
+                "icloud_audio_pending",
+                "icloud_audio_waiting",
+                "icloud_downloads_requested",
+                "icloud_unverified",
+                "audio_unverified",
+            ):
                 if stats.get(label):
                     extras.append(f"{label}={stats[label]}")
             extra_str = (", " + ", ".join(extras)) if extras else ""
-            waiting = stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata")
+            waiting_meta = bool(
+                stats.get("icloud_pending_download") and not stats.get("icloud_local_metadata")
+            )
+            waiting_audio = bool(stats.get("icloud_audio_waiting") and report.created == 0)
+            waiting = waiting_meta or waiting_audio
             if waiting:
                 report.status = "degraded"
-            state = "Audio waiting for iCloud metadata" if waiting else "Audio synced"
+            if waiting_meta:
+                state = "Audio waiting for iCloud metadata"
+            elif waiting_audio:
+                state = "Audio waiting for iCloud audio"
+            else:
+                state = "Audio synced"
             report.message = (
                 f"{state} ({asr_label}): created={report.created}, "
                 f"existing={report.existing}, skipped_errors={report.skipped_errors}{extra_str}"

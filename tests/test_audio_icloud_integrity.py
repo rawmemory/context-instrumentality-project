@@ -288,3 +288,305 @@ def test_legacy_case_duplicates_are_withdrawn_together(tmp_path):
     assert not sink.store.delete_raw_by_source("voice", "record-for-agent/library", SEGMENT)[
         "deleted"
     ]
+
+
+def test_icloud_bounded_newest_first_auto_download_and_checkpoint_skip(tmp_path, monkeypatch):
+    """Recent dataless iCloud recordings trigger bounded newest-first downloads without re-fetching old or done files."""
+    import datetime
+
+    root = tmp_path / "Recordings"
+    today = datetime.date.today()
+    day_new = root / today.isoformat()
+    day_prev = root / (today - datetime.timedelta(days=1)).isoformat()
+    day_old = root / (today - datetime.timedelta(days=30)).isoformat()
+
+    # 2 segments today, 1 yesterday (already done in checkpoint), 1 from 30 days ago (outside 7d window)
+    new_s1 = _sidecar(day_new, "10-00-00_001_new1", id="new-1", transcript="")
+    new_a1 = day_new / "10-00-00_001_new1.m4a"
+    new_a1.write_bytes(b"new1-audio")
+    new_s2 = _sidecar(day_new, "11-00-00_002_new2", id="new-2", transcript="")
+    new_a2 = day_new / "11-00-00_002_new2.m4a"
+    new_a2.write_bytes(b"new2-audio")
+
+    done_s = _sidecar(day_prev, "09-00-00_001_done", id="done-1", transcript="")
+    done_a = day_prev / "09-00-00_001_done.m4a"
+    done_a.write_bytes(b"done-audio")
+
+    old_s = _sidecar(day_old, "08-00-00_001_old", id="old-1", transcript="")
+    old_a = day_old / "08-00-00_001_old.m4a"
+    old_a.write_bytes(b"old-audio")
+
+    store = HubStore(tmp_path / "store")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    # Mark yesterday's segment as already transcribed in checkpoints (simulate later iCloud eviction)
+    cp.put(
+        "audio",
+        f"icloud:{root}/{day_prev.name}/{done_s.name}",
+        inode=1,
+        file_size=10,
+        mtime_ns=1,
+        cursor={"recording_id": "done-1", "has_transcript": True, "assets": {}},
+    )
+
+    dataless_set = {new_s1, new_a1, new_s2, new_a2, done_s, done_a, old_s, old_a}
+    original_stat = Path.stat
+
+    class Dataless:
+        st_flags = 0x40000060
+
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def fake_stat(path, **kwargs):
+        val = original_stat(path, **kwargs)
+        return Dataless(val) if path in dataless_set else val
+
+    requested_batches: list[list[Path]] = []
+
+    def fake_requester(paths: list[Path], base_root: Path) -> int:
+        assert base_root == root
+        requested_batches.append(list(paths))
+        return len(paths)
+
+    collector = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root]),
+        asr_mode="existing_only",
+        auto_download_icloud=True,
+        icloud_auto_download_days=7,
+        max_icloud_downloads_per_sync=1,
+        download_requester=fake_requester,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fake_stat)
+        # doctor() MUST remain strictly non-materializing
+        _ = collector.doctor()
+        assert requested_batches == []
+
+        # sync() requests newest 1 segment pair (11-00-00_002_new2) only, skipping 30d-old and already-done segments
+        report = collector.sync(sink, cp)
+        assert report.status == "degraded"
+        assert "icloud_downloads_requested=2" in report.message
+        assert len(requested_batches) == 1
+        assert set(requested_batches[0]) == {new_s2, new_a2}
+
+        # Confirm done_s/done_a and old_s/old_a are NEVER requested even with a higher cap
+        requested_batches.clear()
+        collector_wide = AudioCollector(
+            AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root]),
+            asr_mode="existing_only",
+            auto_download_icloud=True,
+            icloud_auto_download_days=7,
+            max_icloud_downloads_per_sync=10,
+            download_requester=fake_requester,
+        )
+        collector_wide.sync(sink, cp)
+        assert len(requested_batches) == 1
+        assert set(requested_batches[0]) == {new_s2, new_a2, new_s1, new_a1}
+
+
+def test_icloud_local_metadata_waiting_on_dataless_audio_reports_degraded(tmp_path, monkeypatch):
+    """When local sidecar has no transcript and its sibling audio is still dataless, status must be degraded (not ok)."""
+    day, collector, sink, cp = _rig(tmp_path)
+    _sidecar(day, "a", transcript="", speechRatio=0.25)
+    audio = day / "a.m4a"
+    audio.write_bytes(b"synthetic-audio")
+
+    original_stat = Path.stat
+
+    class Dataless:
+        st_flags = 0x40000060
+
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def fake_stat(path, **kwargs):
+        val = original_stat(path, **kwargs)
+        return Dataless(val) if path == audio else val
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fake_stat)
+        res = collector.sync(sink, cp)
+        assert res.created == 0
+        assert res.status == "degraded"
+        assert "waiting for iCloud audio" in res.message
+        assert "icloud_audio_waiting=1" in res.message
+
+
+def test_request_icloud_downloads_rejects_symlinks_and_outside_paths(tmp_path, monkeypatch):
+    """request_icloud_downloads must only pass verified non-symlink root/<day>/<file> paths to brctl."""
+    import subprocess
+
+    from context_collectors.audio.icloud import request_icloud_downloads
+
+    root = tmp_path / "Recordings"
+    day = root / "2026-12-18"
+    day.mkdir(parents=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-touch")
+
+    good = day / "ok.m4a"
+    good.write_bytes(b"audio")
+    sym_file = day / "sym.m4a"
+    sym_file.symlink_to(outside)
+
+    sym_day = root / "2026-12-17"
+    real_other = tmp_path / "other_day"
+    real_other.mkdir()
+    (real_other / "evil.m4a").write_bytes(b"audio")
+    sym_day.symlink_to(real_other)
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("context_collectors.audio.icloud.shutil.which", lambda _: "/usr/bin/brctl")
+    monkeypatch.setattr("context_collectors.audio.icloud.subprocess.run", _fake_run)
+
+    cnt = request_icloud_downloads(
+        [
+            good,
+            sym_file,
+            outside,
+            root / ".." / "secret.txt",
+            sym_day / "evil.m4a",
+            root / "top.m4a",
+        ],
+        root,
+    )
+    assert cnt == 1
+    assert seen_cmds == [["/usr/bin/brctl", "download", "--", str(good.resolve())]]
+
+    # Batch failure falls back per-path so one vanished file does not stall siblings
+    good2 = day / "ok2.m4a"
+    good2.write_bytes(b"audio2")
+    seen_cmds.clear()
+
+    def _flaky_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        # Fail batch (>1 paths) and fail good, succeed good2
+        targets = cmd[3:]
+        if len(targets) > 1 or targets[0].endswith("ok.m4a"):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="transient")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("context_collectors.audio.icloud.subprocess.run", _flaky_run)
+    cnt2 = request_icloud_downloads([good, good2], root)
+    assert cnt2 == 1
+    assert len(seen_cmds) == 3 and seen_cmds[0][:3] == ["/usr/bin/brctl", "download", "--"]
+
+
+def test_icloud_evicted_done_audio_malformed_ts_empty_txt_and_non_date_folders(tmp_path, monkeypatch):
+    """Guard review findings: evicted done/ASR-silent audio stays ok & unrequested; malformed ts, empty txt & archive/ safe."""
+    import datetime
+
+    from context_eval.workbench_channels_vault import _humanize_warehouse_alert
+
+    root = tmp_path / "Recordings"
+    today = datetime.date.today()
+    day_today = root / today.isoformat()
+    archive = root / "archive"  # non-YYYY-MM-DD folder sorting after digits alphabetically
+
+    # 1. Already transcribed segment whose .m4a was later evicted by macOS
+    done_s = _sidecar(day_today, "09-00-00_001_done", id="done-1", transcript="", speechRatio=0.3)
+    done_a = day_today / "09-00-00_001_done.m4a"
+    done_a.write_bytes(b"evicted-done")
+
+    # 2. Already ASR-silent segment (has_transcript=False) whose .m4a was later evicted
+    silent_s = _sidecar(day_today, "09-10-00_002_sil", id="sil-1", transcript="", speechRatio=0.2)
+    silent_a = day_today / "09-10-00_002_sil.m4a"
+    silent_a.write_bytes(b"evicted-silent")
+
+    # 3. Local sidecar with malformed timestamp + dataless audio -> must not crash sync
+    bad_ts_s = _sidecar(day_today, "09-20-00_003_bad", id="bad-1", transcript="", startedAt="not-a-date", speechRatio=0.3)
+    bad_ts_a = day_today / "09-20-00_003_bad.m4a"
+    bad_ts_a.write_bytes(b"bad-ts-audio")
+
+    # 4. Local sidecar with whitespace-only .txt sibling + dataless audio -> MUST still request audio
+    empty_txt_s = _sidecar(day_today, "09-30-00_004_etxt", id="etxt-1", transcript="", speechRatio=0.3)
+    (day_today / "09-30-00_004_etxt.txt").write_text("   \n\t ", encoding="utf-8")
+    empty_txt_a = day_today / "09-30-00_004_etxt.m4a"
+    empty_txt_a.write_bytes(b"etxt-audio")
+
+    # 5. Non-date folder archive/ must be excluded by max_day_age_days=7
+    arch_s = _sidecar(archive, "99-00-00_001_arch", id="arch-1", transcript="")
+    arch_a = archive / "99-00-00_001_arch.m4a"
+    arch_a.write_bytes(b"arch-audio")
+
+    store = HubStore(tmp_path / "store")
+    sink = DirectHubSink(store)
+    cp = HubCheckpointStore(store)
+    for meta_p, rec_id, has_tr in ((done_s, "done-1", True), (silent_s, "sil-1", False)):
+        st = meta_p.stat()
+        cp.put(
+            "audio",
+            f"icloud:{root}/{day_today.name}/{meta_p.name}",
+            inode=st.st_ino,
+            file_size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            cursor={"recording_id": rec_id, "has_transcript": has_tr, "assets": {".m4a": [1, 1, 1]}},
+        )
+
+    dataless_set = {done_a, silent_a, bad_ts_a, empty_txt_a, arch_s, arch_a}
+    original_stat = Path.stat
+
+    class Dataless:
+        st_flags = 0x40000060
+
+        def __init__(self, info):
+            self.info = info
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def fake_stat(path, **kwargs):
+        val = original_stat(path, **kwargs)
+        return Dataless(val) if path in dataless_set else val
+
+    requested: list[Path] = []
+    collector = AudioCollector(
+        AudioPaths(inbox_dir=tmp_path / "inbox", icloud_recordings_dirs=[root]),
+        asr_mode="existing_only",
+        auto_download_icloud=True,
+        icloud_auto_download_days=7,
+        max_icloud_downloads_per_sync=10,
+        download_requester=lambda paths, _: (requested.extend(paths), len(paths))[1],
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", fake_stat)
+        res = collector.sync(sink, cp)
+        # Only empty_txt_a and bad_ts_a requested; done_a, silent_a, and archive/* excluded
+        assert set(requested) == {empty_txt_a, bad_ts_a}
+        # Only empty_txt_s is waiting on audio (bad_ts_s fails validation cleanly, done/silent are unchanged)
+        assert res.status == "degraded"
+        assert "icloud_audio_waiting=1" in res.message
+
+        # Remove empty_txt & bad_ts -> evicted done & ASR-silent segments MUST report status="ok"
+        for p in (empty_txt_s, empty_txt_a, bad_ts_s, bad_ts_a, day_today / "09-30-00_004_etxt.txt"):
+            p.unlink()
+        requested.clear()
+        res_ok = collector.sync(sink, cp)
+        assert requested == []
+        assert res_ok.status == "ok"
+        assert "icloud_audio_waiting=" not in res_ok.message
+
+    # Alert humanizer prioritizes icloud_audio_waiting over earlier icloud_audio_pending
+    lbl, msg = _humanize_warehouse_alert(
+        "voice",
+        "同步异常",
+        "Audio waiting for iCloud audio (sensevoice-small): created=0, icloud_pending_download=500, icloud_audio_pending=501, icloud_audio_waiting=2",
+    )
+    assert lbl == "待下载" and "2" in msg and "501" not in msg and "音频" in msg
+
+
+

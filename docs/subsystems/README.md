@@ -27,9 +27,14 @@ Verify with `uv run pytest tests/test_conversation_retrieval.py tests/test_v10_l
 ### Recording identity and delivery (REC-61, REC-87, REC-219)
 
 `context_collectors/audio/icloud.py` inventories native `Documents/Recordings/<day>` using metadata only.
-`raw-collectors doctor --collector audio` distinguishes resident files from legacy stubs and macOS
-File Provider dataless entries. Download the desired date folder in Finder, then scan from the voice
-channel or run `raw-collectors sync --collector audio`. The collector never requests a bulk iCloud download.
+`raw-collectors doctor --collector audio` remains strictly read-only and distinguishes resident files from
+legacy stubs and macOS File Provider dataless entries. During `sync` on macOS native iCloud Drive roots
+(`Library/Mobile Documents`), `AudioCollector` asynchronously schedules bounded, newest-first `brctl download`
+requests for uncompleted recent segments (`CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS`, default 7 days;
+`CONTEXT_AUDIO_ICLOUD_MAX_DOWNLOADS_PER_SYNC`, default 12 segment pairs per sync; set `0` or
+`CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD=0` to disable) while never bulk-downloading historical archives or
+re-downloading evicted audio for already-checkpointed segments. Older date folders can still be downloaded
+manually in Finder or via `CONTEXT_AUDIO_ICLOUD_AUTO_DOWNLOAD_DAYS=all`.
 `CONTEXT_AUDIO_ICLOUD_DIR` optionally selects the Recordings root(s), separated by the OS path separator.
 
 - A valid transcript can precede audio. Silence, an absent transcription engine, a pending download,
@@ -111,9 +116,11 @@ Verify with `uv run pytest tests/test_voice_dream_pipeline.py tests/test_audio_n
   blocks delivery. A remaining backlog reports degraded health.
 - External SQLite readers acquire their read-only snapshot before yielding. A busy
   database can retry at open. Errors after the first read propagate to the collector.
-- If all configured recording metadata is waiting for download, `audio/collector.py` and
-  `workbench_assets/channels.js` report the wait even when older recordings appear in the UI.
-  Collection resumes when metadata is resident. The scanner never initiates a download.
+- If all configured recording metadata is waiting for download — or resident sidecars without
+  transcripts are blocked waiting on `dataless` sibling audio — `audio/collector.py` and
+  `workbench_assets/channels.js` report `degraded` wait status even when older recordings appear in
+  the UI. Collection resumes automatically as files finish downloading. `doctor()` and `recording_inventory()`
+  never initiate downloads.
 
 Verify with `uv run pytest tests/test_collector_delivery_integrity.py tests/test_phase2_collectors.py tests/test_audio_icloud_integrity.py tests/test_m3_atlas_channels_agents_ui.py`.
 

@@ -47,7 +47,7 @@ from context_eval.app_update import (
     parse_version_tuple,
 )
 
-from .atomic_io import exclusive_file_lock
+from .atomic_io import ensure_valid_tempdir, exclusive_file_lock
 from .diagnostics_log import package_version
 
 MAX_MANIFEST_BYTES = 512 * 1024
@@ -974,6 +974,7 @@ def _install_macos_dmg(
     backup_app = target_apps / f".Raw Memory.app.bak-{uniq}"
 
     try:
+        ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rawmemory-dmg-mnt-") as mnt_str:
             mnt_dir = Path(mnt_str)
             try:
@@ -1188,6 +1189,7 @@ def run_cli_upgrade(
 
     results: dict[str, Any] = {}
     backup_path: Path | None = None
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="rawmemory-upgrade-") as tmp_str:
         staging = Path(tmp_str)
         wheel_file = _acquire_verified_asset(

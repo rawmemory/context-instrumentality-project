@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import ensure_valid_tempdir
+
 from ..runtime import CheckpointBackend
 
 PACKET_SUFFIX = ".ctxaudio.zip"
@@ -137,6 +139,7 @@ def pack_audio_packet(
     out_manifest = dict(manifest)
     out_manifest["id"] = seg_id
 
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="ctx-pack-") as td:
         td_path = Path(td)
         if compress and audio_path.suffix.lower() != ".m4a":
@@ -186,6 +189,7 @@ def pack_audio_packet(
 def unpack_audio_packet(packet_bytes: bytes, inbox_dir: Path) -> dict[str, Any]:
     """Safely verify and atomically unpack a `.ctxaudio.zip` packet into `inbox_dir`."""
     inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_valid_tempdir()
     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
         tmp_path = Path(tmp.name)
         tmp.write(packet_bytes)

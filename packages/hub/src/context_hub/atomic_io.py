@@ -99,3 +99,22 @@ def read_json_dict_safe(path: Path | None) -> tuple[dict[str, Any] | None, bool]
         pass
     backup_corrupt_file(target)
     return None, True
+
+
+def ensure_valid_tempdir() -> str:
+    """Self-heal vanished or unwritable TMPDIR/TEMP/TMP so long-running daemons never crash on tempfile calls.
+
+    Background LaunchAgents or menu-bar child processes can inherit an ephemeral session TMPDIR
+    that is later deleted. Checks Python's cached `tempfile.tempdir` and temp env vars, removes
+    any invalid entries, and returns a verified writable directory.
+    """
+    cached = tempfile.tempdir
+    if cached is not None and (not os.path.isdir(cached) or not os.access(cached, os.W_OK | os.X_OK)):
+        tempfile.tempdir = None
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        raw = os.environ.get(var)
+        if raw and (not os.path.isdir(raw) or not os.access(raw, os.W_OK | os.X_OK)):
+            os.environ.pop(var, None)
+            tempfile.tempdir = None
+    return tempfile.gettempdir()
+

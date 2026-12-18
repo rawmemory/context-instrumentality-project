@@ -15,6 +15,8 @@ import zlib
 from contextlib import suppress
 from pathlib import Path
 
+from context_hub.atomic_io import ensure_valid_tempdir
+
 MAX_ATTACHMENT_BYTES: int = 20 * 1024 * 1024  # 20 MiB
 MAX_IMAGE_DIMENSION: int = 16_384
 MAX_IMAGE_PIXELS: int = 25_000_000
@@ -492,6 +494,7 @@ def _sips_convert(raw_bytes: bytes, *, in_suffix: str, out_format: str) -> bytes
     sips_bin = "/usr/bin/sips" if os.access("/usr/bin/sips", os.X_OK) else shutil.which("sips")
     if not sips_bin:
         return None
+    ensure_valid_tempdir()
     tmpdir = Path(tempfile.mkdtemp(prefix="rm_vault_img_"))
     try:
         os.chmod(tmpdir, 0o700)

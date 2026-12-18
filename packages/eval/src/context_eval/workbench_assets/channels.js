@@ -5340,10 +5340,21 @@ function _whHumanizeAlert(sourceObj) {
     || low.includes("icloud metadata")
     || low.includes("icloud_pending_download")
     || low.includes("icloud_audio_pending")
+    || low.includes("icloud_audio_waiting")
   ) {
-    const m = raw.match(/icloud_(?:pending_download|audio_pending)\s*=\s*(\d+)/i);
-    if (m && Number(m[1]) > 0) {
-      return `有 ${Number(m[1]).toLocaleString()} 份待下载的 iCloud 录音清单，打开访达下载后自动同步`;
+    const mWait = raw.match(/\bicloud_audio_waiting\s*=\s*(\d+)/i);
+    const mMeta = raw.match(/\bicloud_pending_download\s*=\s*(\d+)/i);
+    const mAudio = raw.match(/\bicloud_audio_pending\s*=\s*(\d+)/i);
+    const cnt = Number((mWait && mWait[1]) || (mMeta && mMeta[1]) || (mAudio && mAudio[1]) || 0);
+    const isAudioWait = low.includes("waiting for icloud audio") || Boolean(mWait);
+    if (isAudioWait) {
+      if (cnt > 0) {
+        return `有 ${cnt.toLocaleString()} 段待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步`;
+      }
+      return "有待下载的 iCloud 录音音频，正在后台拉取或在访达下载后自动同步";
+    }
+    if (cnt > 0) {
+      return `有 ${cnt.toLocaleString()} 份待下载的 iCloud 录音清单，打开访达下载后自动同步`;
     }
     return "有待下载的 iCloud 录音清单，打开访达下载后自动同步";
   }
@@ -5386,7 +5397,7 @@ function _whHumanizeAlert(sourceObj) {
   }
   const cjkCnt = (raw.match(/[\u4e00-\u9fff]/g) || []).length;
   const asciiCnt = (raw.match(/[A-Za-z]/g) || []).length;
-  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_unverified|audio_unverified)\s*=\s*\d+/i.test(raw)
+  const hasDebugNoise = /\b(?:created|existing|updated|skipped_errors|skipped_no_asr|asr_deferred|dedup_skipped|silence_skipped|icloud_pending_download|icloud_audio_pending|icloud_audio_waiting|icloud_downloads_requested|icloud_unverified|audio_unverified)\s*=\s*\d+/i.test(raw)
     || /\b(?:traceback|errno|error|failed)\b|exception:/i.test(raw);
   if (hasDebugNoise || (cjkCnt < 3 && asciiCnt >= 8)) {
     return "最近一次同步出现异常，点击查看配置与排查引导";

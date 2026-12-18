@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from context_hub.atomic_io import ensure_valid_tempdir
+
 from . import speaker_turns
 
 SENSEVOICE_DIR_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
@@ -198,6 +200,7 @@ def decode_audio_to_pcm16k(audio_path: Path) -> tuple[Any, int]:
         except wave.Error:
             pass
 
+    ensure_valid_tempdir()
     with tempfile.NamedTemporaryFile(suffix=".wav", prefix="ctx-pcm-", delete=False) as tmp:
         wav_path = Path(tmp.name)
 

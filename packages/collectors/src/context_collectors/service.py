@@ -373,6 +373,7 @@ def _launchctl_domain() -> str:
 
 
 def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"TMPDIR", "TEMP", "TMP"}}
     try:
         proc = subprocess.run(
             ["launchctl", *args],
@@ -380,6 +381,7 @@ def _run_launchctl(args: list[str]) -> tuple[int, str, str]:
             text=True,
             timeout=10.0,
             check=False,
+            env=clean_env,
         )
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except (OSError, subprocess.SubprocessError) as exc:

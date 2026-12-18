@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_json, atomic_write_text
+from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdir
 from .curation_rules import build_curator_prompt, build_dream_prompt
 from .diagnostics_log import package_version
 from .markdown_sync import MEMORY_INDEX_MAX_LINES, estimate_text_tokens
@@ -650,6 +650,7 @@ def _drain_stdin_nonblocking(timeout_s: float = 0.05, max_bytes: int = 65_536) -
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
         prog="raw-memory",
         description="Raw Memory — Local-first personal raw data store, evidence-gated Memory engine & Agent-as-Curator MCP",

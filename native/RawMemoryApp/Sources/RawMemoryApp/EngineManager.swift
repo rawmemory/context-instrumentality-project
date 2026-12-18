@@ -463,6 +463,26 @@ final class EngineManager {
         }
     }
 
+    /// Return macOS's canonical OS-owned per-user temp directory via `confstr(_CS_DARWIN_USER_TEMP_DIR)`,
+    /// falling back to `"/tmp"` if unavailable or not writable. Never inherits ephemeral session subdirs.
+    private static func canonicalSystemTempDirectory() -> String {
+        let len = confstr(_CS_DARWIN_USER_TEMP_DIR, nil, 0)
+        if len > 0 {
+            var buf = [CChar](repeating: 0, count: len)
+            if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, len) > 0 {
+                let candidate = String(cString: buf)
+                var isDir: ObjCBool = false
+                if !candidate.isEmpty,
+                   FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir),
+                   isDir.boolValue,
+                   FileManager.default.isWritableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        return "/tmp"
+    }
+
     private func buildChildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -498,6 +518,11 @@ final class EngineManager {
         env["PYTHONUNBUFFERED"] = "1"
         env["RAW_MEMORY_NATIVE_HOST"] = "1"
         env["RAW_MEMORY_WORKBENCH_URL"] = baseURL.absoluteString
+        // Always assign macOS's canonical OS-owned per-user temp directory (never inherit
+        // ephemeral shell/sandbox TMPDIR subdirs that may vanish while daemons keep running).
+        env.removeValue(forKey: "TEMP")
+        env.removeValue(forKey: "TMP")
+        env["TMPDIR"] = Self.canonicalSystemTempDirectory()
 
         let stagedExt = dataDir.appendingPathComponent("extensions/browser/dist")
         if FileManager.default.fileExists(atPath: stagedExt.path) {

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from context_hub.atomic_io import ensure_valid_tempdir
 from context_hub.diagnostics_log import (
     DiagnosticsLogger,
     make_signature,
@@ -253,6 +254,7 @@ def make_watch_tick_logger(
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
         prog="context-collectors",
         description="Context Hub v2 resilient multi-channel core collectors",

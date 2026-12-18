@@ -50,7 +50,7 @@ from context_collectors.registry import (
 from context_collectors.registry import (
     set_builtin_module_config as set_builtin_module_config,
 )
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
 from context_hub.models import now_ms
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
@@ -274,6 +274,10 @@ def build_sanitized_plugin_env(
     """
     src = os.environ if source_env is None else source_env
     env: dict[str, str] = {k: src[k] for k in _SAFE_PLUGIN_ENV_KEYS if k in src}
+    for tmp_key in ("TMPDIR", "TEMP", "TMP"):
+        raw_tmp = env.get(tmp_key)
+        if raw_tmp and (not os.path.isdir(raw_tmp) or not os.access(raw_tmp, os.W_OK | os.X_OK)):
+            env.pop(tmp_key, None)
     for raw_k in passthrough_keys or []:
         k = str(raw_k or "").strip()
         if not k or not ENV_KEY_NAME_RE.match(k) or is_blocked_plugin_env_key(k):
@@ -1960,6 +1964,7 @@ class PluginManager:
                             str(stop_res.get("error") or f"Failed to stop running daemon before upgrading '{manifest.id}'")
                         )
                     self._migrate_legacy_config_if_needed(manifest, target_dir)
+                ensure_valid_tempdir()
                 with tempfile.TemporaryDirectory(prefix="rm_plug_ext_") as tmp:
                     stage = Path(tmp) / manifest.id
                     stage.mkdir(parents=True, exist_ok=True)
@@ -2059,6 +2064,7 @@ class PluginManager:
                         raise ValueError(f"Symlink escapes plugin directory: {cand.name}") from exc
 
             ignore = shutil.ignore_patterns(".git", ".build", "__pycache__", "*.pyc", "dist", ".DS_Store")
+            ensure_valid_tempdir()
             with tempfile.TemporaryDirectory(prefix="rm_plug_local_") as tmp:
                 stage = Path(tmp) / manifest.id
                 shutil.copytree(src, stage, ignore=ignore)
@@ -2133,6 +2139,7 @@ class PluginManager:
         # Treat as Git repository URL
         if not shutil.which("git"):
             raise RuntimeError("git is required to install plugins from a Git repository URL")
+        ensure_valid_tempdir()
         with tempfile.TemporaryDirectory(prefix="rm_plug_git_") as tmp:
             clone_dir = Path(tmp) / "repo"
             proc = subprocess.run(

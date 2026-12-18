@@ -33,7 +33,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from .atomic_io import atomic_write_json, atomic_write_text
+from .atomic_io import atomic_write_json, atomic_write_text, ensure_valid_tempdir
 from .audio_curation import transcript_hash
 from .audio_highlights import marked_turns, matches_reviewed_turn
 from .audio_narrative import build_fallback_timeline_days, validate_and_filter_timeline_day
@@ -376,6 +376,7 @@ def export_mobile_snapshot(
             sqlite3.connect(store.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=20)
         )
     )
+    ensure_valid_tempdir()
     with guard as watcher, tempfile.TemporaryDirectory(prefix="rm-mobile-") as tmp:
         version = watcher.execute("PRAGMA data_version").fetchone()[0] if watcher else None
         stage = Path(tmp).resolve()

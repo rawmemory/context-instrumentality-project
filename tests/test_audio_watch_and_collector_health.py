@@ -428,3 +428,86 @@ def test_native_macos_swift_guards_audio_watch_voice_counts_and_periodic_calenda
     assert "maybeRunPeriodicCalendarSync()" in state_swift
     assert 'defaultPrivacyTier: "local_only"' in state_swift
     assert "promptIfNeeded: false" in state_swift
+
+
+def test_stale_deleted_tmpdir_self_heals_for_browser_asr_and_launchctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deleted inherited TMPDIR must never break browser snapshots, audio PCM decoding, or launchctl calls."""
+    import tempfile
+
+    from context_collectors import browser as browser_mod
+    from context_collectors.audio import asr as asr_mod
+
+    ghost_dir = tmp_path / "vanished-session-tmp"
+    ghost_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(ghost_dir))
+    monkeypatch.setenv("TEMP", str(ghost_dir))
+    monkeypatch.setenv("TMP", str(ghost_dir))
+    # Simulate Python having already cached the ephemeral TMPDIR before it was deleted
+    monkeypatch.setattr(tempfile, "tempdir", str(ghost_dir))
+    ghost_dir.rmdir()
+
+    # 1. Browser SQLite snapshot must self-heal and succeed
+    src_db = tmp_path / "History"
+    conn = sqlite3.connect(src_db)
+    conn.execute("CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT)")
+    conn.execute("INSERT INTO urls VALUES (1, 'https://example.com')")
+    conn.commit()
+    conn.close()
+
+    rows = browser_mod._snapshot_sqlite_run(
+        src_db,
+        lambda c: [r["url"] for r in c.execute("SELECT url FROM urls").fetchall()],
+    )
+    assert rows == ["https://example.com"]
+
+    # 2. Audio PCM decode temp path must self-heal even if TMPDIR vanishes again mid-process
+    ghost_dir2 = tmp_path / "vanished-session-tmp-2"
+    monkeypatch.setenv("TMPDIR", str(ghost_dir2))
+    monkeypatch.setattr(tempfile, "tempdir", str(ghost_dir2))
+    fake_m4a = tmp_path / "clip.m4a"
+    fake_m4a.write_bytes(b"not-a-real-m4a")
+
+    def _fake_decode(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        import wave
+
+        out_wav = Path(cmd[-1])
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 160)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(asr_mod.shutil, "which", lambda name: "/usr/bin/afconvert" if name == "afconvert" else None)
+    monkeypatch.setattr(asr_mod.subprocess, "run", _fake_decode)
+    samples, sr = asr_mod.decode_audio_to_pcm16k(fake_m4a)
+    assert sr == 16000 and len(samples) == 160
+
+    # 3. launchctl invocation must strip ephemeral TMPDIR/TEMP/TMP so LaunchAgents never inherit dead session paths
+    captured_env: dict[str, str] = {}
+
+    def _fake_launchctl(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_env.update(kwargs.get("env") or {})
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("TMPDIR", str(ghost_dir2))
+    monkeypatch.setattr(service_mod.subprocess, "run", _fake_launchctl)
+    rc, _, _ = service_mod._run_launchctl(["print", "gui/501/app.rawmemory.collectors"])
+    assert rc == 0
+    assert "TMPDIR" not in captured_env and "TEMP" not in captured_env and "TMP" not in captured_env
+
+    # 4. Plugin environment builder must also scrub vanished TMPDIR/TEMP/TMP
+    from context_eval.plugin_manager import build_sanitized_plugin_env
+
+    p_env = build_sanitized_plugin_env(
+        data_dir=tmp_path,
+        workbench_url="http://127.0.0.1:8765",
+        plugin_dir=tmp_path,
+        config_path=tmp_path / "cfg.json",
+        source_env={"PATH": "/usr/bin", "TMPDIR": str(ghost_dir2), "TEMP": str(ghost_dir2)},
+    )
+    assert "TMPDIR" not in p_env and "TEMP" not in p_env
+
+

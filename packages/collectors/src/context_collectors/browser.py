@@ -33,7 +33,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from context_hub.anchors import canonicalize_url, is_low_signal_feed_url
-from context_hub.atomic_io import atomic_write_json, read_json_dict_safe
+from context_hub.atomic_io import atomic_write_json, ensure_valid_tempdir, read_json_dict_safe
 from context_hub.models import RawEventIn
 
 from .runtime import CheckpointBackend, HubSink, SyncReport, default_device_id
@@ -462,6 +462,7 @@ def _snapshot_sqlite_run(
     db_path: Path, fn: Any, *, meta: dict[str, Any] | None = None
 ) -> Any:
     """Copy SQLite DB (+ WAL/SHM if present) into temp dir and run callback `fn(conn)` read-only."""
+    ensure_valid_tempdir()
     with tempfile.TemporaryDirectory(prefix="raw-mem-browser-") as td:
         tmp_db = Path(td) / db_path.name
         shutil.copy2(db_path, tmp_db)

@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from context_hub.atomic_io import atomic_write_text
+from context_hub.atomic_io import atomic_write_text, ensure_valid_tempdir
 from context_hub.mcp_server import default_data_dir
 
 from .academic_diagnostics import add_reader_report, run_reader_report
@@ -81,6 +81,7 @@ def _parse_baselines(raw: str | None) -> list[BaselineName]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_valid_tempdir()
     parser = argparse.ArgumentParser(
         prog="raw-memory-eval",
         description="Raw Memory — Raw Data Readiness Gate, Curated Memory Observability & Reflexive Meta Benchmark",
